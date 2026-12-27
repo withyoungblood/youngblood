@@ -7,7 +7,7 @@ Package {
         Dep { name: "bookshelf.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep {
             name: "youngblood.android"
-            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/android" }
+            source: .Git { url: "https://github.com/withyoungblood/youngblood.git", branch: "main", path: "clients/android" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }

@@ -1,6 +1,6 @@
 # Bookshelf
 
-A web app made with [Youngblood](https://github.com/youngbloodkit/youngblood).
+A web app made with [Youngblood](https://github.com/withyoungblood/youngblood).
 
 ```bash
 youngblood serve

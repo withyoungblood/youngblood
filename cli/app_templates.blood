@@ -156,7 +156,7 @@ priv const GITIGNORE: str = r#"# Build output
 
 priv const README_MD: str = r#"# <<label>>
 
-A web app made with [Youngblood](https://github.com/youngbloodkit/youngblood).
+A web app made with [Youngblood](https://github.com/withyoungblood/youngblood).
 
 <<create_database>>```bash
 youngblood serve

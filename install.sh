@@ -3,13 +3,13 @@
 #
 # It downloads the command from a GitHub release:
 #
-#   curl -fsSL https://github.com/youngbloodkit/youngblood/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download/install.sh | sh
 #
 # In a clone of the repository, ./install.sh builds the command from that folder instead.
 # It also installs the version of Blood that Youngblood was tested with, unless that is here already.
 set -eu
 
-repo=youngbloodkit/youngblood
+repo=withyoungblood/youngblood
 # The release workflow puts the release's tag here. Without one, the latest release is downloaded.
 release=
 # Keep in step with `toolchain` in workspace.blood. The checksum is of Blood's own installer, which checks the rest.

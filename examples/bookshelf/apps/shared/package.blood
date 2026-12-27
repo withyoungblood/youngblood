@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep {
             name: "youngblood.client"
-            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/shared" }
+            source: .Git { url: "https://github.com/withyoungblood/youngblood.git", branch: "main", path: "clients/shared" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }

@@ -6,7 +6,7 @@ namespace youngblood_cli
 
 /// The key and its secret, on two lines. Git ignores it.
 priv const BACKUP_KEYS_FILE: str = ".kamal/backup_keys"
-priv const BACKUP_GUIDE: str = "https://github.com/youngbloodkit/youngblood/blob/main/docs/backups.md"
+priv const BACKUP_GUIDE: str = "https://github.com/withyoungblood/youngblood/blob/main/docs/backups.md"
 /// Getting a large database takes longer than the 30 seconds that a new version otherwise has to answer.
 priv const RESTORE_SECONDS: u64 = 900
 

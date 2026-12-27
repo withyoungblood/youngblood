@@ -37,7 +37,7 @@ echo "the new tool got: \$* in \$(pwd -P)"
 END
 # The page of the latest release leads to its tag, or to the list of releases when there is none. The rest is
 # curl -fsSL --retry 3 ADDRESS -o FILE, for a file of the latest release.
-releases=https://github.com/youngbloodkit/youngblood/releases
+releases=https://github.com/withyoungblood/youngblood/releases
 cat > "$work/bin/curl" <<END
 #!/bin/sh
 latest=\$(cat "$work/latest")
@@ -51,7 +51,7 @@ END
 chmod +x "$HOME/.blood/bin/blood" "$work/new-tool" "$work/bin/curl"
 cp "$HOME/.blood/bin/blood" "$HOME/.blood/toolchains/v$blood_version/blood"
 
-git config --global url."file://$work/github".insteadOf https://github.com/youngbloodkit/youngblood.git
+git config --global url."file://$work/github".insteadOf https://github.com/withyoungblood/youngblood.git
 git config --global user.name check
 git config --global user.email check@example.com
 commit() { git -C "$1" add -A && git -C "$1" commit -qm "$2"; }

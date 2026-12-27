@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep {
             name: "native_screens"
-            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/screens" }
+            source: .Git { url: "https://github.com/withyoungblood/youngblood.git", branch: "main", path: "clients/screens" }
         }
     ]
     ffi: Ffi {

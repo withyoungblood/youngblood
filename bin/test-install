@@ -24,8 +24,8 @@ cat > "$work/bin/curl" <<END
 #!/bin/sh
 for out in "\$@"; do :; done
 case "\$*" in
-  "-fsSL --retry 3 https://github.com/youngbloodkit/youngblood/releases/latest/download/"*) from=latest ;;
-  "-fsSL --retry 3 https://github.com/youngbloodkit/youngblood/releases/download/v1.2.3/"*) from=v1.2.3 ;;
+  "-fsSL --retry 3 https://github.com/withyoungblood/youngblood/releases/latest/download/"*) from=latest ;;
+  "-fsSL --retry 3 https://github.com/withyoungblood/youngblood/releases/download/v1.2.3/"*) from=v1.2.3 ;;
   *) exec "$(command -v curl)" "\$@" ;;
 esac
 echo "\$from" >> "$work/curl-log"

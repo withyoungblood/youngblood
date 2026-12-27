@@ -24,7 +24,7 @@ You need Git, Clang 16 or later, and one of these computers:
 Then install the `youngblood` command:
 
 ```bash
-curl -fsSL https://github.com/youngbloodkit/youngblood/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download/install.sh | sh
 ```
 
 This also installs Blood, if that is missing. If your terminal cannot find `youngblood` yet, the installer prints a command that
@@ -44,7 +44,7 @@ blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
 This guide needs version 0.2.0 or later. If you see an older version, build the command from source instead:
 
 ```bash
-git clone https://github.com/youngbloodkit/youngblood.git
+git clone https://github.com/withyoungblood/youngblood.git
 youngblood/install.sh
 ```
 

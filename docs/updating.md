@@ -119,7 +119,7 @@ the database too.
 An app gets the library from the address in `package.blood`. To move it to another branch, a tag or your own fork, name it once:
 
 ```bash
-youngblood update --library https://github.com/youngbloodkit/youngblood.git#v0.1.0
+youngblood update --library https://github.com/withyoungblood/youngblood.git#v0.1.0
 ```
 
 What follows `#` is a tag if it looks like `v0.1.0`, and a branch if not. `youngblood new` has the same option.

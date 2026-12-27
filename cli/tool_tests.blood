@@ -36,7 +36,7 @@ test "the person can read what the tool was built from" {
 }
 
 test "the newest release is in the address that GitHub leads to" {
-    let releases = "https://github.com/youngbloodkit/youngblood/releases"
+    let releases = "https://github.com/withyoungblood/youngblood/releases"
     assert release_in("$releases/tag/v0.10.0") == .Some("v0.10.0")
     for address in ["", releases, "$releases/latest", "$releases/tag/", "$releases/tag/nightly", "$releases/tag/0.10.0", "https://github.com/login"] {
         assert release_in(address) == .None

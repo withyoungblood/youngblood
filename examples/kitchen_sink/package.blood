@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep {
             name: "youngblood"
-            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "lib" }
+            source: .Git { url: "https://github.com/withyoungblood/youngblood.git", branch: "main", path: "lib" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

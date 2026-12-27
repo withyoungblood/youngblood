@@ -6,7 +6,7 @@ pub const VERSION: str = "0.2.0"
 pub const BLOOD_VERSION: str = "0.0.23"
 /// Where `new` and `update` get the library from. A tool built from a clone follows main, and bin/prepare-release makes
 /// this the release's tag in the one that people download.
-pub const LIBRARY: str = "https://github.com/youngbloodkit/youngblood.git#main"
+pub const LIBRARY: str = "https://github.com/withyoungblood/youngblood.git#main"
 
 /// For the next steps, when the app has a page that runs WebAssembly.
 priv const ABOUT_GAME: str = "The game is then at http://localhost:12080/game. Its code is in game/.\nAfter each build, commit public/game.wasm, so that a deployed app has it."

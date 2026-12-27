@@ -34,7 +34,7 @@ You need Git, Clang 16 or later, and one of these computers:
 - Linux on x86-64 or ARM. On Debian and Ubuntu, `sudo apt install git clang curl` installs what you need.
 
 ```bash
-curl -fsSL https://github.com/youngbloodkit/youngblood/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download/install.sh | sh
 ```
 
 The installer puts the `youngblood` command in `~/.youngblood/bin`. It compares the download with a checksum.
@@ -44,7 +44,7 @@ If your terminal cannot find `youngblood`, the installer prints a command to run
 To build the command from source, use a clone:
 
 ```bash
-git clone https://github.com/youngbloodkit/youngblood.git
+git clone https://github.com/withyoungblood/youngblood.git
 youngblood/install.sh
 ```
 

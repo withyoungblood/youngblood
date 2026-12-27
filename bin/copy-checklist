@@ -18,7 +18,7 @@ git -C "$to/library" -c user.name=check -c user.email=check@example.com -c commi
 
 copy examples/checklist "$to/checklist" .
 cd "$to/checklist"
-sed -i.bak "s|https://github.com/youngbloodkit/youngblood.git|file://$to/library|" package.blood
+sed -i.bak "s|https://github.com/withyoungblood/youngblood.git|file://$to/library|" package.blood
 rm package.blood.bak
 grep -q "file://$to/library" package.blood
 blood pkg lock
