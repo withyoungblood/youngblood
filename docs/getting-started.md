@@ -28,7 +28,7 @@ curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download
 ```
 
 This also installs Blood, if that is missing. If your terminal cannot find `youngblood` yet, the installer prints a command that
-corrects this. Run it, and start a new terminal.
+adds `~/.youngblood/bin` and `~/.blood/bin` to `PATH`. Run it, and start a new terminal.
 
 Check the result:
 

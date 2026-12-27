@@ -92,21 +92,22 @@ download() {
 }
 
 # Prints what is left to do. It isn't done here, because these files and settings are the person's own.
+# A new terminal does not keep this session's PATH, so the command always adds both folders.
 show_next_steps() {
   missing=
-  for folder in "$HOME/.blood/bin" "$target"; do
+  for folder in "$target" "$HOME/.blood/bin"; do
     case ":$old_path:" in
       *":$folder:"*) ;;
       # Blood can also come from another folder that is on the PATH.
-      *) if [ "$folder" = "$target" ] || ! (PATH=$old_path; has blood); then missing="$folder${missing:+:$missing}"; fi ;;
+      *) if [ "$folder" = "$target" ] || ! (PATH=$old_path; has blood); then missing=1; fi ;;
     esac
   done
   if [ -n "$missing" ]; then
-    line="export PATH=\"$missing:\$PATH\""
+    line="export PATH=\"$target:$HOME/.blood/bin:\$PATH\""
     case $(basename "${SHELL:-sh}") in
       zsh) add="echo '$line' >> ~/.zshrc" ;;
       bash) if [ "$(uname -s)" = Darwin ]; then add="echo '$line' >> ~/.bash_profile"; else add="echo '$line' >> ~/.bashrc"; fi ;;
-      fish) add="fish_add_path $(echo "$missing" | tr ':' ' ')" ;;
+      fish) add="fish_add_path $target $HOME/.blood/bin" ;;
       *) add="echo '$line' >> ~/.profile" ;;
     esac
     echo

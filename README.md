@@ -39,7 +39,7 @@ curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download
 
 The installer puts the `youngblood` command in `~/.youngblood/bin`. It compares the download with a checksum.
 It also installs Blood 0.0.23 if Blood is missing.
-If your terminal cannot find `youngblood`, the installer prints a command to run.
+If your terminal cannot find `youngblood`, the installer prints a command that adds `~/.youngblood/bin` and `~/.blood/bin` to `PATH`.
 
 To build the command from source, use a clone:
 
