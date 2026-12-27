@@ -50,6 +50,17 @@ run || fail "install.sh failed"
 [ "$(sort -u "$work/curl-log")" = latest ] || fail "it didn't download the latest release"
 cmp "$installed" "$work/release/$file" || fail "it installed something else"
 grep -q '\.zshrc$' "$work/log" || fail "it doesn't say how to add the command to the PATH"
+grep -F "$work/home/.youngblood/bin" "$work/log" > /dev/null || fail "it doesn't add ~/.youngblood/bin to the PATH"
+grep -F "$work/home/.blood/bin" "$work/log" > /dev/null || fail "it doesn't add ~/.blood/bin to the PATH"
+
+# This terminal already has ~/.youngblood/bin. A new one still needs both folders.
+no_blood=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/.blood/' | paste -sd: -)
+script ""
+(cd "$work" && HOME=$work/home SHELL=/bin/sh PATH="$work/home/.youngblood/bin:$work/bin:$no_blood" sh < "$work/install.sh") > "$work/log" 2>&1 ||
+  fail "install.sh failed when youngblood was already on PATH"
+grep -q '\.profile$' "$work/log" || fail "it doesn't say how to add the command to ~/.profile"
+grep -F "$work/home/.youngblood/bin" "$work/log" > /dev/null || fail "it left ~/.youngblood/bin out of the PATH"
+grep -F "$work/home/.blood/bin" "$work/log" > /dev/null || fail "it left ~/.blood/bin out of the PATH"
 
 cp "$installed" "$work/before"
 echo changed >> "$work/release/$file"
