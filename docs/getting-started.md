@@ -21,7 +21,7 @@ You need Git, Clang 16 or later, and one of these computers:
 - A Mac with Apple silicon. `xcode-select --install` installs Clang and Git.
 - Linux on x86-64 or ARM. On Debian and Ubuntu, `sudo apt install git clang curl` installs what you need.
 
-Then install the `youngblood` command:
+Then install the `youngblood` command. This fetches the [latest release](https://github.com/withyoungblood/youngblood/releases/latest):
 
 ```bash
 curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download/install.sh | sh
@@ -30,18 +30,13 @@ curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download
 This also installs Blood, if that is missing. If your terminal cannot find `youngblood` yet, the installer prints a command that
 adds `~/.youngblood/bin` and `~/.blood/bin` to `PATH`. Run it, and start a new terminal.
 
-Check the result:
+Check that it works:
 
 ```bash
 youngblood version
 ```
 
-```
-youngblood 0.2.0
-blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
-```
-
-This guide needs version 0.2.0 or later. If you see an older version, build the command from source instead:
+You should see the Youngblood version, then Blood. To build the command from source instead:
 
 ```bash
 git clone https://github.com/withyoungblood/youngblood.git

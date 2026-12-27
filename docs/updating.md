@@ -128,8 +128,8 @@ If the value does not have this form, the update stops before it changes anythin
 A later `youngblood update` moves an app from Youngblood's own repository back to the version of the command, so name the
 version again each time. An app that follows a branch of a fork stays on it. For a fork with a tag, you must give the version.
 
-The generators write code for the library of the command. An app with a much older library may not accept that code. For
-example, a new app from version 0.2.0 of the command does not build with the library of 0.1.0.
+The generators write code for the library of the command. An app with a much older library may not accept that code. A new app
+from a newer command does not build with an older library.
 
 ## Other packages
 

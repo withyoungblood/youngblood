@@ -447,13 +447,8 @@ youngblood version
 ```
 
 Shows the version of the command and of Blood. In the folder of an app, it also shows the library that the app uses. `youngblood
---version` does the same.
-
-```
-youngblood 0.2.0
-library    branch main (the app in this folder)
-blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
-```
+--version` does the same. The number comes from the [latest release](https://github.com/withyoungblood/youngblood/releases/latest)
+when you installed from GitHub, or from this repository when you built from a clone.
 
 ## Commands of Blood
 

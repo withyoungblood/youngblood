@@ -12,6 +12,11 @@ if [ $# -gt 1 ] || { [ $# = 1 ] && [ "$1" != --all ]; }; then echo "usage: bin/c
 step() { echo "== $*"; "$@"; }
 step bin/feature-map validate --strict
 step bin/feature-map check
+# VERSION in cli/new.blood is the only pin. Guides install the latest GitHub release.
+if grep -R -n --include='*.md' -E 'youngblood [0-9]+\.[0-9]+\.[0-9]+|version [0-9]+\.[0-9]+\.[0-9]+ or later' docs README.md; then
+  echo "error: the guides pin a youngblood version. People install the latest GitHub release, and run youngblood version." >&2
+  exit 1
+fi
 step blood pkg fetch
 step blood check
 step blood test

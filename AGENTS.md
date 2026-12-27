@@ -82,10 +82,11 @@ command with its templates, and `examples/` holds apps that the command generate
 
 ## Releases
 
-Raise `VERSION` in `cli/new.blood` in a pull request, and merge it. Then run the Release workflow on `main`, once, because it uses a
-Mac runner. It builds the command, makes the tag and publishes the files. New apps from a downloaded tool are pinned to that
-tag, and those from a tool built in a clone follow `main`. When Blood's version changes, change it and the checksum of its
-installer in `install.sh` too.
+Raise `VERSION` in `cli/new.blood` in a pull request, and merge it. That constant is the only place that names the command's
+version. Do not put the number in the guides: people install the latest GitHub release, and `youngblood version` prints it.
+Then run the Release workflow on `main`, once, because it uses a Mac runner. It builds the command, makes the tag and publishes
+the files. New apps from a downloaded tool are pinned to that tag, and those from a tool built in a clone follow `main`. When
+Blood's version changes, change it and the checksum of its installer in `install.sh` too.
 
 `README.md` introduces Youngblood to people who are new to it, and stays short. `docs/` has a guide for each topic, and `docs/README.md` lists them.
 In the pull request that changes how a command works or what is supported, update the guide for that topic. A new command or option also goes
