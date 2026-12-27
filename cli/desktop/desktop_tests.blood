@@ -1,0 +1,13 @@
+namespace youngblood_cli.desktop
+
+test "every placeholder of the Mac app is filled in, and its script can be run" {
+    let made = youngblood_cli.new_app("reading_list", "https://example.com/library.git#main", .Sqlite)?
+    let written: Vec<youngblood_cli.NewFile> = [f.clone() for f in made.files if f.path.starts_with("$FOLDER/")]
+    assert written.len() == 4
+    for file in written {
+        assert !file.text.contains("<<")
+        assert file.is_program == file.path.ends_with("/build-app")
+    }
+    assert written.any({ f => f.text.contains("<string>local.reading-list.desktop</string>") })
+    assert written.any({ f => f.text.contains("READING_LIST_SERVER") })
+}

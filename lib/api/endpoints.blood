@@ -1,0 +1,184 @@
+/// The JSON API. Each endpoint is described where it is served from, so that one can't exist without being in
+/// the docs.
+namespace youngblood.api
+
+pub const ROOT: str = "/api/v1"
+/// The docs belong to a version of the API, so they are next to its endpoints.
+pub const DOCS_PATH: str = "/api/v1/docs"
+pub const DOCS_SCRIPT_PATH: str = "/api/v1/docs.js"
+pub const DOCUMENT_PATH: str = "/api/v1/openapi.json"
+
+/// An endpoint that a resource serves. `action` picks the branch in its `answer`, and `path` comes after `ROOT`.
+pub struct Endpoint {
+    pub action: str,
+    pub method: http.Method,
+    pub path: str,
+    pub summary: str,
+    pub detail: str = "",
+    /// The schema of the request body, from `shape`.
+    pub body: Option<std.json.Value> = .None,
+    pub status: u16 = 200,
+    pub answer: Option<std.json.Value> = .None,
+    /// The errors it can answer with, besides those that any endpoint can.
+    pub refusals: Vec<u16> = [],
+    pub content: Content = .Json,
+    /// Whether the answer is a stream of server-sent events. Only the framework can serve one.
+    pub is_stream: bool = false,
+}
+
+/// Whether an endpoint reads or answers with a file instead of JSON.
+@derive(Copy, Eq)
+pub enum Content {
+    Json,
+    /// The request body is a file, and the address has its name as `?name=`.
+    TakesFile,
+    SendsFile,
+}
+
+/// The schema of `T`, for `Endpoint.body` and `Endpoint.answer`.
+pub fn shape<T: Schema>(mut parts: Components) -> Option<std.json.Value> { .Some(Schema.describe<T>(mut parts)) }
+
+/// The request body as a `T`.
+pub fn body<T: std.Json>(req: http.Request) -> T fails { youngblood.Refusal } {
+    try {
+        std.json.decode_bytes<T>(req.body_bytes())?
+    } catch {
+        std.json.Bad { field, .. } => fail youngblood.invalid(match field {
+            .Some(name) => "Check the field \"$name\". It is missing, unknown or not of the right type.",
+            .None => "Send a JSON object with the fields that this endpoint takes.",
+        }),
+    }
+}
+
+/// Refuses an update that has null for a field that needs a value. `body` can't tell that from a field that was left out, and
+/// it answers for JSON that can't be read.
+priv fn check_nulls(req: http.Request, parts: Components, e: Endpoint) fails { youngblood.Refusal } {
+    if e.method != http.Method.Patch { return }
+    let .Some(update) = e.body else { return }
+    let sent = std.json.Value.parse_bytes(req.body_bytes()) ?? return
+    if parts.null_field(update, sent) is .Some(name) {
+        fail youngblood.invalid("The field \"$name\" cannot be null. To keep its value, leave it out.")
+    }
+}
+
+/// The name of the framework's own endpoints, in place of a resource's.
+pub const ACCOUNT: str = "account"
+
+/// An app without accounts has only the first.
+pub fn account_endpoints(mut parts: Components, has_accounts: bool) -> Vec<Endpoint> {
+    let about = Endpoint {
+        action: "about", method: .Get, path: "/app", summary: "Get what an app needs to know first",
+        detail: "Works without being signed in.",
+        answer: shape<youngblood.accounts.About>(mut parts),
+    }
+    if !has_accounts { return [about] }
+    [
+        about,
+        Endpoint {
+            action: "sign_up", method: .Post, path: "/users", summary: "Create an account and sign in",
+            detail: "For apps that can't use the web app's cookie. It works without being signed in. If sign-up is closed, it answers with a 403, and an email that already has an account gets a 409. After too many requests from one address, each gets a 429 until the number of seconds in Retry-After has passed. The body can be up to ${youngblood.limits.MAX_SIGN_IN_BYTES / 1024} KiB.",
+            body: shape<youngblood.accounts.NewUser>(mut parts),
+            status: 201, answer: shape<youngblood.accounts.Session>(mut parts), refusals: [409, 422, 429],
+        },
+        Endpoint {
+            action: "sign_in", method: .Post, path: "/sessions", summary: "Sign in",
+            detail: "For apps that can't use the web app's cookie. It works without being signed in. A disabled account gets a 403. After too many wrong passwords, every attempt gets a 429 until the number of seconds in Retry-After has passed. The body can be up to ${youngblood.limits.MAX_SIGN_IN_BYTES / 1024} KiB.",
+            body: shape<youngblood.accounts.NewSession>(mut parts),
+            status: 201, answer: shape<youngblood.accounts.Session>(mut parts), refusals: [422, 429],
+        },
+        Endpoint {
+            action: "sign_out", method: .Delete, path: "/session", summary: "Sign out", status: 204,
+            detail: "Ends the session that the request was made with. Access tokens have to be revoked instead.",
+        },
+        Endpoint {
+            action: "get", method: .Get, path: "/me", summary: "Get the signed-in user",
+            answer: shape<youngblood.accounts.Me>(mut parts),
+        },
+    ]
+}
+
+/// The endpoint's name in the docs and in code generated from them, such as `books_list`.
+pub fn operation_id(e: youngblood.PlannedEndpoint) -> str { "${e.resource}_${e.endpoint.action}" }
+
+/// Whether it is one of the framework's own that people use before they are signed in.
+pub fn is_entrance(e: Endpoint) -> bool { (e.path == "/app" || e.path == "/users" || e.path == "/sessions") && e.action is "about" | "sign_up" | "sign_in" }
+
+/// The largest request body in bytes, or `.None` for the web server's own limit of 1 MiB. The server refuses a
+/// larger one itself.
+pub fn max_body(e: youngblood.PlannedEndpoint, max_file_bytes: u64) -> Option<u64> {
+    if e.endpoint.content == .TakesFile { return .Some(max_file_bytes) }
+    if e.resource == ACCOUNT && is_entrance(e.endpoint) { .Some(youngblood.limits.MAX_SIGN_IN_BYTES) } else { .None }
+}
+
+/// Whether to read a large body for this endpoint. If not, `answer` refuses the request without one.
+pub fn accepts_body(e: youngblood.PlannedEndpoint, token: str, has_accounts: bool) -> bool
+    needs { youngblood.accounts.Auth, sql.Db }
+    fails { sql.Error }
+{
+    caller_of(e, token, has_accounts)?.is_some()
+}
+
+/// Who an endpoint acts for, or `.None` if they have to sign in first. A token that no longer works is refused even where
+/// none is needed, so that an app hears that its session has ended.
+priv fn caller_of(e: youngblood.PlannedEndpoint, token: str, has_accounts: bool) -> Option<youngblood.User>
+    needs { youngblood.accounts.Auth, sql.Db }
+    fails { sql.Error }
+{
+    if !has_accounts { return .Some(youngblood.everyone()) }
+    if e.is_public && (token.is_empty() || e.resource == ACCOUNT) { return .Some(youngblood.visitor()) }
+    viewer_of(token)?
+}
+
+/// The user that a session's token or an access token belongs to.
+pub fn viewer_of(token: str) -> Option<youngblood.User> needs { youngblood.accounts.Auth, sql.Db } fails { sql.Error } {
+    let session_user = youngblood.accounts.Auth.current_user(token)?
+    if session_user.is_some() { session_user } else { youngblood.accounts.find_access_token_user(token)? }
+}
+
+/// Runs an endpoint as the user that `token` belongs to. `client` is the address that the request came from, or
+/// empty when that isn't known. `open_sign_up` says whether people can create their own accounts.
+pub fn answer(req: http.Request, plan: youngblood.Plan, e: youngblood.PlannedEndpoint, token: str, client: str, open_sign_up: bool) -> http.Response
+    needs { youngblood.App, youngblood.accounts.Auth, youngblood.files.Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+    fails { youngblood.accounts.AuthUnavailable, youngblood.files.StorageFailed, sql.Error }
+{
+    try {
+        let info = plan.info
+        if e.resource == ACCOUNT && is_entrance(e.endpoint) {
+            return match e.endpoint.action {
+                "about" => youngblood.accounts.answer_about(info, [r.name.clone() for r in plan.resources if r.visitors_can_read], open_sign_up && info.has_accounts),
+                "sign_up" => youngblood.accounts.answer_sign_up(body<youngblood.accounts.NewUser>(req)?, client, open_sign_up)?,
+                _ => youngblood.accounts.answer_sign_in(body<youngblood.accounts.NewSession>(req)?, client)?,
+            }
+        }
+        let .Some(viewer) = caller_of(e, token, info.has_accounts)? else { return signed_out("Sign in first.") }
+        if e.resource == youngblood.files.API_RESOURCE { return youngblood.files.answer(e.endpoint.action, req, viewer, info.max_file_bytes, plan.open_file_tables())? }
+        check_nulls(req, plan.parts, e.endpoint)?
+        if e.resource != ACCOUNT { return youngblood.App.answer(e.resource, e.endpoint.action, req, viewer)? }
+        if e.endpoint.action == "get" { return youngblood.accounts.answer_me(viewer) }
+        if youngblood.accounts.Auth.current_user(token)?.is_none() { return problem(403, "An access token has no session. Revoke the token instead.") }
+        youngblood.accounts.answer_sign_out(token)?
+    } catch {
+        youngblood.Refusal { reason, message } => problem(reason.status(), message),
+        _ => ?,
+    }
+}
+
+/// How the API reports every error, following RFC 9457.
+@derive(std.Json, Schema)
+pub struct Problem {
+    @Schema(example: "Not Found")
+    pub title: str,
+    /// The same as the HTTP status.
+    @Schema(example: "404")
+    pub status: i64,
+    /// What went wrong, in a sentence.
+    @Schema(example: "There is nothing at this address.")
+    pub detail: str,
+}
+
+pub fn signed_out(detail: str) -> http.Response { problem(401, detail).with_header("WWW-Authenticate", "Bearer") }
+
+pub fn problem(status: u16, detail: str) -> http.Response {
+    http.Response.json(status, Problem { title: http.reason(status), status: status.to_i64(), detail: detail.clone() })
+        .with_content_type(http.PROBLEM_MEDIA_TYPE)
+}

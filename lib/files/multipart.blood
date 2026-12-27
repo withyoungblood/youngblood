@@ -1,0 +1,72 @@
+/// Reads `multipart/form-data`, which is how browsers send a form with a file in it.
+namespace youngblood.files
+
+/// One field. `from` and `to` say where its value is in the body, so that a large file isn't copied.
+priv struct Part {
+    name: str,
+    is_file: bool,
+    /// Empty when no file was chosen.
+    file_name: str,
+    from: u64,
+    to: u64,
+}
+
+/// More fields than any form here has.
+priv const MAX_PARTS: u64 = 20
+priv const MAX_PART_HEADER_BYTES: u64 = 4096
+
+/// The fields of `body`, or `.None` if it isn't well-formed.
+priv fn multipart(content_type: str, body: [u8]) -> Option<Vec<Part>> {
+    let .Some(boundary) = boundary_of(content_type) else { return .None }
+    let first = std.bytes.of_str("--$boundary")
+    let next = std.bytes.of_str("\r\n--$boundary")
+    if !body.starts_with(first) { return .None }
+    let parts: Vec<Part> = []
+    let at = first.len()
+    while true {
+        if body[at..body.len()].starts_with(b"--") { return .Some(parts) }
+        if parts.len() == MAX_PARTS || !body[at..body.len()].starts_with(b"\r\n") { return .None }
+        // Starting at the line break finds the blank line even when a part has no headers.
+        let limit = std.num.min(body.len(), at + MAX_PART_HEADER_BYTES)
+        let blank = std.bytes.find(body, at, limit, b"\r\n\r\n")
+        if blank == limit { return .None }
+        let from = blank + 4
+        let to = std.bytes.find(body, from, body.len(), next)
+        if to == body.len() { return .None }
+        let headers = std.bytes.to_str(body[at..blank]) ?? return .None
+        let .Some(disposition) = part_disposition(headers) else { return .None }
+        parts.push(Part {
+            name: parameter(disposition, "name") ?? "",
+            is_file: parameter(disposition, "filename").is_some(),
+            file_name: parameter(disposition, "filename") ?? "",
+            from, to,
+        })
+        at = to + next.len()
+    }
+    .None
+}
+
+priv fn boundary_of(content_type: str) -> Option<str> {
+    if !std.text.lower(content_type).starts_with("multipart/form-data;") { return .None }
+    let at = std.text.find(content_type, "boundary=") ?? return .None
+    let rest = content_type[at + 9..content_type.len()].clone()
+    let value = rest.split(";")[0].trim().replace("\"", "")
+    // The limit comes from RFC 2046.
+    if value.is_empty() || value.len() > 70 { .None } else { .Some(value) }
+}
+
+priv fn part_disposition(headers: str) -> Option<str> {
+    for line in headers.split("\r\n") {
+        if std.text.lower(line).starts_with("content-disposition:") { return .Some(line.clone()) }
+    }
+    .None
+}
+
+/// A quoted parameter. Browsers write a quote inside it as `%22`.
+priv fn parameter(header: str, name: str) -> Option<str> {
+    let start = "; $name=\""
+    let at = std.text.find(header, start) ?? return .None
+    let from = at + start.len()
+    let to = std.text.find_from(header, "\"", from) ?? return .None
+    .Some(header[from..to].clone().replace("%22", "\""))
+}

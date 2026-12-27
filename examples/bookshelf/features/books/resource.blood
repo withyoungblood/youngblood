@@ -1,0 +1,22 @@
+/// What books add to the app: a menu entry, pages, JSON endpoints, MCP tools and an admin table.
+namespace bookshelf.books
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "books",
+        menu: .Some(("Books", "/books")),
+        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+        // Open pages and apps hear when books change.
+        live: [youngblood.live.Watched { table: "books", everyone: true }],
+        // The admin finds the other columns by itself.
+        admin: [youngblood.admin.Table {
+            table: "books", singular: "book", plural: "books", title: "title",
+            fields: [
+                youngblood.admin.Field { column: "title", max_chars: MAX_CHARS },
+                youngblood.admin.Field { column: "author", max_chars: MAX_CHARS },
+            ],
+        }],
+    }
+}

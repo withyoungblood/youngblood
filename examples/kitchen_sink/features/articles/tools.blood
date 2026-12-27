@@ -1,0 +1,38 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace kitchen_sink.articles
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_articles", "List articles", .Reads, "Lists the articles that the user can read.", "", [])?,
+        youngblood.mcp.describe("create_article", "Create an article", .Adds,
+            "Saves a new article. Check list_articles first.",
+            r#""title":{"type":"string"},"body":{"type":"string"},"picture_id":{"type":"integer","description":"The id of a file that was uploaded to /api/v1/files"}"#, ["title", "body"])?,
+        youngblood.mcp.describe("update_article", "Update an article", .Replaces,
+            "Changes one of the user's articles. Leave a field out to keep its current value. Null empties an optional number, time, file or reference.",
+            r#""id":{"type":"integer","description":"An id from list_articles"},"changes":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"},"picture_id":{"type":["integer","null"],"description":"The id of a file that was uploaded to /api/v1/files"},"updated_at":{"type":"integer","description":"What list_articles said. The change is refused if the article has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ArticleChanges { id: i64, changes: ArticleUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_articles" => youngblood.mcp.answer(article_list(list_articles(viewer)?)),
+        "create_article" => {
+            let args = call.decode<NewArticle>()?
+            let input = ArticleInput { title: args.title, body: args.body, picture_id: args.picture_id }
+            youngblood.mcp.answer(article_json(create_article(viewer, input)?))
+        }
+        "update_article" => {
+            let args = call.decode<ArticleChanges>()?
+            let old = get_article(viewer, args.id)?
+            youngblood.mcp.answer(article_json(update_article(viewer, old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

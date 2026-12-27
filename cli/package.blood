@@ -1,0 +1,16 @@
+/// The `youngblood` command, with its templates inside.
+Package {
+    name: "youngblood_cli"
+    version: "0.1.0"
+    entry: "youngblood_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        // `youngblood doctor` finds and opens an app's database with the code that the app itself uses.
+        Dep { name: "youngblood", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "youngblood.mysql", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "youngblood.postgres", caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

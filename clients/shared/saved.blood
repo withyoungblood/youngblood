@@ -1,0 +1,60 @@
+/// Keeps the session between launches, in the Keychain of a Mac or an iPhone, or encrypted on an Android phone.
+///
+/// Nothing is saved on other systems: a plain file would let any program that can read it act as the user.
+namespace youngblood.client
+
+pub service SavedSession {
+    /// The session from the last launch, if there is one that can be read.
+    fn read() -> Option<Session>
+    /// Replaces the saved session, and returns whether it did. If not, an older one can still be there.
+    fn write(session: Session) -> bool
+    /// Returns whether no session is saved any more.
+    fn erase() -> bool
+}
+
+priv fn service_name(app: str) -> str { "youngblood.$app" }
+
+/// Each server has its own saved session, so that a token never goes to another server.
+pub layer SavedSession.Keychain(app: str, server: str): SavedSession needs { ui.desktop.CredentialHost, std.sys.Stdio } {
+    fn read() -> Option<Session> {
+        let bytes = ui.desktop.CredentialHost.get(service_name(app), server) catch {
+            e => {
+                report("read", e)
+                return .None
+            }
+        }
+        // Another version of the app may have saved something else.
+        (try std.json.decode_bytes<Session>(bytes)).ok()
+    }
+
+    fn write(session: Session) -> bool {
+        try {
+            ui.desktop.CredentialHost.set(service_name(app), server, std.json.encode(session))?
+            true
+        } catch {
+            e => {
+                report("save", e)
+                false
+            }
+        }
+    }
+
+    fn erase() -> bool {
+        try {
+            ui.desktop.CredentialHost.delete(service_name(app), server)?
+            true
+        } catch {
+            ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.Unsupported => true,
+            e => {
+                report("remove", e)
+                false
+            }
+        }
+    }
+}
+
+/// Says what went wrong, but never what was saved.
+priv fn report(action: str, e: ui.desktop.CredentialError) needs { std.sys.Stdio } {
+    if e is .NotFound | .Unsupported { return }
+    std.sys.Stdio.eprintln("warning: could not $action the session in the Keychain: $e")
+}

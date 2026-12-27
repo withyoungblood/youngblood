@@ -1,0 +1,52 @@
+/// The `youngblood` command.
+namespace youngblood_cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Screen.Terminal } {
+        let words: Vec<str> = []
+        let at: u64 = 0
+        while std.sys.Env.arg(at) is .Some(word) {
+            words.push(word)
+            at += 1
+        }
+        if words.is_empty() { show_logo() }
+        try {
+            run(parse(words)?)?
+        } catch { Problem { message } => { std.sys.Stdio.eprintln(marked("✗", RED, "error: $message", .Err)); 1 } }
+    }
+}
+
+priv fn run(command: Command) -> u8
+    needs {
+        Screen, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+        std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks,
+    }
+    fails { Problem }
+{
+    match command {
+        .Help { path, is_asked } => {
+            let text = overview()
+            for t in topics() { if t.path == path { text = help_for(t) } }
+            if is_asked { say(text); 0 } else { std.sys.Stdio.eprintln(text); 1 }
+        }
+        .Version => show_versions()?,
+        .New { name, library, database, wasm, dry_run } => create_app(name, library, database, wasm, dry_run)?,
+        .Scaffold { name, fields, plural, dry_run } => generate_scaffold(name, fields, plural, dry_run)?,
+        .Migration { name, dry_run } => generate_migration(name, dry_run)?,
+        .Job { name, dry_run } => generate_job(name, dry_run)?,
+        .Authentication { dry_run } => generate_authentication(dry_run)?,
+        .Update { library, dry_run } => update(library, dry_run)?,
+        .Serve => serve()?,
+        .Doctor => doctor()?,
+        .Deploy { is_sure, dry_run } => deploy(is_sure, dry_run)?,
+        .SetUpBackup => setup_backup()?,
+        .RestoreBackup { time, dry_run } => restore_backup(time, dry_run)?,
+        .CreateAdmin { email } => create_admin(email)?,
+        .Console { expression, sandbox, json } => open_console(expression, sandbox, json)?,
+        .Whiteboard => youngblood_cli.whiteboard.show()?,
+        .StopWhiteboard => youngblood_cli.whiteboard.stop()?,
+        .WhiteboardServer { port } => youngblood_cli.whiteboard.serve(port)?,
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }

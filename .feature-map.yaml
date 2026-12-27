@@ -1,0 +1,10 @@
+# Feature Map CLI configuration
+features_dir: .features
+apps:
+  - library
+  - cli
+  - clients
+required_sections:
+  - purpose
+  - entry_points
+min_cli_version: "1.0.0"

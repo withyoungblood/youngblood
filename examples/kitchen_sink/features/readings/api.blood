@@ -1,0 +1,132 @@
+/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace kitchen_sink.readings
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct ReadingJson {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the reading since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+    @youngblood.api.Schema(example: "12")
+    pub value: i64,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub taken_at: i64,
+    /// The id of an item.
+    @youngblood.api.Schema(example: "1")
+    pub item_id: i64,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct ReadingList { pub readings: Vec<ReadingJson> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewReading {
+    @youngblood.api.Schema(example: "12")
+    pub value: i64,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub taken_at: i64,
+    /// The id of an item.
+    @youngblood.api.Schema(example: "1")
+    pub item_id: i64,
+}
+
+/// Leave a field out to keep its current value.
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct ReadingUpdate {
+    @youngblood.api.Schema(example: "12")
+    pub value: Option<i64>,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub taken_at: Option<i64>,
+    /// The id of an item.
+    @youngblood.api.Schema(example: "1")
+    pub item_id: Option<i64>,
+    /// What it was when you read the reading. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/readings", summary: "List readings",
+            answer: youngblood.api.shape<ReadingList>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/readings", summary: "Create a reading",
+            body: youngblood.api.shape<NewReading>(mut parts),
+            status: 201, answer: youngblood.api.shape<ReadingJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/readings/{id}", summary: "Get a reading",
+            answer: youngblood.api.shape<ReadingJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/readings/{id}", summary: "Update a reading",
+            body: youngblood.api.shape<ReadingUpdate>(mut parts),
+            answer: youngblood.api.shape<ReadingJson>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/readings/{id}", summary: "Delete a reading",
+            detail: "Records that need this reading are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, reading_list(list_readings(viewer)?)),
+        "create" => {
+            let sent = youngblood.api.body<NewReading>(req)?
+            let input = ReadingInput {
+                value: .Some(sent.value),
+                taken_at: .Some(sent.taken_at),
+                item_id: .Some(sent.item_id),
+            }
+            http.Response.json(201, reading_json(create_reading(viewer, input)?))
+        }
+        "get" => http.Response.json(200, reading_json(get_reading(viewer, youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<ReadingUpdate>(req)?
+            let old = get_reading(viewer, youngblood.web.path_id(req)?)?
+            http.Response.json(200, reading_json(update_reading(viewer, old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_reading(viewer, youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what a reading already has for the fields that were left out.
+priv fn merged(move old: Reading, move sent: ReadingUpdate) -> ReadingInput {
+    ReadingInput {
+        value: .Some(sent.value ?? old.value),
+        taken_at: .Some(sent.taken_at ?? old.taken_at),
+        item_id: .Some(sent.item_id ?? old.item_id),
+    }
+}
+
+priv fn reading_list(readings: Vec<Reading>) -> ReadingList {
+    ReadingList { readings: [reading_json(r) for r in readings] }
+}
+
+priv fn reading_json(r: Reading) -> ReadingJson {
+    ReadingJson {
+        id: r.id,
+        updated_at: r.updated_at,
+        value: r.value,
+        taken_at: r.taken_at,
+        item_id: r.item_id,
+    }
+}

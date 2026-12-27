@@ -1,0 +1,48 @@
+/// Decides whether to read a request's body, from its headers alone.
+///
+/// The web server keeps a body in memory until it is complete, and a route may allow many megabytes. So
+/// nobody can send a large one before it is clear that they may.
+namespace youngblood.web
+
+/// A smaller body is read first and checked afterwards. The answer to a refused form is then sure to arrive,
+/// whereas a browser that is still sending may miss it.
+priv const MAX_UNCHECKED_BYTES: u64 = 65_536
+
+pub layer Gate(move site: Site, move plan: youngblood.Plan): http.HeadGate
+    needs { youngblood.App, youngblood.accounts.Auth, youngblood.admin.AdminSite, youngblood.files.Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+{
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if !req.head.chunked && req.head.content_length <= MAX_UNCHECKED_BYTES { return http.HeadVerdict.for_head(req.head) }
+        try {
+            if accepts_body(req, site, plan)? { return http.HeadVerdict.for_head(req.head) }
+            // The same answer as if the body had been read, because it is refused before that matters.
+            .Reply(finish(req, site, plan))
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: database: $e")
+                let answer = if req.route_id() == MCP { youngblood.mcp.database_failure() } else { failure(req, plan) }
+                .Reply(with_security_headers(with_cors(move answer, req, site), site, PAGE_POLICY))
+            }
+        }
+    }
+}
+
+/// Whether to read a large body. This must return true for every request that `respond` would act on, other
+/// than one with a method that has no use for a body.
+priv fn accepts_body(req: http.Request, site: Site, plan: youngblood.Plan) -> bool needs { youngblood.accounts.Auth, sql.Db } fails { sql.Error } {
+    if http.unmatched_response(req).is_some() || req.method() is .Get | .Head { return false }
+    if !plan.info.has_accounts && !is_for_site(req, site) { return false }
+    let route = req.route_id()
+    if route >= ENDPOINT_FIRST {
+        let .Some(token) = api_token(req, site, plan.info.id) else { return false }
+        return youngblood.api.accepts_body(plan.endpoints[(route - ENDPOINT_FIRST).to_u64()], token, plan.info.has_accounts)?
+    }
+    if route == MCP { return youngblood.mcp.accepts_body(req, site.origins, plan.info.has_accounts)? }
+    if !is_from_site(req, site) { return false }
+    if youngblood.admin.is_admin_route(route) { return youngblood.admin.accepts_body(req, plan.info.id)? }
+    match route {
+        SIGN_IN_POST | SIGN_UP_POST | SIGN_OUT_POST | FORGOT_POST | RESET_POST => true, // their routes allow only a small one
+        _ if !plan.info.has_accounts => true,
+        _ => youngblood.accounts.Auth.current_user(session_cookie(req, plan.info.id) ?? "")?.is_some(),
+    }
+}

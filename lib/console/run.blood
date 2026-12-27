@@ -1,0 +1,397 @@
+/// Answers a request from the database.
+///
+/// Table and column names come from the admin's list and the database's own schema, never from the line. Values are
+/// always bound as parameters. A hidden column gets the same answer as one that doesn't exist, because a filter on
+/// it would reveal its value.
+namespace youngblood.console
+
+priv const MAX_SQL_ROWS: u64 = 1_000
+priv const BUSY: str = "another program is writing to the database, such as a console with --sandbox. Try again when it stops."
+priv const HELP: str = """
+tables                                       all tables, with the number of records
+books                                        the newest records
+books.columns                                the columns of books
+books.where(rating >= 4, title ~ "mid")      also = != < > <=, and ~ for "contains"
+books.where(rating: null).order(title, id: desc).limit(5).offset(10)
+books.where(is_read: true).count
+books.first, books.last, books.all
+books.find(3)
+books.create(title: "Emma", owner_id: 1)
+books.update(3, title: "Persuasion")
+books.delete(3)
+SELECT count(*) FROM books                   a statement in SQL
+exit                                         stop the console
+
+Empty text is "". Other empty values are null.
+A time is in UTC, such as "2026-12-26T10:00", or in seconds since 1970.
+Changes follow the admin's rules and go in its log. Changes in SQL do not.
+"""
+
+pub fn run(request: Request) -> Answer needs { youngblood.admin.AdminSite, sql.Db } fails { Problem, sql.Error } {
+    try {
+        match request {
+            .Nothing | .Exit => .Said(""),
+            .Help => .Said(HELP.trim()),
+            .Tables => list_tables()?,
+            .Columns { table } => list_columns(open_table(table)?),
+            .List { table, filters, order, limit, offset } => list(open_table(table)?, filters, order, limit, offset)?,
+            .One { table, filters, order, last } => one(open_table(table)?, filters, order, last)?,
+            .Count { table, filters } => {
+                let source = open_table(table)?
+                .Number(sql"SELECT count(*) FROM ${sql.ident(source.table.table)} r WHERE ${conditions(source, filters)?}".scalar<i64>()?)
+            }
+            .Find { table, id } => find(open_table(table)?, id)?,
+            .Create { table, values } => save(open_table(table)?, .None, values)?,
+            .Update { table, id, values } => save(open_table(table)?, .Some(id), values)?,
+            .Delete { table, id } => delete(open_table(table)?, id)?,
+            .Sql { text } => run_sql(text)?,
+        }
+    } catch {
+        sql.Error.Busy | sql.Error.Timeout => fail problem(BUSY),
+        sql.Error.Usage => fail problem("the database cannot run this. Try a shorter line."),
+        _ => ?,
+    }
+}
+
+/// A table and the columns of it that may be shown.
+priv struct Source { table: youngblood.admin.Table, columns: Vec<youngblood.admin.ColumnInfo> }
+
+priv fn open_table(name: str) -> Source needs { youngblood.admin.AdminSite, sql.Db } fails { Problem, sql.Error } {
+    let table = find_table(name)?
+    Source { columns: youngblood.admin.columns_of(table)?, table }
+}
+
+/// Finds `access_tokens` by its own name, `access_token`, `Access token` or `AccessToken`.
+priv fn find_table(name: str) -> youngblood.admin.Table needs { youngblood.admin.AdminSite } fails { Problem } {
+    let tables = youngblood.admin.all_tables()
+    let wanted = plain(name)
+    for t in tables { if plain(t.table) == wanted { return t.clone() } }
+    for t in tables { if plain(t.singular) == wanted { return t.clone() } }
+    let close = [t.table.clone() for t in tables if is_close(wanted, plain(t.table)) || is_close(wanted, plain(t.singular))]
+    let hint = if close.is_empty() { "Type tables to see all tables." } else { "Did you mean ${std.text.join(close, " or ")}?" }
+    fail problem("there is no table called $name. $hint")
+}
+
+priv fn plain(name: str) -> str { std.text.lower(name).replace("_", "").replace(" ", "") }
+
+priv fn is_close(wanted: str, name: str) -> bool {
+    std.text.damerau_levenshtein(wanted, name, 2).is_some() || wanted.len() > 2 && name.contains(wanted)
+}
+
+priv fn find_column(source: Source, name: str) -> youngblood.admin.ColumnInfo fails { Problem } {
+    for c in source.columns { if std.text.eq_ignore_ascii_case(c.name, name) { return c.clone() } }
+    let names = std.text.join([c.name.clone() for c in source.columns], ", ")
+    fail problem("${source.table.table} has no column called $name. Its columns are $names.")
+}
+
+priv fn list_tables() -> Answer needs { youngblood.admin.AdminSite, sql.Db } fails { sql.Error } {
+    let rows: Vec<Vec<Cell>> = []
+    for t in youngblood.admin.all_tables() {
+        rows.push([.Text(t.table.clone()), .Number(sql"SELECT count(*) FROM ${sql.ident(t.table)}".scalar<i64>()?)])
+    }
+    .Rows { columns: ["table", "records"], rows, more: false, noun: "table" }
+}
+
+priv fn list_columns(source: Source) -> Answer {
+    let rows: Vec<Vec<Cell>> = []
+    for c in source.columns { rows.push([.Text(c.name.clone()), .Text(kind_name(c.kind)), .Flag(c.required)]) }
+    .Rows { columns: ["name", "type", "required"], rows, more: false, noun: "column" }
+}
+
+priv fn kind_name(kind: youngblood.admin.ColumnKind) -> str {
+    match kind {
+        .Id => "id",
+        .Text => "text",
+        .Number => "number",
+        .Flag => "true or false",
+        .Time => "time",
+        .Reference { table } => "reference to $table",
+        .Choice { options } => "one of ${std.text.join(options, ", ")}",
+        .Binary => "binary",
+    }
+}
+
+priv fn list(source: Source, filters: Vec<Filter>, order: Vec<Order>, limit: i64, offset: i64) -> Answer
+    needs { sql.Db }
+    fails { Problem, sql.Error }
+{
+    if limit < 0 || offset < 0 { fail problem("a limit or offset must be 0 or more.") }
+    let shown = std.num.min(limit, std.i64.MAX - 1)
+    let sorted = sorting(source, order, true, false)?
+    let rows = select(source, sql"WHERE ${conditions(source, filters)?} ORDER BY $sorted LIMIT ${shown + 1} OFFSET $offset")?
+    let more = rows.len() > shown.to_u64()
+    if more { rows.truncate(shown.to_u64()) }
+    .Rows { columns: names_of(source), rows, more }
+}
+
+/// Without an order, the first record is the oldest, as in Rails.
+priv fn one(source: Source, filters: Vec<Filter>, order: Vec<Order>, last: bool) -> Answer
+    needs { sql.Db }
+    fails { Problem, sql.Error }
+{
+    let sorted = sorting(source, order, !order.is_empty(), last)?
+    let rows = select(source, sql"WHERE ${conditions(source, filters)?} ORDER BY $sorted LIMIT 1")?
+    let .Some(cells) = rows.get_cloned(0) else {
+        fail problem(if filters.is_empty() { "${source.table.table} is empty." } else { "no record in ${source.table.table} matches." })
+    }
+    .Record { columns: names_of(source), cells }
+}
+
+priv fn find(source: Source, id: i64) -> Answer needs { sql.Db } fails { Problem, sql.Error } {
+    let rows = select(source, sql"WHERE r.${youngblood.db.row_id()} = $id")?
+    let .Some(cells) = rows.get_cloned(0) else { fail no_record(source.table, id) }
+    .Record { columns: names_of(source), cells }
+}
+
+priv fn no_record(table: youngblood.admin.Table, id: i64) -> Problem { problem("there is no ${table.singular} with the id $id.") }
+
+priv fn names_of(source: Source) -> Vec<str> { [c.name.clone() for c in source.columns] }
+
+/// The id decides between records that are otherwise equal, so that an order is always the same.
+priv fn sorting(source: Source, order: Vec<Order>, newest_first: bool, reversed: bool) -> sql.Query needs { sql.Db } fails { Problem } {
+    let sorted = sql.begin(4, 64)
+    for o in order {
+        sorted.push_query(sql"r.${sql.ident(find_column(source, o.column)?.name)}")
+        sorted.lit(if o.descending != reversed { " DESC, " } else { " ASC, " })
+    }
+    sorted.push_query(sql"r.${youngblood.db.row_id()}")
+    sorted.lit(if newest_first != reversed { " DESC" } else { " ASC" })
+    sorted.finish()
+}
+
+priv fn conditions(source: Source, filters: Vec<Filter>) -> sql.Query needs { sql.Db } fails { Problem } {
+    let all = sql.begin(4, 64)
+    all.lit("1 = 1")
+    for f in filters {
+        all.lit(" AND ")
+        all.push_query(condition(find_column(source, f.column)?, f)?)
+    }
+    all.finish()
+}
+
+priv fn condition(column: youngblood.admin.ColumnInfo, filter: Filter) -> sql.Query needs { sql.Db } fails { Problem } {
+    let name = sql.ident(column.name)
+    if filter.value == .Null {
+        // An optional text is stored as "", so an empty list would look like every record has one.
+        if filter.how == .Is && !column.nullable && column.kind == .Text { fail problem("${column.name} is never null. To find empty text, use ${column.name}: \"\".") }
+        return match filter.how {
+            .Is => sql"r.$name IS NULL",
+            .IsNot => sql"r.$name IS NOT NULL",
+            _ => fail problem("with null, use only = or !=."),
+        }
+    }
+    let is_text = column.kind is .Text | .Choice { .. }
+    if filter.how == .Contains {
+        let .Text(part) = filter.value else { fail problem("after ~, put the text in quotes.") }
+        if !is_text { fail problem("~ is only for text. ${column.name} is ${described(column.kind)}.") }
+        return youngblood.db.contains(youngblood.db.as_text(sql"r.$name"), part)
+    }
+    if column.kind == .Flag && !(filter.how is .Is | .IsNot) { fail problem("${column.name} is true or false. Use only = or !=.") }
+    let value = value_to_store(column, filter.value)?
+    match filter.how {
+        .Is | .Contains => sql"r.$name = $value",
+        // Unlike !=, this also finds the records that have no value.
+        .IsNot => youngblood.db.differs(sql"r.$name", sql"$value"),
+        .Less => sql"r.$name < $value",
+        .AtMost => sql"r.$name <= $value",
+        .More => sql"r.$name > $value",
+        .AtLeast => sql"r.$name >= $value",
+    }
+}
+
+/// The value as the database holds it. A number in a text column counts as text.
+priv fn value_to_store(column: youngblood.admin.ColumnInfo, value: Value) -> sql.Val fails { Problem } {
+    match (column.kind, value) {
+        (.Text, .Text(text)) | (.Choice { .. }, .Text(text)) => sql.text(text),
+        (.Text, .Number(n)) | (.Choice { .. }, .Number(n)) => sql.text("$n"),
+        (.Id, .Number(n)) | (.Number, .Number(n)) | (.Reference { .. }, .Number(n)) | (.Time, .Number(n)) => sql.int(n),
+        (.Flag, .Flag(is_true)) => sql.int(if is_true { 1 } else { 0 }),
+        (.Time, .Text(text)) => sql.int(seconds_of(column.name, text)?),
+        _ => fail problem("${column.name} is ${described(column.kind)}."),
+    }
+}
+
+priv fn described(kind: youngblood.admin.ColumnKind) -> str {
+    match kind {
+        .Id | .Number => "a whole number",
+        .Text => "text. Put the text in quotes",
+        .Flag => "true or false",
+        .Time => "a time, such as \"2026-12-26\" or \"2026-12-26T10:00\"",
+        .Reference { table } => "the id of a record in $table",
+        .Choice { .. } => kind_name(kind),
+        .Binary => "binary. The console cannot use it",
+    }
+}
+
+priv fn seconds_of(column: str, text: str) -> i64 fails { Problem } {
+    youngblood.admin.seconds_of(text) ?? fail problem("$column is ${described(.Time)}.")
+}
+
+priv fn select(source: Source, rest: sql.Query) -> Vec<Vec<Cell>> needs { sql.Db } fails { sql.Error } {
+    let columns = sql.begin(8, 128)
+    for i in 0..source.columns.len() {
+        if i > 0 { columns.lit(", ") }
+        let name = sql.ident(source.columns[i].name)
+        // Only the size of a file is shown, so there is no need to load it.
+        columns.push_query(if source.columns[i].kind == .Binary { sql"length(r.$name)" } else { sql"r.$name" })
+    }
+    let (text, values) = sql"SELECT ${columns.finish()} FROM ${sql.ident(source.table.table)} r $rest".build(sql.Db.dialect())?
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, text, values, 0)? else { fail sql.Error.Internal }
+    [[cell_of(source.columns[i].kind, record.vals[i]) for i in 0..source.columns.len()] for record in rows.items]
+}
+
+priv fn cell_of(kind: youngblood.admin.ColumnKind, value: sql.Val) -> Cell {
+    match (kind, value) {
+        (.Flag, .Int(n)) if n == 0 || n == 1 => .Flag(n == 1),
+        (.Time, .Int(n)) => .Time(n),
+        (.Binary, .Int(n)) => .Binary { bytes: n.to_u64() },
+        _ => plain_cell(value),
+    }
+}
+
+priv fn plain_cell(value: sql.Val) -> Cell {
+    match value {
+        .Null => .Null,
+        .Bool(b) => .Flag(b),
+        .Int(n) => .Number(n),
+        .Real(n) => .Real(n),
+        .Text(text) => .Text(text.clone()),
+        .Bytes(bytes) | .Ext { bytes, .. } => .Binary { bytes: bytes.len() },
+    }
+}
+
+priv fn save(source: Source, id: Option<i64>, values: Vec<(str, Value)>) -> Answer
+    needs { youngblood.admin.AdminSite, sql.Db }
+    fails { Problem, sql.Error }
+{
+    let form: Vec<(str, str)> = []
+    for v in values {
+        if source.table.secrets.any({ s => s.name == v.0 }) { fail problem("set the ${v.0} in the admin at /admin. A terminal can keep a copy of it.") }
+        let column = find_column(source, v.0)?
+        if !column.can_write { fail problem("${column.name} cannot be changed.") }
+        if form.any({ f => f.0 == column.name }) { fail problem("${column.name} is there twice.") }
+        form.push((column.name.clone(), form_text(column, v.1)?))
+    }
+    let missing = [c.name.clone() for c in source.columns if id.is_none() && c.required && !form.any({ f => f.0 == c.name })]
+    let table = source.table
+    if table.can_create && !missing.is_empty() { fail problem("a new ${table.singular} also needs ${std.text.join(missing, ", ")}.") }
+    let saved = try { youngblood.admin.operator_save(table, id, form)? } catch {
+        youngblood.admin.Invalid { message } => fail problem(message),
+        youngblood.admin.Missing { .. } => fail no_record(table, id ?? 0),
+        youngblood.admin.Conflict { labels } => fail problem("$labels changed at the same time. Try again."),
+        youngblood.admin.Unavailable { .. } => fail problem("the computer cannot supply random bytes. Try again."),
+        sql.Error.UniqueViolation => fail problem("another ${table.singular} already has one of these values."),
+        sql.Error.ForeignKeyViolation => fail problem("one of the linked records does not exist."),
+        sql.Error.Constraint => fail problem("the database refused one of these values."),
+        _ => ?,
+    }
+    find(source, saved)?
+}
+
+/// The value as the admin's form would send it.
+priv fn form_text(column: youngblood.admin.ColumnInfo, value: Value) -> str fails { Problem } {
+    if value == .Null {
+        if !column.nullable { fail problem(if column.kind == .Text && !column.required { "${column.name} cannot be null. For empty text, use \"\"." } else { "${column.name} cannot be null." }) }
+        return ""
+    }
+    match value_to_store(column, value)? {
+        .Text(text) => {
+            // The admin would drop them without a word, because its form has one line.
+            if column.kind == .Text && !column.is_long && (text.contains("\n") || text.contains("\r")) { fail problem("${column.name} can have only one line. Leave out the line breaks.") }
+            text.clone()
+        }
+        .Int(n) if column.kind == .Time => {
+            // The same form as the admin's, or an unchanged time would count as a change.
+            let text = youngblood.web.time_value(.Some(n))
+            if text == "$n" { fail problem("${column.name} is ${described(.Time)}.") }
+            text
+        }
+        .Int(n) => "$n",
+        _ => "",
+    }
+}
+
+priv fn delete(source: Source, id: i64) -> Answer needs { youngblood.admin.AdminSite, sql.Db } fails { Problem, sql.Error } {
+    let table = source.table
+    try { youngblood.admin.operator_delete(table, id)? } catch {
+        youngblood.admin.Invalid { message } => fail problem(message),
+        youngblood.admin.Missing { .. } => fail no_record(table, id),
+        sql.Error.ForeignKeyViolation | sql.Error.Constraint => {
+            let blocks = std.text.join(youngblood.admin.what_blocks(table, id)?, ", ")
+            fail problem("cannot delete ${table.singular} $id. Other records need it: $blocks.")
+        }
+        _ => ?,
+    }
+    .Said("Deleted ${table.singular} $id.")
+}
+
+priv fn run_sql(text: str) -> Answer needs { youngblood.admin.AdminSite, sql.Db } fails { Problem, sql.Error } {
+    let effect = if sql.Db.dialect() == .Sqlite { check_sql(text, guarded_tables()?)? } else { check_server_sql(text, guarded_tables()?)? }
+    try {
+        match effect {
+            .Reads => {
+                // In a transaction, because in Postgres a statement that fails would otherwise spoil the rest of a sandbox.
+                sql.tx(|mut tx: sql.Tx| -> Answer {
+                    let .Rows { rows } = sql.Db.run(.In(tx.id()), .Query, text, [], 0)? else { fail sql.Error.Internal }
+                    sql_rows(rows)
+                })?
+            }
+            .Writes => write_sql(text)?,
+        }
+    } catch {
+        sql.Error.Syntax { at } => fail problem(syntax_message(text, at)),
+        sql.Error.NotFound => fail problem("the statement has a table or column that does not exist. Type tables to see all tables, or books.columns for the columns of books."),
+        sql.Error.Internal => fail problem("the database cannot complete this statement. Try a simpler one."),
+        sql.Error.UniqueViolation => fail problem("another record already has one of these values. Nothing changed."),
+        sql.Error.ForeignKeyViolation => fail problem("other records need this one, or a linked record does not exist. Nothing changed."),
+        sql.Error.Constraint => fail problem("the database refused one of these values. Nothing changed."),
+        sql.Error.Decode => fail problem("the result has text that is not UTF-8, or a number that is too large."),
+        sql.Error.Usage => fail problem("the database cannot run this statement. Put values in the statement instead of ? or :name. Some SQL is not supported, such as WITH RECURSIVE in SQLite."),
+        sql.Error.Transaction => fail problem("this cannot run in a transaction, and the console always uses one."),
+        _ => ?,
+    }
+}
+
+/// Runs in a transaction, so that a statement that fails halfway changes nothing.
+priv fn write_sql(text: str) -> Answer needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Answer {
+        if sql.Db.dialect() != .Sqlite && !gives_rows(text) {
+            let .Exec { changes } = sql.Db.run(.In(tx.id()), .Exec, text, [], 0)? else { fail sql.Error.Internal }
+            return .Changed { count: changes }
+        }
+        let .Rows { rows } = sql.Db.run(.In(tx.id()), .Returning, text, [], 0)? else { fail sql.Error.Internal }
+        // Without RETURNING there are no columns.
+        if rows.columns.is_empty() && sql.Db.dialect() == .Sqlite { .Changed { count: tx.scalar<i64>(sql"SELECT changes()")? } } else { sql_rows(rows) }
+    })?
+}
+
+/// Leaves out any column whose name looks secret, in case `check_sql` missed it.
+priv fn sql_rows(rows: sql.Rows) -> Answer {
+    let shown = [i for i in 0..rows.columns.len() if !youngblood.admin.is_secret_name(rows.columns[i])]
+    let count = std.num.min(rows.items.len(), MAX_SQL_ROWS)
+    .Rows {
+        columns: [rows.columns[i].clone() for i in shown],
+        rows: [[plain_cell(rows.items[r].vals[i]) for i in shown] for r in 0..count],
+        more: rows.items.len() > count,
+    }
+}
+
+/// Every table that has something to hide, whether or not the admin lists it.
+priv fn guarded_tables() -> Vec<Guarded> needs { youngblood.admin.AdminSite, sql.Db } fails { sql.Error } {
+    let guarded: Vec<Guarded> = []
+    let names = youngblood.db.tables()?
+    for v in youngblood.db.views()? { names.push(v.clone()) }
+    for name in names {
+        let hidden = youngblood.admin.hidden_columns(name)?
+        if !hidden.is_empty() { guarded.push(Guarded { table: name.clone(), hidden }) }
+    }
+    guarded
+}
+
+priv fn syntax_message(text: str, at: u64) -> str {
+    let start = text.floor_char_boundary(std.num.min(at, text.len()))
+    let rest = text[start..text.len()].trim()
+    let end = rest.floor_char_boundary(std.num.min(rest.len(), 30))
+    if at == 0 || rest.is_empty() { return "the statement has a mistake, or is not complete." }
+    "the statement has a mistake at: ${rest[0..end]}"
+}

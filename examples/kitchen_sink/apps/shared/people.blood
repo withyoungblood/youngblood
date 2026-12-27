@@ -1,0 +1,12 @@
+/// How the apps show people. Every column here has to be in the JSON of `/api/v1/people`.
+namespace kitchen_sink.client
+
+pub fn people() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "people", one: "person", label: "People", title: "name",
+        fields: [
+            youngblood.client.Field { column: "name", label: "Name", kind: .Text },
+            youngblood.client.Field { column: "email", label: "Email", kind: .Text, is_optional: true },
+        ],
+    }
+}

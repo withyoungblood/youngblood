@@ -1,0 +1,173 @@
+/// `youngblood update`, which first brings in what is new in the tool itself, and then updates the app with the new tool.
+///
+/// Only the command that install.sh put in place replaces itself. It is the one with install.sh's record next to its folder. A tool
+/// that was built elsewhere, such as in bin/check-example, has none.
+namespace youngblood_cli
+
+/// What install.sh wrote about the command, in the install folder: the commit it was built from, `changed` if the clone had changes
+/// that weren't committed, `unknown`, or `release`.
+priv const RECORD: str = "installed"
+/// Set for the new tool, so that it goes straight to the app. An older tool sets it for a newer one, so keep the name.
+priv const TOOL_IS_NEW: str = "YOUNGBLOOD_TOOL_IS_NEW"
+priv const CHECK_TIMEOUT_NS: u64 = 30_000_000_000
+
+@derive(Eq, Show)
+priv enum Tool {
+    /// This isn't the installed command.
+    LeftAlone,
+    /// GitHub didn't say what is newest.
+    Unknown,
+    /// There is nothing newer, or this is a dry run.
+    Checked,
+    Replaced { home: str },
+}
+
+priv fn update(library: str, dry_run: bool) -> u8
+    needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    // A wrong address has to stop this before it replaces the tool.
+    if !library.is_empty() { let _ = Library.parse(library)? }
+    let tool = if std.sys.Env.var(TOOL_IS_NEW).is_some() { Tool.Checked } else { update_tool(dry_run)? }
+    if tool is .Replaced { home } {
+        let args: Vec<str> = ["$TOOL_IS_NEW=1", "$home/bin/youngblood", "update"]
+        if !library.is_empty() { args.push("--library"); args.push(library.clone()) }
+        say("")
+        return run_program("env", args, "")?
+    }
+    let is_app = (std.sys.Fs.exists(APP) ?? false) || (std.sys.Fs.exists("package.blood") ?? false)
+    let is_only_tool = !is_app && library.is_empty()
+    if tool == .Checked && is_only_tool {
+        say_current("There is no app in this folder.")
+        return 0
+    }
+    if tool == .Unknown {
+        let advice = "Check your internet connection, and try again."
+        if is_only_tool { fail problem("cannot check for a newer youngblood command. $advice") }
+        warn("Cannot check for a newer youngblood command. $advice")
+    }
+    update_app(library, dry_run)?
+}
+
+/// The folder that install.sh uses, if a program at this path can be in it. `path` has no links left in it.
+pub fn install_folder(path: str) -> Option<str> {
+    let end = "/bin/youngblood"
+    if !path.ends_with(end) || path.len() == end.len() { return .None }
+    .Some("${path[0..path.len() - end.len()]}")
+}
+
+/// Whether `newest`, a release or a commit, should replace the tool. A release never goes back to an older one.
+pub fn is_newer(from: Library, installed: str, newest: str) -> bool {
+    if from.pin == "tag" { is_older(from.name, newest) } else { installed != newest }
+}
+
+/// The commit in what `git ls-remote` prints for one branch.
+pub fn commit_in(answer: str) -> Option<str> {
+    let commit = answer.split("\t")[0].clone()
+    if commit.len() < 40 { return .None }
+    for i in 0..commit.len() {
+        let letter = commit.byte(i)
+        if !((letter >= 48 && letter <= 57) || (letter >= 97 && letter <= 102)) { return .None }
+    }
+    .Some(commit)
+}
+
+/// What the installed tool was built from, for the person to read.
+pub fn origin_of(installed: str) -> str {
+    match installed {
+        "changed" => "a clone with changes",
+        _ => if commit_in(installed).is_some() { short(installed) } else { "an unknown commit" },
+    }
+}
+
+/// The release in the address that GitHub sends `releases/latest` to. Without a release, that is the list of them, with no tag.
+pub fn release_in(address: str) -> Option<str> {
+    let parts = address.split("/releases/tag/")
+    if parts.len() != 2 { return .None }
+    let tag = parts[1].clone()
+    if tag.starts_with("v") && release_of(tag).is_some() { .Some(tag) } else { .None }
+}
+
+/// The page with the library's releases on GitHub.
+priv fn releases_of(from: Library) -> str { "${from.url.replace(".git", "")}/releases" }
+
+priv fn short(name: str) -> str { if commit_in(name).is_some() { "${name[0..7]}" } else { name.clone() } }
+
+priv fn update_tool(dry_run: bool) -> Tool needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let home = install_folder(std.sys.Process.self_path() ?? "") ?? ""
+    let installed = if home.is_empty() { "" } else { (std.sys.Fs.read_text("$home/$RECORD") ?? "").trim() }
+    if installed.is_empty() {
+        warn("This youngblood command cannot update itself. Run install.sh to install one that can.")
+        return .LeftAlone
+    }
+    let from = Library.parse(LIBRARY)?
+    let is_release = from.pin == "tag"
+    let .Some(newest) = (if is_release { newest_release(from) } else { newest_commit(from) }) else {
+        return .Unknown
+    }
+    let source = short(newest)
+    if !is_newer(from, installed, newest) {
+        say_current("Youngblood is up to date (${if is_release { from.name.clone() } else { source }}).")
+        return .Checked
+    }
+    if dry_run {
+        say(marked("↑", YELLOW, "There is a newer youngblood command ($source). Run youngblood update to install it.", .Out))
+        return .Checked
+    }
+    say("Updating Youngblood from ${if is_release { from.name.clone() } else { origin_of(installed) }} to $source.")
+    replace_tool(home, from, newest, source)?
+    .Replaced { home }
+}
+
+/// Runs the newer version's own install.sh, in a folder that is there only for that. install.sh replaces the command at the very end.
+priv fn replace_tool(home: str, from: Library, newest: str, source: str) needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let failed = problem("cannot write in $home. Check the permissions of the folder.")
+    // The system releases the lock if this is interrupted.
+    let lock = std.sys.Fs.open("$home/update.lock", .ReadWriteCreate) ?? fail failed
+    defer std.sys.Fs.close(move lock) ?? ()
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail problem("another youngblood update is running. Try again when it stops.")
+    let folder = "$home/update"
+    // One that was interrupted leaves it behind.
+    std.sys.Fs.remove_tree(folder) ?? fail failed
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Fs.make_dir_all(folder) ?? fail failed
+    let get: Vec<str> = if from.pin == "tag" {
+        ["curl", "-fsSL", "--retry", "3", "${releases_of(from)}/download/$newest/install.sh", "-o", "$folder/install.sh"]
+    } else {
+        ["git", "clone", "-q", "--depth", "1", "--branch", from.name.clone(), from.url.clone(), folder.clone()]
+    }
+    if !run_quietly("Downloading Youngblood", "env", without_prompts(get), home)? { fail problem("cannot download the new youngblood command. See the reason above. Nothing changed.") }
+    let install: Vec<str> = ["YOUNGBLOOD_HOME=$home", "sh", "$folder/install.sh"]
+    let is_installed = Step {
+        doing: "Installing Youngblood", done: "Updated Youngblood to $source", plain: "",
+        program: "env", args: without_prompts(install), folder: home.clone(),
+    }.run()?
+    if !is_installed {
+        fail problem("cannot install the new youngblood command. See the reason above. You still have the old command.")
+    }
+}
+
+priv fn newest_commit(from: Library) -> Option<str> needs { Screen, std.sys.Process, std.sys.Stdio } {
+    commit_in(answer_of(["git", "ls-remote", from.url.clone(), "refs/heads/${from.name}"]) ?? return .None)
+}
+
+priv fn newest_release(from: Library) -> Option<str> needs { Screen, std.sys.Process, std.sys.Stdio } {
+    // Only where the page leads, because GitHub's API has a limit for people who aren't signed in.
+    release_in(answer_of(["curl", "-fsSIL", "-o", "/dev/null", "-w", "%{url_effective}", "${releases_of(from)}/latest"]) ?? return .None)
+}
+
+/// What a program prints, or `.None` if it fails, isn't installed or takes too long.
+priv fn answer_of(words: Vec<str>) -> Option<str> needs { Screen, std.sys.Process, std.sys.Stdio } {
+    let command = std.sys.command("env")
+    command.args = without_prompts(words)
+    command.timeout_ns = CHECK_TIMEOUT_NS
+    let done = watch(command, "Checking for a newer Youngblood", .Out) ?? return .None
+    if status_of(done.status) == 0 { .Some(done.stdout.trim()) } else { .None }
+}
+
+/// For `env`. Git fails instead of asking for a password. In a Git hook, the first three name the person's own repository.
+priv fn without_prompts(words: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "GIT_TERMINAL_PROMPT=0"]
+    for word in words { args.push(word.clone()) }
+    args
+}

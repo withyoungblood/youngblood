@@ -1,0 +1,14 @@
+/// The window of a generated Mac app: its layout, its shortcuts, and the loop that sends requests. What it shows
+/// comes from `youngblood.client`, which the phone apps share.
+Package {
+    name: "youngblood.desktop"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "youngblood.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

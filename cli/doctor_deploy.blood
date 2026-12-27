@@ -1,0 +1,109 @@
+/// The part of `youngblood doctor` about putting the app on a server. `youngblood deploy` uses the same checks before it starts.
+/// The programs that it needs are in doctor_tools.blood.
+namespace youngblood_cli
+
+/// Before the first deploy, everything here is optional.
+priv fn check_deploy() -> Vec<Finding> needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let app = app_name()?
+    let config = std.sys.Fs.read_text(DEPLOY_FILE) ?? ""
+    let is_set_up = !config.is_empty() && !needs_address(config, app)
+    let found: Vec<Finding> = [if is_set_up { address_finding(config, app) } else { bad(false, "The app has no server and domain yet. The first deploy asks for them.", "youngblood deploy") }]
+    if is_open_by_mistake(config, app, read_app()?) {
+        found.push(bad(is_set_up, "The app has no accounts. On a server, everyone can read, change and delete its data.", "youngblood generate authentication"))
+    } else if has_no_accounts(read_app()?) { found.push(good("Everyone can use the app without an account, as $DEPLOY_FILE says")) } else { found.push(good("The app has accounts")) }
+    if !is_set_up { return found }
+    let database = app_database()
+    if needs_password(database) {
+        // Without a deploy from this computer, another one can have the password that the database already uses.
+        found.push(bad(true, "There is no $PASSWORD_FILE. If you deployed from another computer, copy the file from there. If not, the first deploy creates it.", "youngblood deploy"))
+    } else if database != .Sqlite && is_there(PASSWORD_FILE) { found.push(good("The password of the database is in $PASSWORD_FILE")) }
+    let backup: Option<Backup> = if database == .Sqlite { backup_in(config, app) } else { .None }
+    let parts = backup_findings(database, backup.clone())
+    let is_complete = backup.is_some() && !parts.any({ f => f.health == .Broken })
+    for f in parts { found.push(f.clone()) }
+    if is_complete { found.push(copies_finding(app)) }
+    if database == .Sqlite && backup.is_none() { found.push(bad(false, "The database on the server has no backup.", "youngblood backup setup")) }
+    // Only the answer counts here. The token itself is never shown.
+    if config.contains("- GITHUB_TOKEN") && (std.sys.Env.var("GITHUB_TOKEN") ?? "").is_empty() && quick_answer("gh", ["auth", "token"]).is_none() {
+        found.push(bad(false, "You are not signed in to GitHub. The build needs this for packages in private repositories.", "gh auth login"))
+    }
+    // Changes that wait for a commit are normal while someone works.
+    found.push(git_finding(false))
+    found
+}
+
+/// Whether the settings name a server and a domain. For settings that still have the example addresses, ask `needs_address` first.
+pub fn address_finding(config: str, app: str) -> Finding {
+    if server_in(config).is_none() { return bad(true, "$DEPLOY_FILE has no server. Add its address below web.", "") }
+    let .Some(domain) = domain_in(config) else { return bad(true, "$DEPLOY_FILE has no domain. Add it after host.", "") }
+    let setting = "${std.text.upper(app)}_URL"
+    if value_of(config, "$setting:") != .Some("https://$domain") {
+        return bad(true, "The addresses in $DEPLOY_FILE are different. Set host to $domain and $setting to https://$domain.", "")
+    }
+    good("The app's address is https://$domain")
+}
+
+/// `source` is the text of app.blood. An app without accounts has to say in its settings that it is for everyone.
+pub fn is_open_by_mistake(config: str, app: str, source: str) -> bool {
+    has_no_accounts(source) && value_of(config, "${std.text.upper(app)}_ACCESS:") != .Some("everyone")
+}
+
+/// Kamal builds from the last commit, so a change that isn't in one would be left out without a word. It reads its own settings
+/// from the folder itself.
+priv fn git_finding(is_needed: bool) -> Finding needs { std.sys.Process } {
+    let commit = "git add --all . && git commit -m \"Deploy the app\""
+    if output_of("git", ["rev-parse", "--verify", "HEAD"], "").is_none() { return bad(is_needed, "The app has no commit in Git. A deploy uses the last commit.", commit) }
+    // Without --no-optional-locks, Git writes in its folder to be faster the next time.
+    let changed = output_of("git", ["--no-optional-locks", "status", "--porcelain", "--", ".", ":!$DEPLOY_FILE", ":!.kamal"], "") ?? return bad(is_needed, "Cannot see which changes are in Git.", "git status")
+    if !changed.is_empty() { return bad(is_needed, "Some changes are not in Git. A deploy uses the last commit.", commit) }
+    good("All changes are in Git")
+}
+
+/// Whether the parts of the backup fit together: the settings, the Dockerfile and the keys.
+priv fn backup_findings(database: Database, backup: Option<Backup>) -> Vec<Finding> needs { std.sys.Fs } {
+    if database != .Sqlite { return [] }
+    let starts_litestream = has_litestream(std.sys.Fs.read_text("Dockerfile") ?? "")
+    let .Some(b) = backup else {
+        if !starts_litestream { return [] }
+        return [bad(true, "The Dockerfile starts Litestream, but $DEPLOY_FILE has no bucket for the backup.", "youngblood backup setup")]
+    }
+    if !starts_litestream { return [bad(true, "$DEPLOY_FILE has a bucket for the backup, but the Dockerfile does not have Litestream.", "youngblood backup setup")] }
+    if (std.sys.Fs.read_text(".kamal/secrets") ?? "").contains(BACKUP_KEYS_FILE) && !(std.sys.Fs.exists(BACKUP_KEYS_FILE) ?? false) {
+        return [bad(true, "There is no $BACKUP_KEYS_FILE. Copy it from the computer where you set up the backup. If it is lost, make new keys.", "youngblood backup setup")]
+    }
+    [good("The backup goes to ${b.place()}")]
+}
+
+/// How long the server may take to answer about the backup.
+priv const BACKUP_TIMEOUT_NS: u64 = 25_000_000_000
+
+/// Asks the running app if its last change is in the bucket. This is the only check that connects to the server.
+priv fn copies_finding(app: str) -> Finding needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(DEPLOYED_FILE) ?? false) { return bad(false, "The backup starts with the first deploy from this computer.", "youngblood deploy") }
+    let command = std.sys.command("kamal")
+    command.args = ["app", "exec", "--reuse", "--quiet", "sh -c '${COPIES.replace("APP", app)}'"]
+    command.timeout_ns = BACKUP_TIMEOUT_NS
+    let done = watch(command, "Asking the server about the backup", .Out) ?? return copies_answer("")
+    copies_answer(done.stdout)
+}
+
+/// An app that nobody changes has an old last copy, and that is fine. So this looks for changes that wait, and not at the age.
+priv const COPIES: str = r#"if ! command -v litestream > /dev/null; then echo no-litestream; exit 0; fi
+if timeout 8 litestream sync -wait -timeout 6 -socket /tmp/litestream.sock /data/APP.db > /dev/null 2>&1; then echo nothing-waits; else echo changes-wait; fi
+timeout 8 litestream ltx -level all -json /data/APP.db 2> /dev/null || echo no-bucket
+exit 0
+"#
+
+/// `answer` is what `COPIES` prints, or empty if the server didn't answer.
+pub fn copies_answer(answer: str) -> Finding {
+    if answer.contains("no-litestream") { return bad(true, "The app on the server has no backup yet. It starts with the next deploy.", "youngblood deploy") }
+    if !answer.contains("nothing-waits") && !answer.contains("changes-wait") {
+        return bad(true, "Cannot ask the app on the server about its backup. Check that the server is on and that the app runs.", "kamal app details")
+    }
+    let times = times_in(answer)
+    let last = times.get_cloned(if times.is_empty() { 0 } else { times.len() - 1 })
+    if answer.contains("no-bucket") { return bad(true, "The server cannot read the backup in the bucket. New changes may have no copy.", "kamal app logs") }
+    let .Some(time) = last else { return bad(true, "The bucket has no copy of the database.", "kamal app logs") }
+    if answer.contains("changes-wait") { return bad(true, "Changes on the server are not in the backup. The last copy is from ${shown_time(time)}.", "kamal app logs") }
+    good("All changes are in the backup. The last one is from ${shown_time(time)}")
+}

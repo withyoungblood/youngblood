@@ -1,0 +1,95 @@
+/// The window as the keyboard and the mouse use it, drawn without opening one.
+namespace youngblood.desktop
+
+/// Forty books, so that the list is longer than the window. The first one is open.
+priv fn library() -> youngblood.client.State {
+    let app = youngblood.client.App {
+        id: "shop", name: "Shop",
+        resources: [
+            youngblood.client.Resource {
+                path: "books", one: "book", label: "Books", title: "title",
+                fields: [
+                    youngblood.client.Field { column: "title", label: "Title", kind: .Text },
+                    youngblood.client.Field { column: "due_at", label: "Due", kind: .Time, is_optional: true },
+                ],
+            },
+            youngblood.client.Resource {
+                path: "authors", one: "author", label: "Authors", title: "name",
+                fields: [youngblood.client.Field { column: "name", label: "Name", kind: .Text }],
+            },
+        ],
+    }
+    let s = youngblood.client.State.new(app, "http://localhost:12080")
+    s.controls = youngblood.client.Controls { picks_times: true }
+    s.session = .Some(youngblood.client.Session { token: "abc", user: youngblood.client.User { id: 1, name: "Ada", email: "ada@example.com" } })
+    for i in 1..41 { s.records.push(youngblood.client.Record { id: i.to_i64(), values: [.Text("Book $i"), .Empty] }) }
+    s.content = .Ready
+    s.selected = .Some(1)
+    s
+}
+
+priv fn open(s: youngblood.client.State) -> ui.Scene<youngblood.client.Msg> {
+    let w = ui.Scene.open<youngblood.client.Msg>(1024, 1040.0, 680.0)
+    w.prefer(.Instant)
+    paint(s, mut w)
+    w
+}
+
+priv fn paint(s: youngblood.client.State, mut w: ui.Scene<youngblood.client.Msg>) {
+    let shell = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+priv fn press(mut s: youngblood.client.State, mut w: ui.Scene<youngblood.client.Msg>, key: ui.KeyIn, command: bool) {
+    w.input_with(mut s, .Key { key, mods: ui.Mods { cmd: command } }, draw, youngblood.client.on_phone)
+    paint(s, mut w)
+}
+
+test "the shortcuts do what their buttons do" {
+    let s = library()
+    let w = open(s)
+    press(mut s, mut w, .Down, false)
+    assert s.selected == .Some(2)
+    press(mut s, mut w, .Up, false)
+    assert s.selected == .Some(1)
+    press(mut s, mut w, .Backspace, true)
+    assert s.deletion is .Some(_)
+    press(mut s, mut w, .Escape, false)
+    assert s.deletion is .None
+    press(mut s, mut w, letter("e"), true)
+    assert s.form is .Some(_)
+    press(mut s, mut w, .Escape, false)
+    assert s.form is .None
+    press(mut s, mut w, letter("n"), true)
+    assert s.form is .Some(_)
+    press(mut s, mut w, letter("2"), true)
+    assert s.form is .None && s.resource == 1
+}
+
+test "the calendar covers the window, and keeps the keys for itself" {
+    let s = library()
+    let w = open(s)
+    press(mut s, mut w, letter("e"), true)
+    w.input_with(mut s, .Activate { id: youngblood.client.form_field(1) }, draw, youngblood.client.on_phone)
+    paint(s, mut w)
+    assert s.picking is .Some(_)
+    let cover = w.rect_of(ui.key("root").child("picker")) ?? ui.Rect.zero()
+    assert cover.x == 0.0 && cover.y == 0.0 && cover.w == 1040.0 && cover.h == 680.0
+    press(mut s, mut w, letter("2"), true)
+    assert s.resource == 0 && s.picking is .Some(_)
+    press(mut s, mut w, .Escape, false)
+    assert s.picking is .None && s.form is .Some(_)
+}
+
+test "a selected record that is out of sight can be scrolled to" {
+    let s = library()
+    s.selected = .Some(40)
+    let w = open(s)
+    let row = selected_row(s) ?? ui.Id.none()
+    assert youngblood.client.bring_into_view(mut w, row) == .Some(true)
+    paint(s, mut w)
+    assert youngblood.client.bring_into_view(mut w, row) == .Some(false)
+    s.selected = .Some(99)
+    assert selected_row(s) is .None
+}

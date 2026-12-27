@@ -1,0 +1,108 @@
+/// People who use the app without signing in.
+namespace youngblood.client
+
+/// Without accounts, it takes the token of `Everyone` for everything. With them, visitors can read the authors.
+layer Open(has_accounts: bool): Core {
+    fn about() -> About fails { Failure } {
+        About { id: "shop", name: "Shop", open_sign_up: false, has_accounts, visitors_can_read: if has_accounts { ["authors"] } else { [] } }
+    }
+    fn sign_in(_email: str, _password: str) -> Session fails { Failure } { fail Failure.WrongPassword }
+    fn sign_up(_name: str, _email: str, _password: str) -> Session fails { Failure } { fail Failure.Unexpected }
+    fn sign_out(_token: str) fails { Failure } { }
+    fn list(token: str, resource: Resource) -> Vec<Record> fails { Failure } {
+        if resource.path == "authors" && (token.is_empty() || !has_accounts) { return [Record { id: 4, values: [.Text("George Eliot")] }] }
+        if has_accounts || token != NO_ACCOUNT { fail Failure.SignedOut }
+        [middlemarch()]
+    }
+    fn create(token: str, _resource: Resource, changes: Vec<Change>) -> Record fails { Failure } {
+        if has_accounts || token != NO_ACCOUNT { fail Failure.SignedOut }
+        Record { id: 5, values: [changes[0].value.clone()] }
+    }
+    fn update(_token: str, _resource: Resource, _id: i64, _changes: Vec<Change>) -> Record fails { Failure } { fail Failure.SignedOut }
+    fn delete(token: str, _resource: Resource, _id: i64) fails { Failure } { if has_accounts || token != NO_ACCOUNT { fail Failure.SignedOut } }
+}
+
+priv fn screen(s: State) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(512, 393.0, 759.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_phone)
+    w
+}
+
+priv fn button(path: Vec<str>) -> ui.Id {
+    let id = home()
+    for key in path { id = id.child(key) }
+    id
+}
+
+test "an app without accounts opens at once, for reading and changing, and saves no session" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, SavedSession.Keychain("shop", "http://localhost:12080") } {
+        provide { Open(false) } {
+            let s = State.resume(shop(), "http://localhost:12080")
+            assert !s.is_inside() && screen(s).rect_of(email_field()) is .None // no form flashes by
+            settle(mut s)
+            assert s.guest == .Everyone && s.content is .Ready && s.records.len() == 1 && s.choices("authors").len() == 1
+            assert screen(s).rect_of(ui.key("root").child("tabs").child("menu")) is .None // there is no account to show
+            s.save_session()
+            assert SavedSession.read() is .None && s.notice == ""
+
+            send(mut s, .OpenResource(1))
+            settle(mut s)
+            send(mut s, .New)
+            send(mut s, .FieldChanged { field: 0, change: typed("Jane Austen") })
+            send(mut s, .Save)
+            settle(mut s)
+            assert s.form is .None && s.is_inside()
+            send(mut s, .Heard { token: s.token(), news: .Changed { resource: "authors" } })
+            assert s.outbox.len() == 1
+        }
+        provide { Open(true) } {
+            // Accounts were added while the app was open.
+            let s = State.new(shop(), "http://localhost:12080")
+            send(mut s, .Answered { number: 1, answer: .About(About { id: "shop", name: "Shop", open_sign_up: false, has_accounts: false }) })
+            settle(mut s)
+            assert !s.is_inside() && s.notice == "Shop has accounts now. Sign in to go on." && s.about is .Some(about) && about.has_accounts
+        }
+    }
+}
+
+test "a visitor sees only what the server opened, and can't change it" {
+    provide { Open(true) } {
+        let s = State.new(shop(), "http://localhost:12080")
+        settle(mut s)
+        assert screen(s).rect_of(button(["sign-in", "form", "visit"])) is .Some(_)
+        send(mut s, .Visit)
+        settle(mut s)
+        assert s.guest == .Visitor && s.resource == 1 && s.records.len() == 1 && s.token() == "" && s.places() == [1]
+        send(mut s, .OpenResource(0))
+        send(mut s, .New)
+        send(mut s, .Select(4))
+        send(mut s, .AskToDelete)
+        send(mut s, .Edit)
+        assert s.resource == 1 && s.form is .None && s.deletion is .None && s.outbox.is_empty()
+        let w = screen(s)
+        assert w.rect_of(details_id()) is .Some(_)
+        assert w.rect_of(details_id().child("record-4").child("title").child("action")) is .None
+        assert w.rect_of(details_id().child("record-4").child("delete")) is .None
+        send(mut s, .CloseRecord)
+        assert back(s) is .None
+        send(mut s, .StopVisiting)
+        assert !s.is_inside() && s.records.is_empty() && screen(s).rect_of(email_field()) is .Some(_)
+    }
+}
+
+test "a server that can't be reached is asked again, and only on request" {
+    provide { Open(false) } {
+        let s = State.new(shop(), "http://localhost:12080")
+        s.outbox = []
+        send(mut s, .Connect) // the first is still on its way
+        assert s.outbox.is_empty()
+        send(mut s, .Answered { number: 1, answer: .NoAbout })
+        assert s.outbox.is_empty() && s.notice == Failure.Unreachable.message()
+        assert screen(s).rect_of(button(["sign-in", "connecting", "connect"])) is .Some(_)
+        send(mut s, .Connect)
+        settle(mut s)
+        assert s.guest == .Everyone
+    }
+}

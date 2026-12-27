@@ -1,0 +1,33 @@
+namespace youngblood.accounts
+
+test "a created user has a normalized email, and is found until the account is turned off" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let user = create_user("  Ada@Example.com ", " Ada ")?
+        assert user.email == "ada@example.com"
+        assert user.name == "Ada"
+        assert find_active_user(user.id)?.is_some()
+        let _ = sql"UPDATE users SET is_active = 0".exec()?
+        assert find_active_user(user.id)?.is_none()
+    }
+}
+
+test "an email can only be used once, whatever its case" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let _ = create_user("ada@example.com", "Ada")?
+        let refused = try { let _ = create_user("ADA@example.com", "Ada")?; false } catch { UserError.EmailTaken => true, _ => ? }
+        assert refused
+    }
+}
+
+test "malformed emails are refused" {
+    for email in ["", "ada", "@example.com", "ada@", "a@b@c", "a da@example.com", "ada@exam\nple.com"] {
+        assert (try normalize_email(email)).is_err()
+    }
+}
+
+test "a user needs a name" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let refused = try { let _ = create_user("ada@example.com", "  ")?; false } catch { UserError.InvalidName => true, _ => ? }
+        assert refused
+    }
+}

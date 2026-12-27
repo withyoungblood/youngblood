@@ -1,0 +1,33 @@
+/// The app and the game themselves aren't built here. bin/build-game needs a Clang that can make WebAssembly.
+namespace youngblood_cli
+
+test "--wasm adds a page and a game, and an app without it has neither" {
+    let made = new_app("shop", LIBRARY, .Sqlite, true)?
+    let plain = new_app("shop", LIBRARY, .Sqlite)?
+    for path in ["features/game/pages.blood", "game/package.blood", "public/game.js", "public/game.css", "bin/build-game"] {
+        assert made.files.any({ f => f.path == path }) && !plain.files.any({ f => f.path == path })
+    }
+    for file in made.files {
+        assert !file.text.contains("<<app") && !file.text.contains("<<game") && !file.text.contains("<<blood")
+        if file.path == "bin/build-game" { assert file.is_program }
+        if file.path == ".gitignore" { assert !file.text.contains("wasm") }
+        if file.path == APP { assert file.text.contains("shop.game.resource(),") && file.text.contains("\"game\" => shop.game.show(action)?,") }
+        if file.path == "README.md" { assert file.text.contains("git add public/game.wasm") }
+    }
+    // The skill is the same in every app, and it explains the flag.
+    for file in plain.files { assert !file.text.contains("<<game") && (file.path.ends_with("/SKILL.md") || !file.text.contains("build-game")) }
+}
+
+test "an app can have the name game, and no two files the same path" {
+    let paths: Vec<str> = []
+    for file in new_app("game", LIBRARY, .Postgres, true)?.files {
+        assert !paths.contains(file.path)
+        paths.push(file.path.clone())
+    }
+}
+
+test "the address of the page is written once" {
+    let code = ""
+    for file in new_app("shop", LIBRARY, .Sqlite, true)?.files { if file.path.starts_with("features/") || file.path == APP { code.push(file.text) } }
+    assert code.split("\"/game\"").len() == 2
+}

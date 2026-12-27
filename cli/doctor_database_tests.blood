@@ -1,0 +1,21 @@
+namespace youngblood_cli
+
+priv const SECRET: str = "s3cret"
+
+test "doctor tells the problems with a database server apart" {
+    let at = server_of(.Postgres, "postgres://ada:$SECRET@localhost:5432/books")
+    assert server_finding(.Postgres, at, "BOOKS_DB", .NotFound, false, false).fix == "createdb books"
+    assert server_finding(.Postgres, at, "BOOKS_DB", .Connection, false, false).fix == "sudo systemctl start postgresql"
+    let refused_user = server_finding(.Postgres, at, "BOOKS_DB", .Connection, true, false)
+    assert refused_user.text.contains("refuses the user ada") && refused_user.text.contains("BOOKS_DB") && !refused_user.text.contains(SECRET)
+    let other = server_of(.Mysql, "mysql://ada:$SECRET@db.example:3307/books")
+    assert server_finding(.Mysql, other, "BOOKS_DB", .NotFound, false, true).fix == "mysqladmin -h db.example -P 3307 -u ada -p create books"
+}
+
+test "doctor never shows a part of the password from an address that is not valid" {
+    for address in ["postgres://ada:12/$SECRET@localhost/books", "postgres://ada:12?$SECRET@localhost/books", "postgres://ada:12#$SECRET@localhost/books", "postgres://ada:$SECRET@local host/books"] {
+        assert server_of(.Postgres, address).is_none()
+    }
+    let shown = server_finding(.Postgres, .None, "DATABASE_URL", .Usage, false, false)
+    assert shown.health == .Broken && !shown.text.contains(SECRET)
+}

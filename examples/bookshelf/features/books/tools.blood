@@ -1,0 +1,38 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace bookshelf.books
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_books", "List books", .Reads, "Lists the books.", "", [])?,
+        youngblood.mcp.describe("create_book", "Create a book", .Adds,
+            "Saves a new book. Check list_books first.",
+            r#""title":{"type":"string"},"author":{"type":"string"}"#, ["title"])?,
+        youngblood.mcp.describe("update_book", "Update a book", .Replaces,
+            "Changes a book. Leave a field out to keep its current value.",
+            r#""id":{"type":"integer","description":"An id from list_books"},"changes":{"type":"object","properties":{"title":{"type":"string"},"author":{"type":"string"},"updated_at":{"type":"integer","description":"What list_books said. The change is refused if the book has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BookChanges { id: i64, changes: BookUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_books" => youngblood.mcp.answer(book_list(list_books()?)),
+        "create_book" => {
+            let args = call.decode<NewBook>()?
+            let input = BookInput { title: args.title, author: args.author }
+            youngblood.mcp.answer(book_json(create_book(input)?))
+        }
+        "update_book" => {
+            let args = call.decode<BookChanges>()?
+            let old = get_book(args.id)?
+            youngblood.mcp.answer(book_json(update_book(old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

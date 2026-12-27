@@ -1,0 +1,12 @@
+/// Keeps a connection to the server open while someone uses the app, to hear about changes made elsewhere.
+namespace youngblood.desktop
+
+/// How long to wait before connecting again. The server may be starting again, or the Mac may have been asleep.
+priv const RETRY_MS: i64 = 5_000
+
+/// Listens with this token until it stops working or the task is cancelled.
+fn keep_listening(server: str, token: str, answers: std.sync.Channel<youngblood.client.Msg>) needs { http.Client, std.tasks.Tasks } {
+    while youngblood.client.listen(server, token, { news => answers.try_send(.Heard { token: token.clone(), news: news.clone() }).is_ok() }) {
+        std.tasks.sleep(std.time.millis(RETRY_MS)) ?? return
+    }
+}

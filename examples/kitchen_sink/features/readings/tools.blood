@@ -1,0 +1,42 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace kitchen_sink.readings
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_readings", "List readings", .Reads, "Lists the readings that the user can read.", "", [])?,
+        youngblood.mcp.describe("create_reading", "Create a reading", .Adds,
+            "Saves a new reading. Check list_readings first.",
+            r#""value":{"type":"integer"},"taken_at":{"type":"integer","description":"Unix seconds"},"item_id":{"type":"integer","description":"An id from list_items"}"#, ["value", "taken_at", "item_id"])?,
+        youngblood.mcp.describe("update_reading", "Update a reading", .Replaces,
+            "Changes one of the user's readings. Leave a field out to keep its current value.",
+            r#""id":{"type":"integer","description":"An id from list_readings"},"changes":{"type":"object","properties":{"value":{"type":"integer"},"taken_at":{"type":"integer","description":"Unix seconds"},"item_id":{"type":"integer","description":"An id from list_items"},"updated_at":{"type":"integer","description":"What list_readings said. The change is refused if the reading has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReadingChanges { id: i64, changes: ReadingUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_readings" => youngblood.mcp.answer(reading_list(list_readings(viewer)?)),
+        "create_reading" => {
+            let args = call.decode<NewReading>()?
+            let input = ReadingInput {
+                value: .Some(args.value),
+                taken_at: .Some(args.taken_at),
+                item_id: .Some(args.item_id),
+            }
+            youngblood.mcp.answer(reading_json(create_reading(viewer, input)?))
+        }
+        "update_reading" => {
+            let args = call.decode<ReadingChanges>()?
+            let old = get_reading(viewer, args.id)?
+            youngblood.mcp.answer(reading_json(update_reading(viewer, old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

@@ -1,0 +1,20 @@
+feature_name: articles
+purpose: "Keeping each person's own articles, through pages, the JSON API, MCP tools and the admin."
+
+entry_points:
+  - features/articles/resource.blood
+  - features/articles/pages.blood
+  - features/articles/api.blood
+  - features/articles/tools.blood
+  - features/articles/articles.blood
+  - apps/shared/articles.blood
+
+apps:
+  - kitchen_sink
+
+user_flow:
+  primary: "Signed-in person → /articles → add, open, edit or delete → model function checks the input and the owner → list"
+  error: "Bad input → the form again with a message, or 422; someone else's article → 404, as if it didn't exist, or 403 when ANYONE_CAN_READ"
+
+related_features:
+  - kitchen_sink (registers the resource and its migration in app.blood)

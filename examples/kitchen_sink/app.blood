@@ -1,0 +1,114 @@
+/// What this app is made of. `youngblood generate` adds a line above each `youngblood:` comment.
+namespace kitchen_sink
+
+pub layer KitchenSink: youngblood.App needs { sql.Db } {
+    fn info() -> youngblood.AppInfo {
+        youngblood.AppInfo { id: "kitchen_sink", name: "Kitchen sink", about: "Made with Youngblood.", has_accounts: true }
+    }
+
+    fn migrations() -> Vec<sql.Migration> { migrations() }
+
+    fn resources(mut parts: youngblood.api.Components) -> Vec<youngblood.Resource> fails { mcp.Error } {
+        [
+            kitchen_sink.categories.resource(mut parts)?,
+            kitchen_sink.people.resource(mut parts)?,
+            kitchen_sink.items.resource(mut parts)?,
+            kitchen_sink.readings.resource(mut parts)?,
+            kitchen_sink.photos.resource(mut parts)?,
+            kitchen_sink.articles.resource(mut parts)?,
+            kitchen_sink.overview.resource(mut parts)?,
+            // youngblood:resources
+        ]
+    }
+
+    fn show(resource: str, action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+        fails { youngblood.Refusal, sql.Error }
+    {
+        match resource {
+            "categories" => kitchen_sink.categories.show(action, req, viewer)?,
+            "people" => kitchen_sink.people.show(action, req, viewer)?,
+            "items" => kitchen_sink.items.show(action, req, viewer)?,
+            "readings" => kitchen_sink.readings.show(action, req, viewer)?,
+            "photos" => kitchen_sink.photos.show(action, req, viewer)?,
+            "articles" => kitchen_sink.articles.show(action, req, viewer)?,
+            "overview" => kitchen_sink.overview.show(action, req, viewer)?,
+            // youngblood:show
+            _ => fail youngblood.missing("There is nothing here."),
+        }
+    }
+
+    fn answer(resource: str, action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+        fails { youngblood.Refusal, sql.Error }
+    {
+        match resource {
+            "categories" => kitchen_sink.categories.answer(action, req, viewer)?,
+            "people" => kitchen_sink.people.answer(action, req, viewer)?,
+            "items" => kitchen_sink.items.answer(action, req, viewer)?,
+            "readings" => kitchen_sink.readings.answer(action, req, viewer)?,
+            "photos" => kitchen_sink.photos.answer(action, req, viewer)?,
+            "articles" => kitchen_sink.articles.answer(action, req, viewer)?,
+            "overview" => kitchen_sink.overview.answer(action, req, viewer)?,
+            // youngblood:answer
+            _ => fail youngblood.missing("There is nothing here."),
+        }
+    }
+
+    fn call_tool(resource: str, call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+        fails { youngblood.Refusal, std.json.Bad, sql.Error }
+    {
+        match resource {
+            "categories" => kitchen_sink.categories.call_tool(call, viewer)?,
+            "people" => kitchen_sink.people.call_tool(call, viewer)?,
+            "items" => kitchen_sink.items.call_tool(call, viewer)?,
+            "readings" => kitchen_sink.readings.call_tool(call, viewer)?,
+            "photos" => kitchen_sink.photos.call_tool(call, viewer)?,
+            "articles" => kitchen_sink.articles.call_tool(call, viewer)?,
+            "overview" => kitchen_sink.overview.call_tool(call, viewer)?,
+            // youngblood:call_tool
+            _ => fail youngblood.missing("There is no such tool."),
+        }
+    }
+
+    fn jobs() -> Vec<youngblood.jobs.Job> {
+        [
+            youngblood.jobs.Job { name: "add_readings" },
+            youngblood.jobs.Job { name: "unfeature_ended", every_seconds: 3_600 },
+            // youngblood:jobs
+        ]
+    }
+
+    /// Runs a job from the queue. If it fails, it is tried again later.
+    fn run_job(name: str, args: str) fails { youngblood.Refusal, std.json.Bad, sql.Error } {
+        match name {
+            "add_readings" => kitchen_sink.background.add_readings(std.json.decode<kitchen_sink.background.AddReadings>(args)?)?,
+            "unfeature_ended" => kitchen_sink.background.unfeature_ended(std.json.decode<kitchen_sink.background.UnfeatureEnded>(args)?)?,
+            // youngblood:run_job
+            _ => fail youngblood.missing("There is no such job."),
+        }
+    }
+
+    /// Checks text that an admin typed, and returns what to store.
+    fn admin_clean(_table: str, _column: str, value: str) -> str fails { youngblood.Refusal } { value.trim() }
+}
+
+/// Never edit a migration that has run. Add another with the next number.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "youngblood_1", up: youngblood.MIGRATION_1 },
+        sql.Migration { version: 2, name: "youngblood_2", up: youngblood.MIGRATION_2 },
+        sql.Migration { version: 3, name: "youngblood_3", up: youngblood.MIGRATION_3 },
+        sql.Migration { version: 4, name: "youngblood_4", up: youngblood.MIGRATION_4 },
+        sql.Migration { version: 5, name: "youngblood_5", up: youngblood.MIGRATION_5 },
+        sql.Migration { version: 6, name: "youngblood_6", up: youngblood.MIGRATION_6 },
+        sql.Migration { version: 7, name: "create_categories", up: kitchen_sink.categories.CREATE_CATEGORIES },
+        sql.Migration { version: 8, name: "create_people", up: kitchen_sink.people.CREATE_PEOPLE },
+        sql.Migration { version: 9, name: "create_items", up: kitchen_sink.items.CREATE_ITEMS },
+        sql.Migration { version: 10, name: "create_readings", up: kitchen_sink.readings.CREATE_READINGS },
+        sql.Migration { version: 11, name: "create_photos", up: kitchen_sink.photos.CREATE_PHOTOS },
+        sql.Migration { version: 12, name: "create_articles", up: kitchen_sink.articles.CREATE_ARTICLES },
+        sql.Migration { version: 13, name: "index_items_by_start", up: INDEX_ITEMS_BY_START },
+        // youngblood:migrations
+    ]
+}
+
+const INDEX_ITEMS_BY_START: str = "CREATE INDEX items_by_start ON items(owner_id, starts_at)"

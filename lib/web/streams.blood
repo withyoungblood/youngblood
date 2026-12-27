@@ -1,0 +1,56 @@
+/// Opens event streams. Every other request goes to `Server`, which can only give complete answers.
+namespace youngblood.web
+
+pub layer WithStreams(move site: Site, move plan: youngblood.Plan): http.Exchange
+    needs { http.Exchange, http.SseHub, youngblood.live.Streams, youngblood.accounts.Auth, sql.Db, std.sys.Stdio }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        // `Server` also refuses a request that was sent to another address.
+        if !is_stream(req, plan) || (!plan.info.has_accounts && !is_for_site(req, site)) { return http.Exchange.handle(meta, mut req, body) }
+        let outcome = try {
+            open_stream(meta.conn_id, req, site, plan)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: database: $e")
+                .Reply(with_security_headers(failure(req, plan), site, PAGE_POLICY))
+            }
+        }
+        with_cors_on_stream(move outcome, req, site)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        youngblood.live.Streams.close(meta.conn_id)
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
+}
+
+priv fn is_stream(req: http.Request, plan: youngblood.Plan) -> bool {
+    if http.unmatched_response(req).is_some() || req.route_id() < ENDPOINT_FIRST { return false }
+    plan.endpoints[(req.route_id() - ENDPOINT_FIRST).to_u64()].endpoint.is_stream
+}
+
+priv fn open_stream(conn: http.ConnId, req: http.Request, site: Site, plan: youngblood.Plan) -> http.Outcome
+    needs { http.SseHub, youngblood.live.Streams, youngblood.accounts.Auth, sql.Db }
+    fails { sql.Error }
+{
+    let token = api_token(req, site, plan.info.id) ?? ""
+    let found = if plan.info.has_accounts { youngblood.api.viewer_of(token)? } else { Option.Some(youngblood.everyone()) }
+    let .Some(viewer) = found else {
+        return .Reply(with_security_headers(youngblood.api.signed_out("Sign in first."), site, PAGE_POLICY))
+    }
+    if req.method() == http.Method.Head {
+        return .Reply(with_security_headers(http.Response.text(200, "").with_content_type("text/event-stream"), site, PAGE_POLICY))
+    }
+    if !youngblood.live.Streams.open(youngblood.live.Stream { conn, user_id: viewer.id, token }) {
+        return .Reply(with_security_headers(youngblood.api.problem(429, "You have too many streams open. Close one first."), site, PAGE_POLICY))
+    }
+    let _ = http.SseHub.push_to(conn, youngblood.live.ready())
+    let head = try {
+        if is_https(site) { http.ResponseHead.sse().with_header(HTTPS_ONLY_HEADER, HTTPS_ONLY)? } else { http.ResponseHead.sse() }
+    } catch {
+        _ => http.ResponseHead.sse(),
+    }
+    .Sse { head, config: http.SseConfig { heartbeat_ms: youngblood.live.HEARTBEAT_MS } }
+}

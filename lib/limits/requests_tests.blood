@@ -1,0 +1,22 @@
+namespace youngblood.limits
+
+priv fn is_over(action: Action, client: str) -> bool needs { sql.Db } fails { sql.Error } {
+    try { count_request(action, client)?; false } catch { TooManyRequests { .. } => true, _ => ? }
+}
+
+test "requests are limited per client and per action, until the time is over" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        for _ in 0..REQUESTS_PER_CLIENT { assert !is_over(.SignUp, "192.0.2.1")? }
+        assert is_over(.SignUp, "192.0.2.1")?
+        assert !is_over(.SignUp, "192.0.2.2")?
+        assert !is_over(.PasswordReset, "192.0.2.1")?
+        let _ = sql"UPDATE sign_in_failures SET expires_at = unixepoch()".exec()?
+        assert !is_over(.SignUp, "192.0.2.1")?
+    }
+}
+
+test "requests from an unknown client aren't limited" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        for _ in 0..REQUESTS_PER_CLIENT + 1 { assert !is_over(.SignUp, "")? }
+    }
+}

@@ -1,0 +1,109 @@
+/// Writes apps/: the iPhone, Mac and Android apps, which are a workspace of their own beside the server.
+///
+/// apps/shared says what is in the app, and every platform shows that. Each platform's other files come from a folder
+/// of this package and don't depend on the resources. A platform needs a line in `app_files`, its folder in `MEMBERS`, and
+/// a grant below for each package that only it uses.
+namespace youngblood_cli
+
+pub const APPS: str = "apps"
+pub const SHARED: str = "apps/shared/app.blood"
+
+/// The folders in apps/ that are packages.
+priv const MEMBERS: str = "\"shared\", \"desktop\", \"android\", \"ios\""
+
+pub fn app_files(library: Library, values: Vec<(str, str)>) -> Vec<NewFile> {
+    let all = values.clone()
+    all.push(("members", MEMBERS.clone()))
+    all.push(("client_source", library.source("clients/shared")))
+    let files: Vec<NewFile> = [
+        file_from("$APPS/workspace.blood", APPS_WORKSPACE, all),
+        file_from("$APPS/shared/package.blood", APPS_SHARED_PACKAGE, all),
+        file_from(SHARED, APPS_SHARED_APP, all),
+    ]
+    for file in youngblood_cli.desktop.files(values, library.source("clients/desktop")) { files.push(file.clone()) }
+    let app = ""
+    for (name, value) in values { if name == "app" { app = value.clone() } }
+    for file in youngblood_cli.android.files(app, BLOOD_VERSION, library.source("clients/android")) { files.push(file.clone()) }
+    for file in youngblood_cli.ios.files(app, library.source("clients/ios")) { files.push(file.clone()) }
+    files
+}
+
+/// What the apps know about a resource: the same columns, in the same order, as its JSON.
+pub fn app_resource(app: str, names: Names, fields: Vec<Field>) -> Changes {
+    let made = ""
+    for f in fields {
+        let kind = match f.kind {
+            .Text => ".Text", .LongText => ".LongText", .Number => ".Number", .Flag => ".Flag", .Time => ".Time",
+            .File => ".File",
+            .Reference { target, .. } => ".Reference { path: \"${target.many}\" }",
+        }
+        let optional = if f.is_optional { ", is_optional: true" } else { "" }
+        made.push("            youngblood.client.Field { column: \"${f.column}\", label: \"${f.label()}\", kind: $kind$optional },\n")
+    }
+    let title = match title_of(fields) { .Some(f) => ", title: \"${f.column}\"", .None => "" }
+    let values: Vec<(str, str)> = [
+        ("client_fields", made), ("client_title", title), ("app", app.clone()), ("many", names.many.clone())
+        ("one_words", words_of(names.one)), ("many_words", words_of(names.many)), ("Many_words", label_of(names.many)),
+    ]
+    Changes {
+        files: [file_from("$APPS/shared/${names.many}.blood", APPS_SHARED_RESOURCE, values)],
+        lines: [NewLine { marker: "resources", text: "${names.many}(),", file: SHARED.clone() }],
+    }
+}
+
+priv const APPS_WORKSPACE: str = r#"/// The iPhone, Mac and Android apps. They are apart from the server, so that it builds without their code.
+Workspace {
+    members: [<<members>>]
+    toolchain: "<<blood>>"
+    // What the packages behind Youngblood's may access. Blood refuses to build the apps without these lines.
+    grants: [
+        Grant { via: ["youngblood.client", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["youngblood.client", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["youngblood.client", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["youngblood.client", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["youngblood.desktop", "ui.app"], allow_ffi: true }
+        Grant { via: ["youngblood.android", "ui.android"], allow_ffi: true }
+    ]
+}
+"#
+
+priv const APPS_SHARED_PACKAGE: str = r#"/// What is in the app, for every platform.
+Package {
+    name: "<<app>>.client"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "youngblood.client"
+            source: <<client_source>>
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+}
+"#
+
+priv const APPS_SHARED_APP: str = r#"/// What the iPhone, Mac and Android apps show. `youngblood generate` adds a line above the `youngblood:` comment.
+namespace <<app>>.client
+
+pub fn app() -> youngblood.client.App {
+    youngblood.client.App {
+        id: "<<app>>", name: "<<label>>",
+        resources: [
+            // youngblood:resources
+        ],
+    }
+}
+"#
+
+priv const APPS_SHARED_RESOURCE: str = r#"/// How the apps show <<many_words>>. Every column here has to be in the JSON of `/api/v1/<<many>>`.
+namespace <<app>>.client
+
+pub fn <<many>>() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "<<many>>", one: "<<one_words>>", label: "<<Many_words>>"<<client_title>>,
+        fields: [
+<<client_fields>>        ],
+    }
+}
+"#

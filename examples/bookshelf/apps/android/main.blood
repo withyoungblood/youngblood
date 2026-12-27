@@ -1,0 +1,38 @@
+/// The functions that Android calls. Youngblood's `youngblood.android` does the work, and apps/shared says what is in
+/// the app. Jetpack Compose shows it, with code that also comes from Youngblood.
+namespace bookshelf.android
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 {
+    let _ = reserved
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.load(vm) }
+}
+
+@export("youngblood_open")
+pub fn open() -> u64 {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.screens_open(bookshelf.client.app()) }
+}
+
+@export("youngblood_close")
+pub fn close(handle: u64) -> bool { youngblood.android.screens_close(handle) }
+
+@export("youngblood_event")
+pub fn event(handle: u64, kind: u32, data: [u8]) {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.screens_event(handle, kind, data) }
+}
+
+@export("youngblood_screens")
+pub fn screens(handle: u64, mut out: [u8]) -> u64 { youngblood.android.screens_read(handle, mut out) }
+
+@export("youngblood_carry_out")
+pub fn carry_out(job: u64) -> u64 {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.carry_out(job) }
+}
+
+@export("youngblood_listen")
+pub fn listen(token: [u8]) -> u64 {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.listen(token) }
+}
+
+@export("youngblood_forget")
+pub fn forget(answer: u64) { youngblood.android.forget(answer) }

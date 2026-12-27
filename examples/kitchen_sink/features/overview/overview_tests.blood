@@ -1,0 +1,55 @@
+namespace kitchen_sink.overview
+
+test "the overview counts only the person's own records" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()) } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+        let _ = sql"INSERT INTO categories(owner_id, name) VALUES(1, 'Tools'), (1, 'Empty')".exec()?
+        // The test clock starts at 0.
+        let _ = sql"INSERT INTO items(owner_id, title, description, quantity, is_featured, starts_at, category_id) VALUES(1, 'Past', 'x', 2, 1, -1, 1), (1, 'Next', 'x', 3, 0, 7000000000, 1)".exec()?
+
+        let hers = get_overview(ada)?
+        assert hers.totals.items == 2
+        assert hers.totals.featured == 1
+        assert hers.totals.quantity == 5
+        assert [c.items for c in hers.categories] == [2, 0]
+        assert [u.title.clone() for u in hers.upcoming] == ["Next"]
+        assert get_overview(grace)?.totals.items == 0
+    }
+}
+
+test "an item can't end before it starts, and its rating is from 1 to 5" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()) } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let category = kitchen_sink.categories.create_category(ada, kitchen_sink.categories.CategoryInput { name: "Tools" })?
+
+        let cases: Vec<(i64, i64, str)> = [(5, 100, ""), (1, 101, ""), (6, 101, "Rating"), (0, 101, "Rating"), (3, 99, "end")]
+        for case in cases {
+            let message = try {
+                let _ = kitchen_sink.items.create_item(ada, kitchen_sink.items.ItemInput {
+                    title: "Hammer", description: "x", quantity: .Some(1), rating: .Some(case.0),
+                    starts_at: .Some(100), ends_at: .Some(case.1), category_id: .Some(category.id),
+                })?
+                ""
+            } catch { youngblood.Refusal { message, .. } => message, _ => ? }
+            assert message.is_empty() == case.2.is_empty()
+            assert message.contains(case.2)
+        }
+    }
+}
+
+test "the email lists what starts next, and is only sent when there is something" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()), kitchen_sink.KitchenSink } {
+        let ada = youngblood.accounts.create_user("a@x.org", "Ada")?
+        let refusal = try { email_upcoming(ada)?; "" } catch { youngblood.Refusal { message, .. } => message, _ => ? }
+        assert refusal == "Nothing is coming up."
+        let _ = sql"INSERT INTO categories(id, owner_id, name) VALUES(1, ${ada.id}, 'Tools')".exec()?
+        let _ = sql"INSERT INTO items(owner_id, title, description, quantity, starts_at, category_id) VALUES(${ada.id}, 'Past', 'x', 1, -1, 1), (${ada.id}, 'Next', 'x', 1, 7000000000, 1)".exec()?
+        email_upcoming(ada)?
+        let _ = youngblood.jobs.run_due()?
+        let mail = std.sys.Fs.read_text("mail/19700101-000000-1.txt")?
+        assert mail.contains("To: a@x.org") && mail.contains(": Next") && !mail.contains("Past")
+    }
+}

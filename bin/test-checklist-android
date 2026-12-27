@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Builds examples/checklist with the code in this folder and uses it on the running emulator like a person does. Needs the Android
+SDK in ANDROID_HOME and a JDK. Leaves pictures and the phone's log in the given folder. How it finds and touches things is in
+bin/test-android."""
+import os, subprocess, sys, tempfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+loader = SourceFileLoader("phone", str(ROOT / "bin/test-android"))
+phone = module_from_spec(spec_from_loader("phone", loader))
+loader.exec_module(phone)
+phone.APP = "com.example.checklist"
+
+
+def answer_as_arm(app):
+    package = app / "package.blood"
+    old = '"android/bridge.c"'
+    if package.read_text().count(old) != 1:
+        raise phone.Problem("package.blood of the checklist has changed. Correct answer_as_arm in bin/test-checklist-android")
+    package.write_text(package.read_text().replace(old, old + ', "android/uname.c"'))
+    (app / "android/uname.c").write_text(phone.UNAME)
+
+
+def use_app():
+    phone.wait("Nothing to do.", 90)
+    phone.picture("1-empty")
+    phone.tap("Add")
+    phone.wait("New item")
+    phone.tap("Save")
+    phone.wait("Enter a title.")
+    phone.write("Title", "Milk")
+    phone.hide_keyboard()
+    phone.tap("Due", scrolls=True)
+    phone.tap("Next")
+    phone.tap("OK")
+    phone.tap("Done", scrolls=True)
+    phone.picture("2-form")
+    phone.tap("Save")
+    phone.wait_until_gone("New item")
+    phone.wait("Milk")
+    phone.picture("3-list")
+    phone.tap("Milk")
+    phone.wait("Edit")
+    phone.picture("4-details")
+    phone.shell("input keyevent BACK")
+    phone.wait("Add")
+    phone.tap("Milk")
+    phone.tap("Delete")
+    phone.wait("Delete this item?")
+    phone.picture("5-question")
+    phone.tap("Delete")
+    phone.wait("Nothing to do.")
+
+
+def main():
+    if phone.adb("get-state", check=False).strip() != b"device":
+        raise phone.Problem("start one emulator, or connect one phone with USB debugging")
+    os.environ["BLOOD_PKG_ALLOW_LOCAL"] = "1"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        subprocess.run([ROOT / "bin/copy-checklist", work], check=True)
+        app = Path(work) / "checklist"
+        if phone.shell("getprop ro.product.cpu.abi") == "x86_64":
+            answer_as_arm(app)
+        phone.shell("logcat -b all -c", check=False)
+        phone.shell(f"pm uninstall {phone.APP}", check=False)
+        subprocess.run([app / "android/run"], check=True)
+        use_app()
+    if phone.APP in phone.shell("logcat -b crash -d", check=False):
+        raise phone.Problem("the app crashed on the way")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: bin/test-checklist-android OUTPUT-FOLDER")
+    if "ANDROID_HOME" not in os.environ:
+        sys.exit("error: ANDROID_HOME must be the folder of the Android SDK")
+    phone.out = Path(sys.argv[1]).resolve()
+    phone.out.mkdir(parents=True, exist_ok=True)
+    try:
+        main()
+        print("The checklist works. The pictures are in", phone.out)
+    except (phone.Problem, subprocess.SubprocessError, OSError) as problem:
+        phone.report(problem)
+        sys.exit(1)

@@ -1,0 +1,124 @@
+/// What differs between records that belong to the person who added them, and records that everyone can change. The
+/// second kind is what an app without accounts gets.
+namespace youngblood_cli
+
+/// Without an owner, the answer is the same for everyone, so the model's functions don't take who asks.
+priv fn without_viewer(code: str) -> str {
+    code.replace("(viewer: youngblood.User, ", "(").replace("(viewer: youngblood.User)", "()").replace(", viewer: youngblood.User)", ")")
+        .replace("(viewer, ", "(").replace("(viewer)", "()").replace(", viewer)", ")")
+}
+
+/// The parts of the templates that depend on it. They hold placeholders of their own.
+priv fn owner_values(has_owner: bool) -> Vec<(str, str)> { if has_owner { owned_values() } else { shared_values() } }
+
+priv fn owned_values() -> Vec<(str, str)> {
+    [
+        ("model_promise", "Every function takes the user it acts for, so that only the person who added <<a_one>> can change it."),
+        ("who_can_read", WHO_CAN_READ.clone()),
+        ("ownership", OWNERSHIP.clone()),
+        ("where_readable", " WHERE $${readable_by(viewer)}"),
+        ("and_readable", " AND $${readable_by(viewer)}"),
+        ("and_writable", " AND owner_id = $${viewer.id}"),
+        ("require_owner", "    require_owner(viewer, id)?\n"),
+        ("require_owner_of", "            require_owner(viewer, <<one>>.id)?\n"),
+        ("require_owner_to_update", "            require_owner(viewer, id)?\n"),
+        ("found_note", "The same answer for <<a_one>> that doesn't exist and one that the person can't read."),
+        ("visitors", "        visitors_can_read: ANYONE_CAN_READ,\n<<open_files>>"),
+        ("everyone", "ANYONE_CAN_READ"),
+        ("whose", "a person's "),
+        ("is_checked", "who is signed in and "),
+        ("list_viewer", "viewer, "),
+        ("edit_viewer", "viewer, "),
+        ("edit_viewer_param", "viewer: youngblood.User, "),
+        ("delete_viewer", "viewer"),
+        ("list_viewer_param", "viewer: youngblood.User, "),
+        ("can_change", ", is_owner(viewer, <<one>>.id)?"),
+        ("can_change_param", ", can_change: bool"),
+        ("before_list", BEFORE_LIST.clone()),
+        ("add_part", "        $$add"),
+        ("before_show", BEFORE_SHOW.clone()),
+        ("edit_part", "$$edit"),
+        ("list_about", "Lists the <<many_words>> that the user can read."),
+        ("update_about", "Changes one of the user's <<many_words>>."),
+        ("map_purpose", "Keeping each person's own <<many_words>>"),
+        ("map_who", "Signed-in person"),
+        ("map_owner", " and the owner"),
+        ("map_hidden", "someone else's <<one_words>> → 404, as if it didn't exist, or 403 when ANYONE_CAN_READ"),
+    ]
+}
+
+priv fn shared_values() -> Vec<(str, str)> {
+    [
+        ("model_promise", "Everyone who uses the app can read and change every <<one_words>>."),
+        ("who_can_read", ""),
+        ("ownership", ""),
+        ("where_readable", ""),
+        ("and_readable", ""),
+        ("and_writable", ""),
+        ("require_owner", ""),
+        ("require_owner_of", ""),
+        ("require_owner_to_update", ""),
+        ("found_note", "Refuses if there is no such <<one_words>>."),
+        ("visitors", ""),
+        ("everyone", "true"),
+        ("whose", ""),
+        ("is_checked", ""),
+        ("list_viewer", ""),
+        ("edit_viewer", ""),
+        ("edit_viewer_param", ""),
+        ("delete_viewer", "youngblood.everyone()"),
+        ("list_viewer_param", ""),
+        ("can_change", ""),
+        ("can_change_param", ""),
+        ("before_list", ""),
+        ("add_part", "        <h2>Add <<a_one>></h2>\n        $${form(\"/<<many>>\", .None, input, message<<choices_pass>>)}"),
+        ("before_show", ""),
+        ("edit_part", "<p><a class=\"button\" href=\"/<<many>>/$${<<row>>.id}/edit\">Edit</a></p>"),
+        ("list_about", "Lists the <<many_words>>."),
+        ("update_about", "Changes <<a_one>>."),
+        ("map_purpose", "Keeping <<many_words>> that everyone who uses the app can change"),
+        ("map_who", "Person"),
+        ("map_owner", ""),
+        ("map_hidden", "no such <<one_words>> → 404"),
+    ]
+}
+
+/// The one line that a developer changes to open a resource to visitors.
+priv const WHO_CAN_READ: str = r##"/// Whether everyone can read all <<many_words>>, even without signing in. Only the person who added <<a_one>> can change it,
+/// either way.<<files_note>>
+pub const ANYONE_CAN_READ: bool = false
+
+"##
+
+priv const OWNERSHIP: str = r##"priv fn readable_by(viewer: youngblood.User) -> sql.Query {
+    if ANYONE_CAN_READ { sql"1 = 1" } else { sql"owner_id = ${viewer.id}" }
+}
+
+/// Whether `viewer` added it, which lets them change it.
+pub fn is_owner(viewer: youngblood.User, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM <<many>> WHERE id = $id AND owner_id = ${viewer.id}".scalar<i64>()? == 1
+}
+
+priv fn require_owner(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if is_owner(viewer, id)? { return }
+    let _ = get_<<one>>(viewer, id)?
+    fail youngblood.forbidden("Only the person who added this <<one_words>> can change it.")
+}
+
+"##
+
+/// Visitors can't add anything.
+priv const BEFORE_LIST: str = r##"    let add = if viewer.is_visitor() { html"" } else {
+        html"""
+            <h2>Add <<a_one>></h2>
+            ${form("/<<many>>", .None, input, message<<choices_pass>>)}
+            """
+    }
+"##
+
+priv const BEFORE_SHOW: str = r##"    let edit = if !can_change { html"" } else {
+        html"""
+            <p><a class="button" href="/<<many>>/${<<row>>.id}/edit">Edit</a></p>
+            """
+    }
+"##

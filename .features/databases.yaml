@@ -1,0 +1,25 @@
+feature_name: databases
+purpose: "Lets the library's queries run on SQLite, Postgres and MySQL."
+
+entry_points:
+  - lib/database_file.blood
+  - lib/db/dialect.blood
+  - lib/db/catalog.blood
+  - lib/db/migrate.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "App's main → prepare_for(id, .Postgres) reads <ID>_DB, then DATABASE_URL, then the section of config/database.yml that <ID>_ENV names, normally development → the package of that database opens it as sql.Db → youngblood.db asks sql.Db.dialect() where the SQL differs"
+  tests: "App's test → youngblood.test_database(.Postgres) reads TEST_DATABASE_URL, then the section test → youngblood.postgres.Test(server, migrations)"
+  error: "A line of config/database.yml that can't be read → BadSettings with the line, never the value. Address for another kind of database → BadSettings, without repeating the address; MySQL refuses triggers → a warning, and the app works without live updates"
+
+related_features:
+  - app_contract (settings and migrations)
+  - live_updates (triggers in three dialects)
+  - admin (reads tables and columns through youngblood.db)
+  - console (check_server_sql is stricter than check_sql)
+  - jobs (SKIP LOCKED on a server)
+
+notes: "Blood has no YAML, so lib/database_file.blood reads only sections, name: value lines, comments and quotes, and refuses the rest. The files that new writes are in cli/databases.blood. An app has one database and its own queries use that one's SQL. Only the library's have to run on all. MySQL has no RETURNING, so use youngblood.db.insert for a new id. MySQL can't undo a change to a table, and doesn't run triggers for records that a foreign key deletes. An error inside a transaction spoils it in Postgres. Times are formatted in Blood, not in SQL."

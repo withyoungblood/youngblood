@@ -1,0 +1,47 @@
+/// Numbers about everything a person has added. This folder is written by hand, to show how an app adds something
+/// that the generator doesn't make. It has no table of its own.
+namespace kitchen_sink.overview
+
+@derive(sql.Row)
+pub struct Totals { pub items: i64, pub featured: i64, pub quantity: i64, pub readings: i64 }
+
+@derive(sql.Row)
+pub struct CategoryCount { pub name: str, pub items: i64 }
+
+@derive(sql.Row)
+pub struct Upcoming { pub id: i64, pub title: str, pub starts_at: i64 }
+
+pub struct Overview { pub totals: Totals, pub categories: Vec<CategoryCount>, pub upcoming: Vec<Upcoming> }
+
+pub fn get_overview(viewer: youngblood.User) -> Overview needs { sql.Db } fails { sql.Error } {
+    Overview {
+        totals: sql"""
+            SELECT count(*) AS items, coalesce(sum(is_featured), 0) AS featured, coalesce(sum(quantity), 0) AS quantity,
+                (SELECT count(*) FROM readings WHERE owner_id = ${viewer.id}) AS readings
+            FROM items WHERE owner_id = ${viewer.id}
+            """.returning_one<Totals>()?,
+        categories: sql"""
+            SELECT c.name, count(i.id) AS items
+            FROM categories c LEFT JOIN items i ON i.category_id = c.id
+            WHERE c.owner_id = ${viewer.id} GROUP BY c.id ORDER BY items DESC, c.name
+            """.query_as<CategoryCount>()?,
+        upcoming: sql"""
+            SELECT id, title, starts_at FROM items
+            WHERE owner_id = ${viewer.id} AND starts_at > unixepoch() ORDER BY starts_at LIMIT 5
+            """.query_as<Upcoming>()?,
+    }
+}
+
+/// Leaves the work to a background job, so that the person doesn't wait for it.
+pub fn queue_readings(viewer: youngblood.User) needs { sql.Db } fails { sql.Error } {
+    youngblood.jobs.enqueue("add_readings", kitchen_sink.background.AddReadings { user_id: viewer.id })?
+}
+
+/// Sends the person the next items to start.
+pub fn email_upcoming(viewer: youngblood.User) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    let upcoming = get_overview(viewer)?.upcoming
+    if upcoming.is_empty() { fail youngblood.invalid("Nothing is coming up.") }
+    let text = "Hi ${viewer.name},\n\nThis starts next:\n"
+    for u in upcoming { text = "$text\n- ${youngblood.web.format_when(u.starts_at)}: ${u.title}" }
+    youngblood.mail.send(youngblood.mail.Email { to: viewer.email.clone(), subject: "Coming up in your kitchen sink", text })?
+}

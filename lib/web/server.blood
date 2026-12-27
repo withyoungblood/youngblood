@@ -1,0 +1,422 @@
+/// Routes, and the checks that apply to every request: who is signed in, and where a form came from.
+namespace youngblood.web
+
+priv const HOME: u32 = 0
+priv const STYLE: u32 = 1
+priv const SIGN_IN: u32 = 2
+priv const SIGN_IN_POST: u32 = 3
+priv const SIGN_UP: u32 = 4
+priv const SIGN_UP_POST: u32 = 5
+priv const SIGN_OUT_POST: u32 = 6
+priv const FORGOT: u32 = 7
+priv const FORGOT_POST: u32 = 8
+priv const RESET: u32 = 9
+priv const RESET_POST: u32 = 10
+priv const CONNECT: u32 = 11
+priv const TOKEN_CREATE: u32 = 12
+priv const TOKEN_REVOKE: u32 = 13
+priv const MCP: u32 = 14
+priv const FILE: u32 = 15
+priv const LIVE_SCRIPT: u32 = 16
+priv const HEALTH: u32 = 17
+priv const API_DOCS: u32 = 20
+priv const API_DOCUMENT: u32 = 21
+priv const API_DOCS_SCRIPT: u32 = 22
+priv const CONNECT_SCRIPT: u32 = 23
+// The admin has 500 to 512.
+/// The pages that resources add take the ids from here on, in the order of `Plan.pages`.
+priv const PAGE_FIRST: u32 = 1_000
+/// The JSON endpoints, in the order of `Plan.endpoints`.
+priv const ENDPOINT_FIRST: u32 = 1_000_000
+
+/// Says that the app is running, which is after its migrations. Kamal and other proxies ask here before they send people to a new version.
+priv const HEALTH_PATH: str = "/up"
+
+/// Pages load only the app's own styles and images, and don't run scripts unless they have `SCRIPT_POLICY`.
+priv const PAGE_POLICY: str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+/// For the API docs, Connect, and the resources' pages in an app with live updates. Each runs one script file of the
+/// framework's own, which can only call this server.
+priv const SCRIPT_POLICY: str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+/// For pages with `runs_wasm`. They run WebAssembly and the app's own script files, but no scripts written into the page, and they
+/// load nothing from other sites. Loaders of 3D models make `blob:` addresses for the pictures inside them.
+priv const WASM_POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' blob:; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+pub layer Server(move site: Site, move plan: youngblood.Plan): http.App
+    needs { youngblood.App, youngblood.accounts.Auth, youngblood.admin.AdminSite, youngblood.files.Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Anyone can send these, so they are read before knowing who it is.
+        let small_form = http.BodyPlan.Buffer { max_bytes: .Some(youngblood.limits.MAX_SIGN_IN_BYTES) }
+        b.add(.Get, "/", HOME)?
+        b.add(.Get, "/style.css", STYLE)?
+        b.add(.Get, HEALTH_PATH, HEALTH)?
+        b.add(.Get, youngblood.live.SCRIPT_PATH, LIVE_SCRIPT)?
+        b.add(.Get, youngblood.mcp.SCRIPT_PATH, CONNECT_SCRIPT)?
+        if plan.info.has_accounts {
+            b.add(.Get, "/sign-in", SIGN_IN)?
+            b.add_with_plan(.Post, "/sign-in", SIGN_IN_POST, small_form)?
+            b.add(.Get, "/sign-up", SIGN_UP)?
+            b.add_with_plan(.Post, "/sign-up", SIGN_UP_POST, small_form)?
+            b.add_with_plan(.Post, "/sign-out", SIGN_OUT_POST, small_form)?
+            b.add(.Get, "/forgot-password", FORGOT)?
+            b.add_with_plan(.Post, "/forgot-password", FORGOT_POST, small_form)?
+            b.add(.Get, "/reset-password", RESET)?
+            b.add_with_plan(.Post, "/reset-password", RESET_POST, small_form)?
+            b.add(.Post, "/connect/tokens", TOKEN_CREATE)?
+            b.add(.Post, "/connect/tokens/{id}/revoke", TOKEN_REVOKE)?
+            b.add(.Get, "$FILES_PATH/{id}", FILE)?
+        }
+        b.add(.Get, "/connect", CONNECT)?
+        b.add(.Post, "/mcp", MCP)?
+        b.add(.Get, youngblood.api.DOCS_PATH, API_DOCS)?
+        b.add(.Get, youngblood.api.DOCS_SCRIPT_PATH, API_DOCS_SCRIPT)?
+        b.add(.Get, youngblood.api.DOCUMENT_PATH, API_DOCUMENT)?
+        youngblood.admin.add_routes(mut b)?
+        for i in 0..plan.pages.len() {
+            let page = plan.pages[i].page
+            // Twice the limit for one file, so that one that is a little too large gets an answer that says so.
+            let max_bytes: Option<u64> = if page.takes_files { .Some(2 * plan.info.max_file_bytes) } else { .None }
+            b.add_with_plan(page.method, page.path, PAGE_FIRST + i.to_u32(), http.BodyPlan.Buffer { max_bytes })?
+        }
+        for i in 0..plan.endpoints.len() {
+            let e = plan.endpoints[i]
+            b.add_with_plan(e.endpoint.method, "${youngblood.api.ROOT}${e.endpoint.path}", ENDPOINT_FIRST + i.to_u32(), http.BodyPlan.Buffer { max_bytes: youngblood.api.max_body(e, plan.info.max_file_bytes) })?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response { finish(req, site, plan) }
+}
+
+/// Answers a request, including when something fails.
+priv fn finish(req: http.Request, site: Site, plan: youngblood.Plan) -> http.Response
+    needs { youngblood.App, youngblood.accounts.Auth, youngblood.admin.AdminSite, youngblood.files.Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+{
+    let policy = PAGE_POLICY.clone()
+    let answer = try {
+        respond(req, site, plan, mut policy)?
+    } catch {
+        youngblood.Refusal { reason, message } => message_page(plan, reason.status(), refusal_title(reason), message),
+        youngblood.accounts.AuthUnavailable { .. } => {
+            std.sys.Stdio.eprintln("error: could not hash a password or read random bytes")
+            failure(req, plan)
+        }
+        youngblood.files.StorageFailed { detail } => {
+            std.sys.Stdio.eprintln("error: files: $detail")
+            failure(req, plan)
+        }
+        e => {
+            std.sys.Stdio.eprintln("error: database: $e")
+            failure(req, plan)
+        }
+    }
+    with_security_headers(with_cors(move answer, req, site), site, policy)
+}
+
+priv fn with_live_script(content: html.Html) -> html.Html {
+    html"""
+        $content<script src="${youngblood.live.SCRIPT_PATH}" defer></script>
+        """
+}
+
+priv fn refusal_title(reason: youngblood.Reason) -> str {
+    match reason {
+        .NotFound => "Nothing here",
+        .Forbidden => "You can't do that",
+        .Conflict | .Outdated | .Invalid => "That didn't go through",
+    }
+}
+
+/// Sets `policy` if the answer is a page that may run scripts.
+priv fn respond(req: http.Request, site: Site, plan: youngblood.Plan, mut policy: str) -> http.Response
+    needs { youngblood.App, youngblood.accounts.Auth, youngblood.admin.AdminSite, youngblood.files.Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+    fails { youngblood.Refusal, youngblood.accounts.AuthUnavailable, youngblood.files.StorageFailed, sql.Error }
+{
+    let id = plan.info.id
+    // Before the check of the address, because a proxy asks at the container's own. It says nothing about the app.
+    if req.route_id() == HEALTH { return http.Response.text(200, "OK\n") }
+    if !plan.info.has_accounts && !is_for_site(req, site) {
+        return http.Response.text(403, "${plan.info.name} has no user accounts, so it only answers at ${site.origins[0]}, on the computer that it runs on.\n")
+    }
+    if http.unmatched_response(req) is .Some(refused) {
+        if is_api(req) {
+            if refused.status == 404 { return youngblood.api.problem(404, NOTHING_HERE) }
+            return youngblood.api.problem(refused.status, "This address doesn't take that method.").with_header("Allow", refused.header("Allow") ?? "")
+        }
+        if refused.status == 404 { fail youngblood.missing(NOTHING_HERE) }
+        return refused
+    }
+    let route = req.route_id()
+    if route >= ENDPOINT_FIRST { return answer_api(req, site, plan)? }
+    // Assistants send an access token instead of a cookie, so the checks for browser forms don't apply.
+    if route == MCP { return youngblood.mcp.handle_http(plan, req, site.origins) }
+    if !(req.method() is .Get | .Head) && !is_from_site(req, site) {
+        return message_page(plan, 403, "That form came from another site", "Open ${plan.info.name} directly and try again.")
+    }
+
+    // The admin has its own accounts, pages and styling.
+    if youngblood.admin.is_admin_route(route) { return youngblood.admin.respond(req, id, client_of(req, site), site.secure_cookies) }
+
+    let token = session_cookie(req, id) ?? ""
+    match route {
+        STYLE => {
+            let css = if plan.info.stylesheet.is_empty() { STYLESHEET.clone() } else { plan.info.stylesheet.clone() }
+            return http.Response.text(200, css).with_content_type("text/css; charset=utf-8")
+        }
+        LIVE_SCRIPT => return http.Response.text(200, youngblood.live.PAGE_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8"),
+        API_DOCS_SCRIPT => return http.Response.text(200, youngblood.api.DOCS_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8"),
+        CONNECT_SCRIPT => return http.Response.text(200, youngblood.mcp.PAGE_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8"),
+        SIGN_OUT_POST => {
+            youngblood.accounts.Auth.sign_out(token)?
+            return redirect("/sign-in").with_header("Set-Cookie", cookie(id, "", 0, site.secure_cookies))
+        }
+        // These come before the check for a signed-in user, so that signing in as someone else switches accounts.
+        SIGN_IN_POST => return sign_in(req, token, site, plan)?,
+        SIGN_UP_POST if !site.open_sign_up => return sign_up_closed(plan),
+        SIGN_UP_POST => return sign_up(req, token, site, plan)?,
+        FORGOT => return http.Response.html(200, youngblood.accounts.forgot_password_page(plan, "", "")),
+        FORGOT_POST => return forgot_password(req, site, plan)?,
+        RESET => {
+            let query = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+            return http.Response.html(200, youngblood.accounts.reset_password_page(plan, http.Form.get_cloned(query, "token") ?? "", ""))
+        }
+        RESET_POST => return reset_password(req, plan)?,
+        _ => (),
+    }
+    let signed_in = if plan.info.has_accounts { youngblood.accounts.Auth.current_user(token)? } else { Option.Some(youngblood.everyone()) }
+    let open_tables = if route == FILE { plan.open_file_tables() } else { [] }
+    let is_public = !open_tables.is_empty() || (route >= PAGE_FIRST && plan.pages[(route - PAGE_FIRST).to_u64()].is_public)
+    let found = if signed_in.is_none() && is_public { Option.Some(youngblood.visitor()) } else { signed_in }
+    let .Some(viewer) = found else {
+        return match route {
+            HOME => http.Response.html(200, home_page(plan, .None, site.open_sign_up)),
+            SIGN_IN => http.Response.html(200, youngblood.accounts.sign_in_page(plan, "", "", site.open_sign_up)),
+            SIGN_UP if !site.open_sign_up => sign_up_closed(plan),
+            SIGN_UP => http.Response.html(200, youngblood.accounts.sign_up_page(plan, "", "", "")),
+            _ => redirect("/sign-in"),
+        }
+    }
+    if route >= PAGE_FIRST {
+        let planned = plan.pages[(route - PAGE_FIRST).to_u64()]
+        let received: Option<http.Request> = if planned.page.takes_files { youngblood.files.receive(req, viewer, plan.info.max_file_bytes)? } else { .None }
+        let shown = match received {
+            .Some(form) => youngblood.App.show(planned.resource, planned.page.action, form, viewer)?,
+            .None => youngblood.App.show(planned.resource, planned.page.action, req, viewer)?,
+        }
+        let is_read = req.method() is .Get | .Head
+        if planned.page.runs_wasm && is_read { policy = WASM_POLICY.clone() }
+        return match shown {
+            .Page { status, title, content } => {
+                // A form that was refused comes back as the answer to a POST, and has to stay as it is.
+                let is_live = status == 200 && is_read && plan.is_live() && !viewer.is_visitor() && !planned.page.runs_wasm
+                if is_live { policy = SCRIPT_POLICY.clone() }
+                http.Response.html(status, page(plan, title, .Some(viewer.clone()), if is_live { with_live_script(content) } else { content }))
+            }
+            .Redirect { path } => redirect(path),
+            .Other { response } => response,
+        }
+    }
+    match route {
+        HOME => http.Response.html(200, home_page(plan, .Some(viewer), site.open_sign_up)),
+        API_DOCS => {
+            policy = SCRIPT_POLICY.clone()
+            http.Response.html(200, youngblood.api.docs_page(plan, viewer, site.origins[0]))
+        }
+        API_DOCUMENT => http.Response.bytes(200, std.bytes.of_str(youngblood.api.openapi(plan))).with_content_type("application/json"),
+        FILE => try { youngblood.files.download(viewer, path_id(req)?, open_tables)? } catch {
+            // It may be their own, and the answer is the same if there is no such file.
+            youngblood.Refusal { .. } if viewer.is_visitor() => redirect("/sign-in"),
+            _ => ?,
+        },
+        CONNECT if !plan.info.has_accounts => {
+            policy = SCRIPT_POLICY.clone()
+            http.Response.html(200, youngblood.mcp.open_connect_page(plan, mcp_url(site)))
+        }
+        CONNECT => {
+            policy = SCRIPT_POLICY.clone()
+            youngblood.mcp.show_connect(plan, viewer, mcp_url(site), 200, "")?
+        }
+        TOKEN_CREATE => {
+            policy = SCRIPT_POLICY.clone()
+            youngblood.mcp.handle_create_token(plan, viewer, mcp_url(site), field(req, "name"))?
+        }
+        TOKEN_REVOKE => {
+            youngblood.accounts.revoke_access_token(viewer.id, path_id(req)?)?
+            redirect("/connect")
+        }
+        _ => redirect("/"),
+    }
+}
+
+/// Answers a request for a JSON endpoint. An `Authorization` header is used on its own, without looking at the
+/// cookie, even when it doesn't hold a usable token.
+priv fn answer_api(req: http.Request, site: Site, plan: youngblood.Plan) -> http.Response
+    needs { youngblood.App, youngblood.accounts.Auth, youngblood.files.Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+    fails { youngblood.accounts.AuthUnavailable, youngblood.files.StorageFailed, sql.Error }
+{
+    let .Some(token) = api_token(req, site, plan.info.id) else {
+        return youngblood.api.problem(403, "Send a bearer token, or an Origin header with the app's own address.")
+    }
+    youngblood.api.answer(req, plan, plan.endpoints[(req.route_id() - ENDPOINT_FIRST).to_u64()], token, client_of(req, site), site.open_sign_up)?
+}
+
+/// The token that an API request signs in with, which is empty if it has none. Returns `.None` if another
+/// site may have sent the request.
+priv fn api_token(req: http.Request, site: Site, app_id: str) -> Option<str> {
+    if req.header("authorization").is_some() { return .Some(req.bearer() ?? "") }
+    // Browsers add the cookie even when another site sends the request, so check where a change came from.
+    // A request with neither a cookie nor an origin is from an app that is signing in. A website that may use the API counts as one.
+    let cookie = session_cookie(req, app_id)
+    let is_app = cookie.is_none() && (req.header("origin").is_none() || listed_origin(req, site).is_some())
+    if !(req.method() is .Get | .Head) && !is_app && !is_from_site(req, site) { return .None }
+    .Some(cookie ?? "")
+}
+
+/// Whether the request is for the JSON API, which answers in JSON even when it refuses.
+priv fn is_api(req: http.Request) -> bool {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    path == "/api" || path.starts_with("/api/")
+}
+
+/// The address that a request came from, or an empty string when that isn't known.
+priv fn client_of(req: http.Request, site: Site) -> str {
+    if site.behind_proxy { youngblood.limits.forwarded_client(req) } else { "" }
+}
+
+priv fn mcp_url(site: Site) -> str { "${site.origins[0]}/mcp" }
+
+priv fn sign_in(req: http.Request, old_token: str, site: Site, plan: youngblood.Plan) -> http.Response
+    needs { youngblood.accounts.Auth }
+    fails { youngblood.accounts.AuthUnavailable, sql.Error }
+{
+    let email = field(req, "email")
+    try {
+        match youngblood.accounts.Auth.sign_in(email, field(req, "password"), client_of(req, site))? {
+            .Some(token) => enter(token, old_token, site, plan)?,
+            .None => http.Response.html(401, youngblood.accounts.sign_in_page(plan, email, "That email and password don't match an account.", site.open_sign_up)),
+        }
+    } catch {
+        youngblood.accounts.AccountDisabled { .. } => http.Response.html(403, youngblood.accounts.sign_in_page(plan, email, "This account is disabled. Ask whoever runs this app to turn it back on.", site.open_sign_up)),
+        youngblood.limits.TooManyAttempts { retry_seconds } => {
+            http.Response.html(429, youngblood.accounts.sign_in_page(plan, email, youngblood.limits.TooManyAttempts { retry_seconds }.message(), site.open_sign_up)).with_header("Retry-After", "$retry_seconds")
+        }
+        _ => ?,
+    }
+}
+
+priv fn sign_up(req: http.Request, old_token: str, site: Site, plan: youngblood.Plan) -> http.Response
+    needs { youngblood.accounts.Auth, sql.Db }
+    fails { youngblood.accounts.AuthUnavailable, sql.Error }
+{
+    let name = field(req, "name")
+    let email = field(req, "email")
+    let problem = try {
+        youngblood.limits.count_request(.SignUp, client_of(req, site))?
+        let token = youngblood.accounts.Auth.sign_up(email, name, field(req, "password"))?
+        return enter(token, old_token, site, plan)?
+    } catch {
+        youngblood.limits.TooManyRequests { retry_seconds } => {
+            let message = youngblood.limits.TooManyRequests { retry_seconds }.message()
+            return http.Response.html(429, youngblood.accounts.sign_up_page(plan, name, email, message)).with_header("Retry-After", "$retry_seconds")
+        }
+        youngblood.accounts.UserError.InvalidEmail => youngblood.accounts.UserError.InvalidEmail.message(),
+        youngblood.accounts.UserError.InvalidName => youngblood.accounts.UserError.InvalidName.message(),
+        youngblood.accounts.UserError.EmailTaken => youngblood.accounts.UserError.EmailTaken.message(),
+        youngblood.accounts.PasswordError.TooShort => youngblood.accounts.PasswordError.TooShort.message(),
+        youngblood.accounts.PasswordError.TooLong => youngblood.accounts.PasswordError.TooLong.message(),
+        _ => ?,
+    }
+    http.Response.html(422, youngblood.accounts.sign_up_page(plan, name, email, problem))
+}
+
+priv fn forgot_password(req: http.Request, site: Site, plan: youngblood.Plan) -> http.Response
+    needs { youngblood.accounts.Auth, sql.Db }
+    fails { sql.Error }
+{
+    let email = field(req, "email")
+    try {
+        youngblood.limits.count_request(.PasswordReset, client_of(req, site))?
+        youngblood.accounts.Auth.request_reset(email, site.origins[0])?
+        http.Response.html(200, youngblood.accounts.reset_sent_page(plan))
+    } catch {
+        youngblood.limits.TooManyRequests { retry_seconds } => {
+            let message = youngblood.limits.TooManyRequests { retry_seconds }.message()
+            http.Response.html(429, youngblood.accounts.forgot_password_page(plan, email, message)).with_header("Retry-After", "$retry_seconds")
+        }
+        _ => ?,
+    }
+}
+
+priv fn reset_password(req: http.Request, plan: youngblood.Plan) -> http.Response
+    needs { youngblood.accounts.Auth }
+    fails { youngblood.accounts.AuthUnavailable, sql.Error }
+{
+    let token = field(req, "token")
+    let problem = try {
+        if youngblood.accounts.Auth.reset_password(token, field(req, "password"))? {
+            return http.Response.html(200, youngblood.accounts.password_changed_page(plan))
+        }
+        return http.Response.html(422, youngblood.accounts.reset_expired_page(plan))
+    } catch {
+        youngblood.accounts.PasswordError.TooShort => youngblood.accounts.PasswordError.TooShort.message(),
+        youngblood.accounts.PasswordError.TooLong => youngblood.accounts.PasswordError.TooLong.message(),
+        _ => ?,
+    }
+    http.Response.html(422, youngblood.accounts.reset_password_page(plan, token, problem))
+}
+
+/// Ends the browser's previous session, if it had one, and starts the new one.
+priv fn enter(token: youngblood.accounts.SessionToken, old_token: str, site: Site, plan: youngblood.Plan) -> http.Response
+    needs { youngblood.accounts.Auth }
+    fails { sql.Error }
+{
+    youngblood.accounts.Auth.sign_out(old_token)?
+    redirect("/").with_header("Set-Cookie", cookie(plan.info.id, token.value, youngblood.accounts.SESSION_SECONDS.to_u64(), site.secure_cookies))
+}
+
+/// Browsers share cookies between ports on one computer, so the name includes the app's. Otherwise two apps
+/// would sign each other out.
+pub fn cookie_name(app_id: str) -> str { "${app_id}_session" }
+
+priv fn cookie(app_id: str, value: str, max_age: u64, secure: bool) -> str {
+    http.Cookie.format(cookie_name(app_id), value, http.CookieOptions { secure, max_age: .Some(max_age) }) ?? ""
+}
+
+priv fn session_cookie(req: http.Request, app_id: str) -> Option<str> {
+    let .Some(header) = req.header("cookie") else { return .None }
+    http.Cookie.get(header, cookie_name(app_id))
+}
+
+/// Whether a form was sent from the app's own pages. Browsers add `Origin` to every POST, and another
+/// site can't change it. It is compared with known addresses rather than the `Host` header, because a
+/// hostile site can point its own name at this computer.
+priv fn is_from_site(req: http.Request, site: Site) -> bool {
+    let .Some(origin) = req.header("origin") else { return false }
+    site.origins.contains(origin)
+}
+
+priv const NOTHING_HERE: str = "There is nothing at this address."
+
+priv fn sign_up_closed(plan: youngblood.Plan) -> http.Response {
+    message_page(plan, 403, "Sign-up is closed", "Ask whoever runs this app for an account.")
+}
+
+priv fn failure(req: http.Request, plan: youngblood.Plan) -> http.Response {
+    let detail = "The app couldn't finish that. Try again in a moment."
+    if is_api(req) { youngblood.api.problem(500, detail) } else { message_page(plan, 500, "Something went wrong", detail) }
+}
+
+priv const HTTPS_ONLY_HEADER: str = "Strict-Transport-Security"
+
+/// One year. It leaves out `includeSubDomains` and `preload`, because they would affect the owner's other sites.
+priv const HTTPS_ONLY: str = "max-age=31536000"
+
+priv fn with_security_headers(move answer: http.Response, site: Site, policy: str, cache: str = "no-store") -> http.Response {
+    if is_https(site) { answer = (move answer).with_header(HTTPS_ONLY_HEADER, HTTPS_ONLY) }
+    answer
+        .with_header("Content-Security-Policy", policy)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Cache-Control", cache)
+}

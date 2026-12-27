@@ -1,0 +1,13 @@
+namespace bookshelf.background
+
+/// What the job needs to know. Keep it to ids where you can, because the records may change before it runs.
+@derive(std.Json)
+pub struct SendReminder { pub id: i64 }
+
+/// Queue it with `youngblood.jobs.enqueue("send_reminder", bookshelf.background.SendReminder { id: 1 })?`, with the id of a record.
+///
+/// It is tried again if it fails, and it can run twice if the app stops at the wrong moment. To repeat it by itself,
+/// add `every_seconds` in `App.jobs`. Its arguments are then `{}`, so it can't have required ones.
+pub fn send_reminder(_args: SendReminder) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    // Write the work here. The record may be gone by now, and then there is nothing to do.
+}

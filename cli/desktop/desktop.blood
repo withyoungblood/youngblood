@@ -1,0 +1,21 @@
+/// Writes apps/desktop: the app for a Mac.
+namespace youngblood_cli.desktop
+
+pub const FOLDER: str = "apps/desktop"
+
+/// `values` are the app's names, and `source` is where it gets clients/desktop of Youngblood from, as in package.blood.
+/// Nothing here depends on the app's resources, so `generate scaffold` leaves these files alone.
+pub fn files(values: Vec<(str, str)>, source: str) -> Vec<youngblood_cli.NewFile> {
+    let values = values.clone()
+    values.push(("desktop_source", source.clone()))
+    [
+        file("package.blood", PACKAGE_BLOOD, values),
+        file("main.blood", MAIN_BLOOD, values),
+        file("build-app", BUILD_APP, values),
+        file("Info.plist", INFO_PLIST, values),
+    ]
+}
+
+priv fn file(path: str, template: str, values: Vec<(str, str)>) -> youngblood_cli.NewFile {
+    youngblood_cli.NewFile { path: "$FOLDER/$path", text: youngblood_cli.fill(template, values), is_program: template.starts_with("#!") }
+}

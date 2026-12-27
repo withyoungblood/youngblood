@@ -1,0 +1,15 @@
+feature_name: unfeature_ended
+purpose: "The background job unfeature ended."
+
+entry_points:
+  - background/unfeature_ended.blood
+
+apps:
+  - kitchen_sink
+
+user_flow:
+  primary: "youngblood.jobs.enqueue → the server takes it from the queue → App.run_job in app.blood → unfeature_ended()"
+  error: "It fails → tried again with growing waits → marked as failed at /admin"
+
+related_features:
+  - kitchen_sink (lists the job and calls it from App.run_job in app.blood)

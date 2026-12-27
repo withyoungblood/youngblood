@@ -1,0 +1,94 @@
+/// Runs one line, the lines of a script, or a prompt. `console` in `run.blood` starts it.
+namespace youngblood.console
+
+pub struct Options {
+    /// Everything that was changed is undone at the end.
+    pub sandbox: bool = false,
+    pub as_json: bool = false,
+    /// Run only this, without a prompt.
+    pub expression: Option<str> = .None,
+}
+
+/// Where lines come from, and what they did so far.
+pub struct Session { app: str, options: Options, editor: Editor, names: Vec<str>, is_prompt: bool, failed: bool = false }
+
+pub fn Session.open(app: str, options: Options) -> Session needs { youngblood.admin.AdminSite, std.sys.Stdio } {
+    let is_prompt = options.expression.is_none() && std.sys.Stdio.is_tty(0)
+    if is_prompt {
+        std.sys.Stdio.eprintln("The $app console. Type help for examples, or exit to stop.")
+        if options.sandbox { std.sys.Stdio.eprintln("This is a sandbox. Your changes are undone when you exit. Until then, they can stop the app from saving.") }
+    }
+    Session { app: app.clone(), options: options.clone(), editor: Editor.new(), names: completions(), is_prompt }
+}
+
+/// The exit status, which is 1 if a line failed that wasn't typed at a prompt.
+pub fn Session.status(session: Session) -> u8 { if session.failed { 1 } else { 0 } }
+
+/// Answers line after line, starting with `first`. With `stops_at_change` it returns a request that may change something instead of
+/// running it.
+pub fn Session.work(mut session: Session, move first: Option<Request>, stops_at_change: bool) -> Option<Request>
+    needs { youngblood.admin.AdminSite, sql.Db, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty }
+    fails { std.sys.IoError, sql.Error }
+{
+    let waiting = move first
+    while !session.failed {
+        try {
+            let request = match std.mem.take(mut waiting) {
+                .Some(r) => r.clone(),
+                .None => match session.next_line()? { .Some(line) => parse(line)?, .None => return .None },
+            }
+            if request == .Exit { return .None }
+            if stops_at_change && may_change(request) { return .Some(request.clone()) }
+            session.show(run(request)?)?
+        } catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln("error: ${paragraphs(message)}")
+                session.failed = !session.is_prompt
+            }
+            _ => ?,
+        }
+    }
+    .None
+}
+
+priv fn Session.next_line(mut session: Session) -> Option<str> needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let only = session.options.expression.clone()
+    if only.is_some() {
+        session.options.expression = .Some("exit")
+        return only
+    }
+    let prompt = if session.options.sandbox { "${session.app} (sandbox)> " } else { "${session.app}> " }
+    match session.editor.read(prompt, session.names)? {
+        .Typed(line) => .Some(line),
+        .Cancelled => .Some(""),
+        .End => .None,
+    }
+}
+
+priv fn Session.show(session: Session, answer: Answer) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    if answer == .Said("") { return }
+    let text = if session.options.as_json { as_json(answer) } else { as_text(answer, output_width()) }
+    std.sys.Stdio.write_out("$text\n")?
+    if session.options.as_json && answer is .Rows { rows, more: true, .. } {
+        std.sys.Stdio.eprintln("note: there are more than ${rows.len()} records. To get the others, add a larger limit or an offset.")
+    }
+}
+
+priv fn may_change(request: Request) -> bool {
+    match request {
+        .Create { .. } | .Update { .. } | .Delete { .. } => true,
+        // WITH can start either kind.
+        .Sql { text } => !std.text.lower(text).starts_with("select"),
+        _ => false,
+    }
+}
+
+/// What Tab can complete.
+priv fn completions() -> Vec<str> needs { youngblood.admin.AdminSite } {
+    let known = ["tables", "help", "exit", "all", "columns", "count", "create(", "delete(", "find(", "first", "last", "limit(", "offset(", "order(", "update(", "where("]
+    for t in youngblood.admin.all_tables() { known.push(t.table.clone()) }
+    known
+}
+
+/// 0 when the output isn't a terminal, and then nothing is cut.
+priv fn output_width() -> u64 needs { std.sys.Stdio, std.sys.Tty } { if std.sys.Stdio.is_tty(1) { terminal_width() } else { 0 } }

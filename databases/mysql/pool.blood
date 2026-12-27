@@ -1,0 +1,279 @@
+/// Up to 10 connections, of which each statement or transaction has one to itself for as long as it takes.
+///
+/// Nothing waits for the network while it holds the lock on the pool, so a slow query only holds up its own task.
+namespace youngblood.mysql
+
+priv const CONNECTIONS: u64 = 10
+/// How long to wait when all of them are taken.
+priv const WAIT_NS: u64 = 5_000_000_000
+/// After this long a connection is tried before it is used, because something in between may have dropped it without a word.
+priv const IDLE_NS: u64 = 60_000_000_000
+
+priv struct Contents {
+    idle: Vec<Connection>,
+    /// Those that wait for the next statement of their transaction.
+    transactions: Vec<Connection>,
+    /// The transactions of which a statement runs now.
+    busy: Vec<u64>,
+}
+
+priv struct Pool {
+    address: Address,
+    permits: std.sync.Shared<std.sync.Semaphore>,
+    contents: std.sync.Shared<std.sync.Mutex<Contents>>,
+}
+
+/// Makes the first connection right away, so that a wrong address stops the app when it starts.
+priv fn open_pool(url: str) -> Pool
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    open_pool_at(parse_address(url)?)?
+}
+
+priv fn open_pool_at(move address: Address) -> Pool
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let first = connect(address) catch { e => fail e.error }
+    let contents = Contents { idle: Vec.new_linear<Connection>(), transactions: Vec.new_linear<Connection>(), busy: [] }
+    first.idle_since = std.sys.Clock.now()
+    contents.idle.push_linear(move first)
+    Pool {
+        address: move address,
+        permits: std.sync.Shared.new(std.sync.Semaphore.new(CONNECTIONS)),
+        contents: std.sync.Shared.new_mutex(move contents),
+    }
+}
+
+/// The server undoes the transactions that are still open.
+priv fn close_pool(move pool: Pool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let Pool { permits, contents, .. } = move pool
+    std.sync.Shared.release(move permits)
+    let Contents { idle, transactions, .. } = sole_owner(move contents)
+    for c in move idle { close(move c) }
+    for c in move transactions { close(move c) }
+}
+
+priv fn sole_owner(move shared: std.sync.Shared<std.sync.Mutex<Contents>>) -> Contents {
+    // No one else can have it, because `Pool` never shares it.
+    loop (now: std.sync.Shared<std.sync.Mutex<Contents>> = move shared) {
+        match move std.sync.Shared.try_unwrap_mutex<Contents>(move now) {
+            .Ok(contents) => break move contents,
+            .Err(still) => continue(move still),
+        }
+    }
+}
+
+/// A connection that works. Give it back with `give_back`, or keep it in a transaction.
+priv fn borrow(pool: Pool) -> Connection
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let got = std.sync.Shared.with(pool.permits, { s => s.acquire_timeout(1, std.time.nanos(WAIT_NS)) })
+    if !got { fail sql.Error.Timeout }
+    loop {
+        match move std.sync.Shared.with_mutex<Contents, Option<Connection>>(pool.contents, |mut all: Contents| -> Option<Connection> { (try all.idle.pop_linear()).ok() }) {
+            .None => break,
+            .Some(c) => {
+                if still_works(mut c) { return move c }
+                c.is_broken = true
+                close(move c)
+            }
+        }
+    }
+    match move (try connect(pool.address)) {
+        .Ok(c) => move c,
+        .Err(e) => {
+            free_permit(pool)
+            fail e.error
+        }
+    }
+}
+
+priv fn still_works(mut c: Connection) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if is_readable(mut c.socket) { return false }
+    if std.sys.Clock.now() - c.idle_since < IDLE_NS { return true }
+    (try ping(mut c)).is_ok()
+}
+
+priv fn free_permit(pool: Pool) { std.sync.Shared.with(pool.permits, { s => s.release(1) }) }
+
+/// Keeps `c` for the next statement, unless it broke or a statement left it in a state that the next one doesn't expect.
+priv fn give_back(pool: Pool, move c: Connection) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if c.is_broken || is_in_transaction(c) || c.status & AUTOCOMMIT == 0 {
+        close(move c)
+    } else {
+        c.lost_transaction = false
+        c.transaction = 0
+        c.idle_since = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<Contents, ()>(pool.contents, |mut all: Contents| { all.idle.push_linear(move c) })
+    }
+    free_permit(pool)
+}
+
+// Statements
+
+priv fn run_on(mut c: Connection, kind: sql.BatchKind, statement: str, params: [sql.Val]) -> sql.BatchOut
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure }
+{
+    let answer = execute(mut c, statement, params)?
+    if kind is .Exec { return .Exec { changes: answer.changes } }
+    let Answer { rows, .. } = move answer
+    .Rows { rows: move rows }
+}
+
+/// One statement after another. The first that fails is the last one to run.
+priv fn pool_run_batch(pool: Pool, scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    match scope {
+        .Auto => {
+            let c = borrow(pool)?
+            let done = try run_all(mut c, ops, false)
+            let left_open = !c.is_broken && is_in_transaction(c)
+            give_back(pool, move c)
+            let outs = result_of(move done)?
+            // It was a BEGIN of its own, and that has just been undone.
+            if left_open { fail sql.Error.Transaction }
+            outs
+        }
+        .In(id) => {
+            let c = take_transaction(pool, id)?
+            let done = if c.lost_transaction { Result<Vec<sql.BatchOut>, Failure>.Err(Failure { error: .Transaction, broken: false }) } else { try run_all(mut c, ops, true) }
+            keep_transaction(pool, move c)
+            result_of(move done)?
+        }
+    }
+}
+
+priv fn run_all(mut c: Connection, ops: [sql.BatchOp], in_transaction: bool) -> Vec<sql.BatchOut>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure }
+{
+    let outs: Vec<sql.BatchOut> = []
+    for op in ops {
+        match move (try run_on(mut c, op.kind, op.sql, op.params)) {
+            .Ok(out) => outs.push(move out),
+            .Err(e) => {
+                if in_transaction { note_lost_transaction(mut c) }
+                fail e
+            }
+        }
+    }
+    outs
+}
+
+/// After a deadlock the server has undone all of the transaction, and what comes next would be saved on its own.
+priv fn note_lost_transaction(mut c: Connection) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if c.is_broken || !is_in_transaction(c) { return }
+    ping(mut c) ?? ()
+    if !is_in_transaction(c) { c.lost_transaction = true }
+}
+
+priv fn result_of<T>(move done: Result<T, Failure>) -> T fails { sql.Error } {
+    match move done { .Ok(value) => move value, .Err(e) => fail e.error }
+}
+
+priv fn pool_run(pool: Pool, scope: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let outs = pool_run_batch(pool, scope, [sql.BatchOp { kind, sql: statement.clone(), params: std.slice.to_vec(params), stmt_id }])?
+    outs.pop() ?? fail sql.Error.Internal
+}
+
+/// MySQL saves each statement of a script that changes a table right away, so what ran before one that fails stays.
+priv fn pool_exec_script(pool: Pool, script: str)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let c = borrow(pool)?
+    let done = try noting_breakage(mut c, try run_script(mut c, script))
+    let left_open = !c.is_broken && is_in_transaction(c)
+    give_back(pool, move c)
+    result_of(move done)?
+    if left_open { fail sql.Error.Transaction }
+}
+
+// Transactions
+
+priv fn pool_begin(pool: Pool, mode: sql.TxMode) -> u64
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let c = borrow(pool)?
+    let started = try {
+        if mode is .Exclusive { let _ = execute(mut c, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", [])? }
+        // Writers of the same rows wait for each other, so `Immediate` needs nothing more.
+        let _ = execute(mut c, if mode is .ReadOnly { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" }, [])?
+    }
+    if started is .Err(e) {
+        c.is_broken = true
+        give_back(pool, move c)
+        fail e.error
+    }
+    c.transaction = std.sync.next_unique_id()
+    let id = c.transaction
+    std.sync.Shared.with_mutex<Contents, ()>(pool.contents, |mut all: Contents| { all.transactions.push_linear(move c) })
+    id
+}
+
+/// The connection of a transaction, for one statement. After it comes `keep_transaction` or `end_transaction`.
+priv fn take_transaction(pool: Pool, id: u64) -> Connection fails { sql.Error } {
+    let is_busy = false
+    let taken = std.sync.Shared.with_mutex<Contents, Option<Connection>>(pool.contents, |mut all: Contents| -> Option<Connection> {
+        is_busy = all.busy.contains(id)
+        let place = all.transactions.len()
+        for i in 0..all.transactions.len() { if all.transactions[i].transaction == id { place = i } }
+        if id == 0 || place == all.transactions.len() { return .None }
+        all.busy.push(id)
+        (try all.transactions.swap_remove(place)).ok()
+    })
+    match move taken {
+        .Some(c) => move c,
+        // Another task is using it, or it is over.
+        .None => fail if is_busy { sql.Error.Busy } else { sql.Error.Transaction },
+    }
+}
+
+/// A connection that broke has ended its transaction.
+priv fn keep_transaction(pool: Pool, move c: Connection) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if c.is_broken {
+        end_transaction(pool, move c)
+        return
+    }
+    std.sync.Shared.with_mutex<Contents, ()>(pool.contents, |mut all: Contents| {
+        all.busy.retain({ id => id != c.transaction })
+        all.transactions.push_linear(move c)
+    })
+}
+
+priv fn end_transaction(pool: Pool, move c: Connection) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with_mutex<Contents, ()>(pool.contents, |mut all: Contents| { all.busy.retain({ id => id != c.transaction }) })
+    give_back(pool, move c)
+}
+
+priv fn pool_commit(pool: Pool, id: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let c = take_transaction(pool, id)?
+    let done = if c.lost_transaction { Result<Answer, Failure>.Err(Failure { error: .Transaction, broken: false }) } else { try execute(mut c, "COMMIT", []) }
+    if done is .Err(e) {
+        // The caller rolls it back.
+        keep_transaction(pool, move c)
+        fail e.error
+    }
+    end_transaction(pool, move c)
+}
+
+/// Fails if there was nothing left to undo, because a statement such as CREATE TABLE saved it all.
+priv fn pool_rollback(pool: Pool, id: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let c = take_transaction(pool, id)?
+    let was_saved = !c.lost_transaction && !is_in_transaction(c)
+    let done = try execute(mut c, "ROLLBACK", [])
+    if done is .Err(_) { c.is_broken = true }
+    end_transaction(pool, move c)
+    if done is .Err(e) { fail e.error }
+    if was_saved { fail sql.Error.Transaction }
+}

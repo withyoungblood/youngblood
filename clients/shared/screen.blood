@@ -1,0 +1,237 @@
+/// Describes every screen of the app, for a phone that shows it with its own controls, and says what a press there does.
+/// `native_screens` has the descriptions.
+namespace youngblood.client
+
+/// What a control on the screens holds: a field of the open form, by its place there, or one of the sign-in form.
+@derive(Copy, Eq)
+pub enum Place { Field(u64), Name, Email, Password }
+
+/// What to show now.
+pub fn State.screens(s: State) -> native_screens.Screens<Msg, Place> {
+    if !s.is_inside() { return native_screens.Screens { stack: [if s.about is .None { connecting_screen(s) } else { sign_in_screen(s) }] } }
+    let places = s.places()
+    let has_menu = s.guest != .Everyone || places.len() > MAX_TABS
+    let tabs: Vec<native_screens.Tab<Msg>> = []
+    let is_in_tabs = false
+    for n in 0..std.num.min(places.len(), MAX_TABS) {
+        let i = places[n]
+        if s.resource == i { is_in_tabs = true }
+        tabs.push(native_screens.Tab { key: "tab-$i", label: s.app.resources[i].label.clone(), symbol: .Records, is_current: !s.menu && s.resource == i, press: .OpenResource(i) })
+    }
+    if has_menu {
+        let has_more = places.len() > MAX_TABS
+        tabs.push(native_screens.Tab {
+            key: "menu", label: menu_title(s), symbol: if has_more { .More } else { .Person }, is_current: s.menu || !is_in_tabs, press: .OpenMenu
+        })
+    }
+    if tabs.len() < 2 { tabs = [] }
+
+    let stack: Vec<native_screens.Screen<Msg, Place>> = []
+    let is_below_menu = has_menu && !is_in_tabs && s.current() is .Some(_)
+    if s.menu || is_below_menu { stack.push(menu_screen(s, places)) }
+    if !s.menu {
+        let list = list_screen(s)
+        if is_below_menu { list.back = .Some(.OpenMenu) }
+        stack.push(list)
+        if s.selection() is .Some((r, record)) { stack.push(details_screen(s, r, record)) }
+    }
+    native_screens.Screens { tabs, stack, sheet: if s.form is .Some(form) { .Some(form_screen(s, form)) } else { .None } }
+}
+
+priv fn menu_title(s: State) -> str { if s.places().len() > MAX_TABS { "More" } else { "Account" } }
+
+priv fn note(key: str, words: str) -> native_screens.Item<Msg, Place> { native_screens.Item<Msg, Place> { key: key.clone(), label: words.clone(), control: .Note } }
+
+priv fn press(key: str, label: str, role: native_screens.Role, move msg: Msg) -> native_screens.Item<Msg, Place> { native_screens.Item<Msg, Place> { key: key.clone(), label: label.clone(), control: .Press { role, press: msg, is_busy: false } } }
+
+/// What stands in for the sign-in form until the server has said whether people sign in.
+priv fn connecting_screen(s: State) -> native_screens.Screen<Msg, Place> {
+    let items: Vec<native_screens.Item<Msg, Place>> = if s.asking { [note("wait", "Connecting…")] } else { [press("connect", "Try again", .Plain, .Connect)] }
+    native_screens.Screen<Msg, Place> { key: "connecting", title: s.app.name.clone(), notice: s.notice.clone(), sections: [native_screens.Section { key: "connect", items, footer: s.server.clone() }] }
+}
+
+priv fn sign_in_screen(s: State) -> native_screens.Screen<Msg, Place> {
+    let fields: Vec<native_screens.Item<Msg, Place>> = []
+    if s.signing_up { fields.push(native_screens.Item<Msg, Place> { key: "name", label: "Name", control: .Text { to: .Name, value: s.name.value.clone(), hint: "", writes: .Words } }) }
+    fields.push(native_screens.Item<Msg, Place> { key: "email", label: "Email", control: .Text { to: .Email, value: s.email.value.clone(), hint: "", writes: .Email } })
+    fields.push(native_screens.Item<Msg, Place> { key: "password", label: "Password", control: .Text { to: .Password, value: s.password.shown.value.clone(), hint: "", writes: .Password } })
+    let enter = native_screens.Item<Msg, Place> {
+        key: "enter", label: if s.signing_up { "Create account" } else { "Sign in" }
+        control: .Press { role: .Confirm, press: if s.signing_up { .SignUp } else { .SignIn }, is_busy: s.entering }
+    }
+    let others: Vec<native_screens.Item<Msg, Place>> = []
+    if s.signing_up { others.push(press("switch", "I have an account", .Plain, .ShowSignUp(false))) }
+        else if s.offers_sign_up() { others.push(press("switch", "Create an account", .Plain, .ShowSignUp(true))) }
+    if s.offers_visit() { others.push(press("visit", "Look around without signing in", .Plain, .Visit)) }
+    native_screens.Screen<Msg, Place> {
+        key: if s.signing_up { "sign-up" } else { "sign-in" }, title: s.app.name.clone(), notice: s.notice.clone(), submit: "enter"
+        sections: [
+            native_screens.Section { key: "lead", items: [note("lead", if s.signing_up { "Create an account." } else { "Sign in to see what you keep here." })] }
+            native_screens.Section { key: "fields", items: fields, footer: if s.signing_up { "At least 12 characters" } else { "" } }
+            native_screens.Section { key: "enter", items: [enter] }
+            native_screens.Section { key: "others", items: others, footer: s.server.clone() }
+        ]
+    }
+}
+
+priv fn menu_screen(s: State, places: Vec<u64>) -> native_screens.Screen<Msg, Place> {
+    let sections: Vec<native_screens.Section<Msg, Place>> = []
+    let more: Vec<native_screens.Item<Msg, Place>> = []
+    for n in MAX_TABS..std.num.max(places.len(), MAX_TABS) {
+        let i = places[n]
+        more.push(native_screens.Item<Msg, Place> { key: "resource-$i", label: s.app.resources[i].label.clone(), control: .Row { about: "", press: .OpenResource(i) } })
+    }
+    if !more.is_empty() { sections.push(native_screens.Section { key: "resources", items: more }) }
+    let person: Vec<native_screens.Item<Msg, Place>> = []
+    if s.session is .Some(session) {
+        person.push(native_screens.Item<Msg, Place> { key: "name", label: "Name", control: .Value { words: session.user.name.clone(), is_long: false } })
+        person.push(native_screens.Item<Msg, Place> { key: "email", label: "Email", control: .Value { words: session.user.email.clone(), is_long: false } })
+        person.push(native_screens.Item<Msg, Place> { key: "sign-out", label: "Sign out", control: .Press { role: .Destructive, press: .SignOut, is_busy: s.signing_out } })
+    } else if s.guest == .Visitor {
+        person.push(note("visitor", "You aren't signed in."))
+        person.push(press("sign-in", "Sign in", .Plain, .StopVisiting))
+    }
+    sections.push(native_screens.Section { key: "person", items: person, footer: s.server.clone() })
+    native_screens.Screen<Msg, Place> { key: "menu", title: menu_title(s), sections }
+}
+
+priv fn list_screen(s: State) -> native_screens.Screen<Msg, Place> {
+    let .Some(r) = s.current() else {
+        return native_screens.Screen<Msg, Place> { key: "none", title: s.app.name.clone(), empty: "This app has no resources yet. Add one with youngblood generate scaffold." }
+    }
+    let screen = native_screens.Screen<Msg, Place> { key: "list-${r.path}", title: r.label.clone(), notice: s.message.clone(), refresh: .Some(.Reload) }
+    if s.can_edit() { screen.action = .Some(native_screens.Button<Msg> { key: "new", label: "New", role: .Add, press: .New }) }
+    match s.content {
+        .Loading => screen.is_loading = true,
+        .Failed(failure) => {
+            screen.notice = failure.message()
+            screen.sections.push(native_screens.Section { key: "failed", items: [press("retry", "Try again", .Plain, .Reload)] })
+        }
+        .Ready => {
+            if s.records.is_empty() { screen.empty = "Nothing here yet." }
+            let rows = [native_screens.Item<Msg, Place> { key: "record-${record.id}", label: r.title_of(record), control: .Row { about: summary(s, r, record), press: .Select(record.id) } }
+                for record in s.records]
+            if !rows.is_empty() { screen.sections.push(native_screens.Section { key: "records", items: rows }) }
+        }
+    }
+    screen
+}
+
+/// Every field, also the title, because a long one doesn't fit at the top.
+priv fn details_screen(s: State, r: Resource, record: Record) -> native_screens.Screen<Msg, Place> {
+    let values: Vec<native_screens.Item<Msg, Place>> = []
+    for i in 0..r.fields.len() {
+        let f = r.fields[i]
+        let shown = s.shown(f, record.values[i])
+        let words = if shown.is_empty() { "–" } else { cut(shown) }
+        values.push(native_screens.Item<Msg, Place> { key: "value-$i", label: f.label.clone(), control: .Value { words, is_long: f.kind == .LongText } })
+    }
+    let screen = native_screens.Screen<Msg, Place> {
+        key: "record-${record.id}", title: r.title_of(record), back: .Some(.CloseRecord), notice: s.message.clone(), refresh: .Some(.Reload)
+        sections: [native_screens.Section { key: "values", items: values }]
+    }
+    let views = [view_item(s, r, record, i) for i in 0..r.views.len()]
+    if !views.is_empty() { screen.sections.push(native_screens.Section { key: "views", items: views }) }
+    if !s.can_edit() { return screen }
+    screen.action = .Some(native_screens.Button<Msg> { key: "edit", label: "Edit", press: .Edit })
+    let is_deleting = s.deletion is .Some(d) && d.sending is .Some(_)
+    screen.sections.push(native_screens.Section { key: "delete", items: [native_screens.Item<Msg, Place> { key: "delete", label: "Delete", control: .Press { role: .Destructive, press: .AskToDelete, is_busy: is_deleting } }] })
+    if s.deletion is .Some(d) && d.sending is .None {
+        screen.question = .Some(native_screens.Question<Msg> {
+            words: if d.problem.is_empty() { "Delete this ${r.one}? This can't be undone." } else { d.problem.clone() }
+            answers: [
+                native_screens.Button<Msg> { key: "sure", label: "Delete", role: .Destructive, press: .Delete }
+                native_screens.Button<Msg> { key: "keep", label: "Keep it", role: .Cancel, press: .KeepRecord }
+            ]
+        })
+    }
+    screen
+}
+
+/// Leaves out a column that the resource doesn't have.
+priv fn view_item(s: State, r: Resource, record: Record, n: u64) -> native_screens.Item<Msg, Place> {
+    let view = r.views[n]
+    let values: Vec<(str, std.json.Value)> = []
+    let words: Vec<str> = []
+    for column in view.columns {
+        for i in 0..r.fields.len() {
+            if r.fields[i].column != column { continue }
+            values.push((column.clone(), record.values[i].json()))
+            let shown = s.shown(r.fields[i], record.values[i])
+            if !shown.is_empty() { words.push(shown) }
+        }
+    }
+    let stand_in = if words.is_empty() { "–" } else { cut(std.text.join(words, ", ")) }
+    native_screens.Item<Msg, Place> { key: "view-$n", label: view.label.clone(), control: .Native { name: view.name.clone(), values, words: stand_in } }
+}
+
+priv fn form_screen(s: State, form: Form) -> native_screens.Screen<Msg, Place> {
+    let is_saving = form.sending is .Some(_)
+    let sections: Vec<native_screens.Section<Msg, Place>> = []
+    let items: Vec<native_screens.Item<Msg, Place>> = []
+    for i in 0..form.drafts.len() {
+        let item = field_item(s, form, i)
+        // A long text gets a section of its own, because it needs the whole width.
+        if form.resource.fields[i].kind == .LongText {
+            if !items.is_empty() { sections.push(native_screens.Section { key: "before-$i", items: std.mem.take(mut items) }) }
+            sections.push(native_screens.Section { key: "long-$i", items: [item] })
+        } else { items.push(item) }
+    }
+    if !items.is_empty() { sections.push(native_screens.Section { key: "last", items }) }
+    native_screens.Screen<Msg, Place> {
+        key: if form.id is .Some(id) { "edit-$id" } else { "new" }
+        title: "${if form.id is .None { "New" } else { "Edit" }} ${form.resource.one}"
+        close: .Some(native_screens.Button<Msg> { key: "cancel", label: "Cancel", role: .Cancel, press: .CloseForm })
+        action: .Some(native_screens.Button<Msg> { key: "save", label: "Save", role: .Confirm, press: .Save, is_busy: is_saving })
+        notice: form.problem.clone(), sections
+        question: if s.leaving is .None { .None } else {
+            .Some(native_screens.Question<Msg> {
+                words: "This has changes that aren't saved."
+                answers: [
+                    native_screens.Button<Msg> { key: "drop", label: "Discard changes", role: .Destructive, press: .DiscardForm }
+                    native_screens.Button<Msg> { key: "keep", label: "Keep editing", role: .Cancel, press: .KeepEditing }
+                ]
+            })
+        }
+        submit: "save"
+        // A new form starts in its first field. After that, only a mistake moves the person elsewhere.
+        focus: if form.wrong is .Some(i) { .Some(native_screens.Focus { key: "field-$i", turn: form.tries }) }
+            else if form.id is .None { .Some(native_screens.Focus { key: "field-0", turn: 0 }) } else { .None }
+        has_changes: is_saving || form.is_changed(s.zone)
+    }
+}
+
+priv fn field_item(s: State, form: Form, i: u64) -> native_screens.Item<Msg, Place> {
+    let f = form.resource.fields[i]
+    let d = form.drafts[i]
+    let hint = if f.is_optional { "Optional" } else { "" }
+    let control: native_screens.Control<Msg, Place> = match f.kind {
+        .Text => .Text { to: .Field(i), value: d.text.value.clone(), hint, writes: .Words },
+        .LongText => .Text { to: .Field(i), value: d.long_text(), hint, writes: .Lines },
+        .Number => .Text { to: .Field(i), value: d.text.value.clone(), hint, writes: .Number },
+        .Flag => .Switch { to: .Field(i), on: d.flag },
+        .Time => .Time { to: .Field(i), seconds: d.number, is_optional: f.is_optional },
+        .File => .Value { words: if d.number is .None { "None. The web app can add one." } else { "In the web app" }, is_long: false },
+        .Reference { path } => .Choice { to: .Field(i), chosen: d.number, options: s.choices(path), is_optional: f.is_optional },
+    }
+    native_screens.Item<Msg, Place> { key: "field-$i", label: f.label.clone(), control }
+}
+
+/// What the person did to the part of the screens with this key, or `.None` if it isn't there any more. See `Screens.used`.
+pub fn State.message(s: State, key: str, value: str) -> Option<Msg> {
+    match s.screens().used(key, value) ?? return .None {
+        .Pressed(msg) => .Some(msg),
+        .Wrote { to: .Field(field), text } => .Some(.FieldSet { field, text }),
+        .Wrote { to: .Name, text } => .Some(.NameChanged(replaced(text))),
+        .Wrote { to: .Email, text } => .Some(.EmailChanged(replaced(text))),
+        .Wrote { to: .Password, text } => .Some(.PasswordChanged(replaced(text))),
+        .Switched { to: .Field(field), on } => .Some(.FlagSet { field, on }),
+        .Chose { to: .Field(field), number } => .Some(.Choose { field, id: number }),
+        .Switched { .. } | .Chose { .. } => .None, // the sign-in form has only texts
+    }
+}
+
+/// The change that puts `words` in place of all that a field holds.
+priv fn replaced(words: str) -> ui.FieldChange {
+    ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0, caret: 1_000_000 }, text: words.clone() }
+}

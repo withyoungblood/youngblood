@@ -1,0 +1,112 @@
+/// Moving a real app to a newer library is tested by `bin/check-example`.
+namespace youngblood_cli
+
+priv const PACKAGE: str = """
+Package {
+    name: "shop"
+    deps: [
+        Dep {
+            name: "youngblood"
+            source: .Git { url: "https://example.com/y.git", branch: "main", path: "lib" }
+            caps: [.Clock]
+        }
+        Dep { name: "other", source: .Git { url: "https://example.com/o.git", tag: "v9.0.0" } }
+    ]
+    toolchain: "0.0.1"
+}
+"""
+
+priv const APP_LINES: str = """
+        sql.Migration { version: 1, name: "youngblood_1", up: youngblood.MIGRATION_1 },
+        sql.Migration { version: 2, name: "create_books", up: shop.books.CREATE_BOOKS },
+        // youngblood.MIGRATION_2 is not here yet
+"""
+
+test "a release is a tag, and anything else is a branch" {
+    assert Library.parse("https://example.com/y.git#v0.2.0")?.pin == "tag"
+    for name in ["main", "v2", "vnext", "0.2.0"] { assert Library.parse("https://example.com/y.git#$name")?.pin == "branch" }
+    assert is_older("v0.9.0", "v0.10.0") && !is_older("v0.2.0", "v0.2.0") && !is_older("main", "v0.2.0")
+}
+
+test "only the library and an older Blood version change in package.blood" {
+    let next = Library { url: "https://example.com/y.git", pin: "tag", name: "v0.2.0" }
+    let edited = with_library(PACKAGE, next)?
+    assert library_in(edited)? == next
+    assert edited == PACKAGE.replace("branch: \"main\"", "tag: \"v0.2.0\"").replace("0.0.1", BLOOD_VERSION)
+    let ahead = PACKAGE.replace("0.0.1", "9.0.0")
+    assert with_library(ahead, library_in(ahead)?)? == ahead
+}
+
+test "an older app gets access to the terminal's keys, once" {
+    let older = PACKAGE_BLOOD.replace(".Stdio, .Tty]", ".Stdio]")
+    assert older != PACKAGE_BLOOD && with_terminal(older) == PACKAGE_BLOOD && with_terminal(PACKAGE_BLOOD) == PACKAGE_BLOOD
+}
+
+test "a library from a folder is refused, and not mistaken for the next dependency" {
+    let local = PACKAGE.replace(".Git { url: \"https://example.com/y.git\", branch: \"main\", path: \"lib\" }", ".Path { path: \"../lib\" }")
+    let refused = try { let _ = library_in(local)?; false } catch { Problem { .. } => true }
+    assert refused
+}
+
+test "an app moves to the library of this tool, unless it uses a fork" {
+    let released = Library.parse(LIBRARY)?
+    assert next_library(Library { url: released.url.clone(), pin: "rev", name: "abc" }, "")? == released
+    let fork = Library { url: "https://example.com/y.git", pin: "branch", name: "mine" }
+    assert next_library(fork, "")? == fork
+    assert next_library(fork, "https://example.com/y.git#v0.3.0")?.name == "v0.3.0"
+    let refused = try { let _ = next_library(Library { url: "https://example.com/y.git", pin: "tag", name: "v0.1.0" }, "")?; false } catch { Problem { .. } => true }
+    assert refused
+}
+
+test "missing framework migrations go after the app's own" {
+    let library = "pub const MIGRATION_1: str = 1\npub const MIGRATION_2: str = 2\npub const MIGRATION_10: str = 3\n"
+    assert new_migrations(APP_LINES, library, "youngblood")? == [
+        NewLine { marker: "migrations", text: "sql.Migration { version: 3, name: \"youngblood_2\", up: youngblood.MIGRATION_2 }," },
+        NewLine { marker: "migrations", text: "sql.Migration { version: 4, name: \"youngblood_10\", up: youngblood.MIGRATION_10 }," },
+    ]
+    assert new_migrations(APP_LINES, "pub const MIGRATION_1: str = 1\n", "youngblood")?.is_empty()
+}
+
+test "an older library, or an app without the first migration, is refused" {
+    let library = "pub const MIGRATION_1: str = 1\n"
+    for app in ["", "youngblood.MIGRATION_1, youngblood.MIGRATION_2"] {
+        let refused = try { let _ = new_migrations(app, library, "youngblood")?; false } catch { Problem { .. } => true }
+        assert refused
+    }
+}
+
+test "the apps move to the same library as the server, and other packages stay" {
+    let old = Library.parse("https://example.com/y.git#main")?
+    let new = Library.parse("https://example.com/y.git#v0.2.0")?
+    let text = "source: ${old.source("clients/shared")}, source: ${old.source("clients/ios")}, source: .Git { url: \"https://example.com/other.git\", branch: \"main\" }"
+    let moved = with_clients(text, old, new)
+    assert moved.contains(new.source("clients/shared")) && moved.contains(new.source("clients/ios"))
+    assert moved.contains("other.git\", branch: \"main\"") && !moved.contains("y.git\", branch")
+    assert with_clients("toolchain: \"0.0.1\"", old, new) == "toolchain: \"$BLOOD_VERSION\""
+}
+
+test "an older main.blood is told which lines it needs" {
+    let old = "provide { sql.sqlite.Open(settings.database, .{}), Shop } // PoolTasks"
+    assert main_hint(old, .Sqlite).contains("std.tasks.PoolTasks,\n    youngblood.mail.FromSettings(settings.mail.clone()),")
+    assert !main_hint("$old\nstd.tasks.PoolTasks", .Sqlite).contains("PoolTasks")
+    assert main_hint("std.tasks.PoolTasks, youngblood.mail.FromSettings(settings.mail.clone())", .Sqlite) == ""
+}
+
+test "an app gets the skill if it has none, or an older one" {
+    provide { std.sys.MemFs } {
+        assert skill_changes().files == skill_files()
+        for file in skill_files() {
+            std.sys.Fs.make_dir_all(std.path.parent(file.path)?)?
+            std.sys.Fs.write(file.path, std.bytes.of_str("older"))?
+        }
+        assert skill_changes().replaced == skill_files() && skill_changes().files.is_empty()
+        for file in skill_files() { std.sys.Fs.write(file.path, std.bytes.of_str(file.text))? }
+        assert skill_changes().replaced.is_empty()
+    }
+}
+
+test "an app with teams stays on the library it has" {
+    let refused = try { check_teams("            youngblood.teams.resource(mut parts)?,")?; false } catch { Problem { message } => message.contains("Nothing changed") }
+    assert refused
+    check_teams("sql.Migration { version: 2, up: youngblood.MIGRATION_2 }, // youngblood.teams.")?
+}

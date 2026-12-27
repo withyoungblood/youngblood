@@ -1,0 +1,40 @@
+# Only checks that the code compiles, in under a minute, because Actions minutes are limited.
+# Tests, examples and feature maps run on your own computer with bin/check, before you merge.
+name: CI
+
+on:
+  pull_request:
+    # What `blood check` reads. The apps in examples/ aren't in the workspace.
+    paths:
+      - "**.blood"
+      - "!examples/**"
+      - package.lock
+      - .github/workflows/ci.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      # Keep in step with `toolchain` in workspace.blood.
+      BLOOD_VERSION: 0.0.23
+      BLOOD_INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          echo "$BLOOD_INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check

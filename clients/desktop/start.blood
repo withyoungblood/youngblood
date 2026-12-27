@@ -1,0 +1,31 @@
+/// What the `main` of a generated app calls.
+namespace youngblood.desktop
+
+/// Opens the app. `usual` is the address of its server, unless the environment variable `setting` has another.
+/// Returns the status for the process to end with. Only a `main` can provide the window, the Keychain and the system.
+pub fn start(app: youngblood.client.App, setting: str, usual: str) -> u8
+    needs {
+        std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio
+        std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.desktop.CredentialHost
+    }
+{
+    // A wrong address must not fall back to another server.
+    let .Some(server) = youngblood.client.server_address(std.sys.Env.var(setting) ?? usual) else {
+        std.sys.Stdio.eprintln("error: $setting must look like https://app.example. Plain http works only for this computer.")
+        return 1
+    }
+    // This client can hand over an answer while it arrives, which live updates need. It doesn't keep connections for later,
+    // because the server may have closed one by then, and a save must not get lost on it.
+    let policy = http.ClientReactorConfig { allow_http: server.starts_with("http://"), allow_private_ips: true, max_idle_per_host: 0 }
+    provide {
+        http.DnsLookup, http.Client.Reactor(policy), youngblood.client.Core.Http(server.clone()),
+        youngblood.client.SavedSession.Keychain(app.id.clone(), server.clone()),
+    } {
+        let state = youngblood.client.State.resume(app, server)
+        // Blood's windows have no date picker of the system's to open, so the app draws its own.
+        state.controls = youngblood.client.Controls { picks_times: true }
+        if run(move state) { return 0 }
+        std.sys.Stdio.eprintln("error: could not open a window")
+        1
+    }
+}

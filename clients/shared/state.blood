@@ -1,0 +1,836 @@
+/// What the app shows, and how it changes. It is the same for every app: `State.app` says which resources there are.
+///
+/// Nothing here draws or waits for the network. Requests leave through `State.outbox`, and answers come back as
+/// `Msg.Answered`.
+namespace youngblood.client
+
+pub struct State {
+    pub app: App,
+    pub server: str,
+    pub controls: Controls = Controls {},
+    pub zone: Zone = Zone {},
+    /// The time in Unix seconds, for `Picker`. The shell sets it now and then.
+    pub now: i64 = 0,
+    /// What the server said about itself, once it has.
+    pub about: Option<About> = .None,
+    /// Whether the app waits for the server to say that.
+    pub asking: bool = false,
+
+    /// Whether the form creates an account rather than signs in.
+    pub signing_up: bool = false,
+    pub name: ui.TextField = ui.TextField {},
+    pub email: ui.TextField = ui.TextField {},
+    pub password: PasswordField = PasswordField {},
+    /// Whether a sign-in or sign-up is waiting for its answer.
+    pub entering: bool = false,
+    /// Shown above the sign-in form, unless it is empty.
+    pub notice: str = "",
+    /// The signed-in user.
+    pub session: Option<Session> = .None,
+    /// Who uses the app without a session. There is never both.
+    pub guest: Guest = Guest.Nobody,
+
+    /// The resource on show, as its place in `app.resources`.
+    pub resource: u64 = 0,
+    pub content: Content = Content.Loading,
+    /// The records of the resource on show, in the server's order.
+    pub records: Vec<Record> = [],
+    /// The records that those can point at, by the path of their resource.
+    pub others: Vec<(str, Vec<Record>)> = [],
+    /// The id of the record whose details are shown.
+    pub selected: Option<i64> = .None,
+    /// Shown above the list, unless it is empty.
+    pub message: str = "",
+    /// Whether the message says why the list couldn't be loaded, which no longer counts once it is.
+    priv is_load_message: bool = false,
+    /// Whether a phone shows the page with the account and the resources that don't fit at the bottom.
+    pub menu: bool = false,
+
+    /// The form, if one is open. It outlives a session that expires.
+    pub form: Option<Form> = .None,
+    /// The user who wrote the form.
+    priv form_by: i64 = 0,
+    /// Where the user wants to go, while the form asks what to do with its changes.
+    pub leaving: Option<Leaving> = .None,
+    /// The time that is being chosen, outside of the form.
+    pub picking: Option<Picking> = .None,
+    /// The record that the user wants to delete.
+    pub deletion: Option<Deletion> = .None,
+
+    /// Whether to sign out once what is on its way is answered.
+    pub signing_out: bool = false,
+    /// Set after `AskToQuit`, once nothing would be lost. The shell can then close the window.
+    pub may_close: bool = false,
+
+    /// The token of the last session that was read from the Keychain or written to it, or empty.
+    priv saved_token: str = "",
+    /// Whether writing it worked. If not, the Keychain can still have an older session.
+    priv written: bool = true,
+    /// What the Keychain can still have after a sign-out.
+    priv left_behind: LeftBehind = LeftBehind.Nothing,
+
+    /// Requests to send, oldest first.
+    pub outbox: Vec<Ticket> = [],
+    /// A field that gets the focus, but can be out of sight. The window scrolls to it with `bring_into_view`.
+    pub seek: Option<ui.Id> = .None,
+    priv last_ticket: u64 = 0,
+    /// Whether to give the first field the focus. On a phone, that would open a keyboard over the page.
+    priv has_keyboard: bool = false,
+    /// The ticket whose answer the page waits for. It ignores the others, so that a slow answer can't replace a page
+    /// that was opened later. The form and a deletion are apart: each waits for its own answer.
+    priv awaited: u64 = 0,
+}
+
+/// `Visitor` reads what the server shows to people who aren't signed in. `Everyone` uses an app without accounts, and can
+/// do everything.
+@derive(Copy, Eq)
+pub enum Guest { Nobody, Visitor, Everyone }
+
+/// What `Everyone` sends in place of a token. A server without accounts ignores it. Once it has accounts it refuses it, and
+/// that is how the app finds out.
+priv const NO_ACCOUNT: str = "no-account"
+
+/// What the platform brings of its own. A shell sets this once, at the start.
+@derive(Copy)
+pub struct Controls {
+    /// Long text is one field that the system edits, which answers with `FieldSet`. If not, it is a field for each line.
+    pub edits_long_text: bool = false,
+    /// A time is a button that sets `State.picking`, for the shell to answer. If not, it is typed.
+    pub picks_times: bool = false,
+    /// The system shows what `State.screens` describes, and `draw_phone` draws nothing.
+    pub shows_screens: bool = false,
+}
+
+pub enum Content { Loading, Failed(Failure), Ready }
+
+@derive(Copy, Eq)
+pub enum Leaving { Form, Resource(u64), Record(Option<i64>), Menu, SignOut, Quit }
+
+/// `field` is the place of the field in the form, and `seconds` what it holds. A shell without a picker of its own
+/// draws `picker`, with `draw_picker`.
+pub struct Picking {
+    pub field: u64,
+    pub label: str,
+    /// Whether the time can be removed.
+    pub is_optional: bool,
+    pub seconds: Option<i64>,
+    pub picker: Picker,
+}
+
+pub struct Deletion {
+    pub id: i64,
+    /// The number of the request, while that is on its way.
+    pub sending: Option<u64> = .None,
+    /// Why it wasn't deleted, unless it is empty.
+    pub problem: str = "",
+}
+
+pub struct Ticket { pub number: u64, pub request: Request }
+
+pub enum Request {
+    About,
+    SignIn { email: str, password: str },
+    SignUp { name: str, email: str, password: str },
+    SignOut { token: str },
+    /// Lists the resource, and the others that its records point at.
+    List { token: str, resource: Resource, others: Vec<Resource> },
+    /// Creates a record when `id` is `.None`.
+    Save { token: str, resource: Resource, id: Option<i64>, changes: Vec<Change> },
+    Delete { token: str, resource: Resource, id: i64 },
+}
+
+pub enum Answer {
+    About(About),
+    NoAbout,
+    SignedIn(Session),
+    /// Whether the server ended the session too.
+    SignedOut { ended: bool },
+    Listed { records: Vec<Record>, others: Vec<(str, Vec<Record>)> },
+    Saved(Record),
+    SaveRefused(Failure),
+    Deleted,
+    DeleteRefused(Failure),
+    Failed(Failure),
+}
+
+pub enum Msg {
+    /// A window sends this once it is open, and a phone doesn't.
+    Started,
+    /// Asks the server about itself again.
+    Connect,
+    /// Wakes the window so that it can look for an answer.
+    Tick,
+    /// Gives a field the focus, once the window has scrolled to it.
+    Focus(ui.Id),
+    NameChanged(ui.FieldChange),
+    EmailChanged(ui.FieldChange),
+    PasswordChanged(ui.FieldChange),
+    /// Switches between signing in and creating an account.
+    ShowSignUp(bool),
+    SignIn,
+    SignUp,
+    SignOut,
+    /// Shows what people can read without signing in.
+    Visit,
+    /// Goes from there to the sign-in form.
+    StopVisiting,
+
+    /// Opens the list of a resource, by its place in `app.resources`.
+    OpenResource(u64),
+    OpenMenu,
+    /// Shows the details of a record.
+    Select(i64),
+    SelectNext,
+    SelectPrevious,
+    /// Goes back from the details to the list.
+    CloseRecord,
+    Reload,
+    New,
+    /// Edits the selected record.
+    Edit,
+    /// Asks whether to delete the selected record.
+    AskToDelete,
+    KeepRecord,
+    Delete,
+
+    /// These take the place of the field in the form.
+    FieldChanged { field: u64, change: ui.FieldChange },
+    /// Replaces the whole value of a text, a number or a long text.
+    FieldSet { field: u64, text: str },
+    LineChanged { field: u64, line: u64, change: ui.FieldChange },
+    EditLine { field: u64, line: u64, edit: LineEdit },
+    FlagSet { field: u64, on: bool },
+    /// Opens or closes the choices of a reference.
+    ToggleChoices(u64),
+    /// Chooses a record, by its id. `Screens` also sets a time with it, in Unix seconds.
+    Choose { field: u64, id: Option<i64> },
+    PickTime(u64),
+    Picked { seconds: Option<i64> },
+    Picker(PickerMsg),
+    ClosePicker,
+    Save,
+    /// Closes the form, but asks first if it has changes.
+    CloseForm,
+    /// Drops the form, and goes where the user was going.
+    DiscardForm,
+    KeepEditing,
+
+    /// Sets `State.may_close`, but asks first if the form has changes.
+    AskToQuit,
+    Answered { number: u64, answer: Answer },
+    /// What `listen` heard with this token.
+    Heard { token: str, news: News },
+}
+
+/// Asks the server about itself. What it says decides whether people sign in.
+pub fn State.new(app: App, server: str) -> State {
+    let s = State { app: app.clone(), server: server.clone() }
+    connect(mut s)
+    s
+}
+
+/// Starts with the session from the last launch, if there is one.
+pub fn State.resume(app: App, server: str) -> State needs { SavedSession } {
+    let s = State.new(app, server)
+    if SavedSession.read() is .Some(session) {
+        s.saved_token = session.token.clone()
+        s.email.set(session.user.email) // for when the session has ended
+        enter(mut s, session)
+    }
+    s
+}
+
+/// Saves the session after a sign-in, and removes it once it has ended or the user signs out.
+///
+/// Call this before sending the requests in `outbox`: signing out has to remove the session even if the server never
+/// answers. It runs on the window's thread, so a question from the system about the Keychain holds up the window until
+/// the user answers it.
+pub fn State.save_session(mut s: State) needs { SavedSession } {
+    let token = ""
+    if !s.signing_out && s.session is .Some(session) {
+        token = session.token.clone()
+        if token != s.saved_token {
+            s.written = SavedSession.write(session)
+            s.left_behind = .Nothing
+        }
+    } else if !s.saved_token.is_empty() {
+        s.left_behind = if SavedSession.erase() {
+            .Nothing
+        } else if s.written {
+            .ThisSession
+        } else {
+            .AnotherSession
+        }
+        if s.session is .None && s.notice.is_empty() { s.notice = keychain_notice(s.left_behind) }
+    }
+    s.saved_token = token
+}
+
+/// `ThisSession` opens the app only if the server didn't end it.
+@derive(Copy)
+priv enum LeftBehind { Nothing, ThisSession, AnotherSession }
+
+priv fn keychain_notice(left_behind: LeftBehind) -> str {
+    if left_behind is .Nothing { return "" }
+    "You're signed out here, but a session couldn't be removed from this device. If the app opens signed in next time, sign out again."
+}
+
+/// Whether the server lets people create accounts. False until it has said so.
+pub fn State.offers_sign_up(s: State) -> bool { s.about is .Some(about) && about.open_sign_up }
+
+/// Whether the app shows records. If not, it shows the sign-in form.
+pub fn State.is_inside(s: State) -> bool { s.session is .Some(_) || s.guest != .Nobody }
+
+/// Whether the person can add, change and delete records. The server can still refuse one that belongs to someone else.
+pub fn State.can_edit(s: State) -> bool { s.session is .Some(_) || s.guest == .Everyone }
+
+/// What requests carry. It is empty when nobody is signed in, and then there is no news to `listen` to either.
+pub fn State.token(s: State) -> str {
+    if s.session is .Some(session) { return session.token.clone() }
+    if s.guest == .Everyone { NO_ACCOUNT.clone() } else { "" }
+}
+
+/// Whether there is something to see without signing in.
+pub fn State.offers_visit(s: State) -> bool { s.about is .Some(about) && s.app.resources.any({ r => about.visitors_can_read.contains(r.path) }) }
+
+/// The resources that the person can open, as places in `app.resources`.
+pub fn State.places(s: State) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..s.app.resources.len() { if s.can_open(i) { found.push(i) } }
+    found
+}
+
+priv fn State.can_open(s: State, i: u64) -> bool {
+    if i >= s.app.resources.len() { return false }
+    s.guest != .Visitor || (s.about is .Some(about) && about.visitors_can_read.contains(s.app.resources[i].path))
+}
+
+/// The resource on show, or `.None` in an app without any.
+pub fn State.current(s: State) -> Option<Resource> {
+    if s.resource < s.app.resources.len() { .Some(s.app.resources[s.resource].clone()) } else { .None }
+}
+
+pub fn State.record(s: State, id: i64) -> Option<Record> {
+    for r in s.records { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+/// The selected record and its resource.
+pub fn State.selection(s: State) -> Option<(Resource, Record)> {
+    let r = s.current()?
+    let record = s.record(s.selected?)?
+    .Some((r, record))
+}
+
+/// The records that a reference can point at, each with its id and title.
+pub fn State.choices(s: State, path: str) -> Vec<(i64, str)> {
+    let at = s.app.resource_at(path) ?? return []
+    for other in s.others {
+        if other.0 == path { return [(r.id, s.app.resources[at].title_of(r)) for r in other.1] }
+    }
+    []
+}
+
+/// The value as the details and the list show it. An empty one is an empty text.
+pub fn State.shown(s: State, f: Field, value: Value) -> str {
+    match value {
+        .Empty => "",
+        .Text(words) => words.clone(),
+        .Flag(on) => if on { "Yes" } else { "No" },
+        .Number(n) => match f.kind {
+            .Time => s.zone.text(n),
+            .File => "A file, which the web app can open",
+            .Reference { path } => {
+                for choice in s.choices(path) { if choice.0 == n { return choice.1.clone() } }
+                "$n"
+            }
+            _ => "$n",
+        },
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Started => {
+            s.has_keyboard = true
+            if !s.is_inside() { cmds.focus(email_field()) }
+        }
+        .Connect => {
+            s.notice = ""
+            connect(mut s)
+        }
+        .Tick => (),
+        .Focus(field) => cmds.focus(field),
+        .NameChanged(change) => { let _ = s.name.apply_change(change) }
+        .EmailChanged(change) => { let _ = s.email.apply_change(change) }
+        .PasswordChanged(change) => s.password.apply(change),
+        .ShowSignUp(on) => {
+            if s.entering { return }
+            s.signing_up = on && s.offers_sign_up()
+            s.notice = ""
+            cmds.focus(if s.signing_up { name_field() } else { email_field() })
+        }
+        .SignIn => sign_in(mut s, mut cmds),
+        .SignUp => sign_up(mut s, mut cmds),
+        .SignOut => leave_for(mut s, .SignOut, mut cmds),
+        .Visit => { if s.session is .None && !s.entering && s.offers_visit() { enter_as(mut s, .Visitor) } }
+        .StopVisiting => {
+            if s.guest == .Visitor {
+                leave(mut s, "")
+                cmds.focus(email_field())
+            }
+        }
+
+        .OpenResource(i) => { if s.can_open(i) { leave_for(mut s, .Resource(i), mut cmds) } }
+        .OpenMenu => leave_for(mut s, .Menu, mut cmds),
+        .Select(id) => leave_for(mut s, .Record(.Some(id)), mut cmds),
+        .SelectNext => step(mut s, true, mut cmds),
+        .SelectPrevious => step(mut s, false, mut cmds),
+        .CloseRecord => leave_for(mut s, .Record(.None), mut cmds),
+        .Reload => {
+            if s.content is .Failed(_) { s.content = .Loading }
+            s.message = ""
+            load(mut s)
+        }
+        .New => { if s.current() is .Some(r) { open_form(mut s, Form.new(r), mut cmds) } }
+        .Edit => {
+            if s.current() is .Some(r) && s.selected is .Some(id) && s.record(id) is .Some(record) {
+                open_form(mut s, Form.edit(r, record, s.zone), mut cmds)
+            }
+        }
+        .AskToDelete => {
+            let busy = s.form is .Some(_) || (s.deletion is .Some(d) && d.sending is .Some(_))
+            if !busy && s.can_edit() && s.selected is .Some(id) && s.record(id) is .Some(_) { s.deletion = .Some(Deletion { id }) }
+        }
+        .KeepRecord => { if s.deletion is .Some(d) && d.sending is .None { s.deletion = .None } }
+        .Delete => delete(mut s),
+
+        .FieldChanged { field, change } => change_field(mut s, field, .Typed(change)),
+        .FieldSet { field, text } => change_field(mut s, field, .Text(text)),
+        .LineChanged { field, line, change } => change_field(mut s, field, .Line { line, change }),
+        .EditLine { field, line, edit } => {
+            change_field(mut s, field, .LineEdit { line, edit })
+            if s.form is .Some(form) && form.next_line is .Some(next) { go_to_field(mut s, line_field(field, next), mut cmds) }
+        }
+        .FlagSet { field, on } => change_field(mut s, field, .Flag(on)),
+        .ToggleChoices(field) => {
+            if s.form is .Some(form) && form.sending is .None {
+                let is_open = form.choosing == .Some(field)
+                s.form = .Some(Form { choosing: if is_open { .None } else { .Some(field) }, ..form.clone() })
+            }
+        }
+        .Choose { field, id } => change_field(mut s, field, .Number(id)),
+        .PickTime(field) => {
+            if s.form is .Some(form) && form.sending is .None && field < form.drafts.len() {
+                let f = form.resource.fields[field]
+                s.picking = .Some(Picking {
+                    field, label: f.label.clone(), is_optional: f.is_optional, seconds: form.drafts[field].number, picker: Picker.new(form.drafts[field].number, s.now)
+                })
+            }
+        }
+        .Picked { seconds } => {
+            let field = match s.picking { .Some(picking) => picking.field, .None => return }
+            s.picking = .None
+            change_field(mut s, field, .Number(seconds))
+        }
+        .Picker(change) => {
+            let picking = match s.picking { .Some(picking) => picking.clone(), .None => return }
+            if picking.picker.apply(change) is .Some(seconds) {
+                on(mut s, .Picked { seconds: .Some(seconds) }, mut cmds)
+            } else {
+                s.picking = .Some(picking)
+            }
+        }
+        .ClosePicker => s.picking = .None,
+        .Save => save_form(mut s, mut cmds),
+        .CloseForm => { if s.form is .Some(_) { leave_for(mut s, .Form, mut cmds) } }
+        .DiscardForm => {
+            if s.form is .Some(form) && form.sending is .None {
+                let to = s.leaving ?? Leaving.Form
+                drop_form(mut s)
+                go(mut s, to, mut cmds)
+            }
+        }
+        .KeepEditing => {
+            s.leaving = .None
+            if s.form is .Some(_) { go_to_field(mut s, form_field(0), mut cmds) }
+        }
+
+        .AskToQuit => leave_for(mut s, .Quit, mut cmds),
+        .Answered { number, answer } => match move answer {
+            .About(about) => {
+                let is_ours = about.id == s.app.id
+                let (is_open, name) = (!about.has_accounts, about.name.clone())
+                s.asking = false
+                s.about = .Some(about)
+                if is_ours && is_open {
+                    if s.guest == .Nobody { enter_as(mut s, .Everyone) }
+                } else if !s.is_inside() {
+                    if !is_ours && s.notice.is_empty() { s.notice = "The server at ${s.server} runs $name, not ${s.app.name}." }
+                    if s.has_keyboard { cmds.focus(email_field()) }
+                }
+            }
+            .NoAbout => {
+                s.asking = false
+                if !s.is_inside() && s.notice.is_empty() { s.notice = Failure.Unreachable.message() }
+            }
+            .Saved(record) => saved(mut s, number, record, mut cmds),
+            .SaveRefused(failure) => save_refused(mut s, number, failure, mut cmds),
+            .Deleted => deleted(mut s, number, mut cmds),
+            .DeleteRefused(failure) => delete_refused(mut s, number, failure, mut cmds),
+            answer => { if number == s.awaited { show(mut s, move answer, mut cmds) } }
+        },
+        // Someone else may have signed in since.
+        .Heard { token, news } => { if !token.is_empty() && s.token() == token { hear(mut s, news, mut cmds) } }
+    }
+}
+
+// Signing in and out.
+
+priv fn connect(mut s: State) {
+    if s.asking { return }
+    s.asking = true
+    let _ = s.send(.About)
+}
+
+priv fn sign_in(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.entering || s.session is .Some(_) { return }
+    let email = s.email.value.trim()
+    let password = s.password.value()
+    if email.is_empty() || password.is_empty() {
+        s.notice = "Enter your email and password."
+        cmds.focus(if email.is_empty() { email_field() } else { password_field() })
+        return
+    }
+    s.notice = ""
+    s.entering = true
+    s.awaited = s.send(.SignIn { email, password })
+}
+
+priv fn sign_up(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.entering || s.session is .Some(_) || !s.signing_up { return }
+    let name = s.name.value.trim()
+    let email = s.email.value.trim()
+    let password = s.password.value()
+    if name.is_empty() || email.is_empty() || password.is_empty() {
+        s.notice = "Enter your name, your email and a password."
+        cmds.focus(if name.is_empty() { name_field() } else if email.is_empty() { email_field() } else { password_field() })
+        return
+    }
+    s.notice = ""
+    s.entering = true
+    s.awaited = s.send(.SignUp { name, email, password })
+}
+
+/// Signs out, once no save or deletion is on its way. The server would refuse one that arrives after the sign-out.
+priv fn sign_out(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.signing_out = false
+    if s.is_sending() {
+        s.signing_out = true
+        return
+    }
+    let token = match s.session {
+        .Some(session) => session.token.clone(),
+        .None => return,
+    }
+    leave(mut s, keychain_notice(s.left_behind))
+    s.awaited = s.send(.SignOut { token })
+    cmds.focus(email_field())
+}
+
+/// Whether a save or a deletion waits for its answer.
+pub fn State.is_sending(s: State) -> bool {
+    (s.form is .Some(form) && form.sending is .Some(_)) || (s.deletion is .Some(d) && d.sending is .Some(_))
+}
+
+fn session_ended(mut s: State, failure: Failure, mut cmds: ui.Cmds<Msg>) {
+    let was = s.guest
+    if was != .Nobody { s.about = .None } // it has changed
+    leave(mut s, match was {
+        .Nobody => failure.message(),
+        .Everyone => "${s.app.name} has accounts now. Sign in to go on.",
+        .Visitor => "Sign in to see this.",
+    })
+    cmds.focus(password_field())
+}
+
+/// Shows the sign-in form. Only the form stays, for when the same user signs in again.
+priv fn leave(mut s: State, notice: str) {
+    s.session = .None
+    s.guest = .Nobody
+    s.content = .Loading
+    s.records = []
+    s.others = []
+    s.selected = .None
+    s.message = ""
+    s.menu = false
+    s.deletion = .None
+    s.picking = .None
+    s.leaving = .None
+    s.entering = false
+    s.signing_up = false
+    s.signing_out = false
+    s.password.clear()
+    s.awaited = 0
+    s.notice = notice.clone()
+    if s.about is .None { connect(mut s) }
+}
+
+priv fn enter(mut s: State, session: Session) {
+    let had_form = s.form is .Some(_) && s.form_by == session.user.id
+    leave(mut s, "")
+    if !had_form { s.form = .None }
+    s.form_by = session.user.id
+    s.left_behind = .Nothing
+    s.session = .Some(session.clone())
+    // The form is about a record of the resource that was on show.
+    let i = if had_form { s.resource } else { 0 }
+    open_resource(mut s, i)
+}
+
+/// Goes in without a session.
+priv fn enter_as(mut s: State, guest: Guest) {
+    leave(mut s, "")
+    s.form = .None
+    s.guest = guest
+    let places = s.places()
+    open_resource(mut s, if places.is_empty() { 0 } else { places[0] })
+}
+
+priv fn show(mut s: State, move answer: Answer, mut cmds: ui.Cmds<Msg>) {
+    match move answer {
+        .SignedIn(session) => enter(mut s, session),
+        .SignedOut { ended } => {
+            let warning = keychain_notice(s.left_behind)
+            if s.left_behind is .ThisSession && ended {
+                if s.notice == warning { s.notice = "" } // the server refuses what the Keychain still has
+            } else if !warning.is_empty() {
+                s.notice = warning
+            } else if !ended { s.notice = "You're signed out here, but the server couldn't be told, so the session stays open there for up to 30 days." }
+        }
+        .Listed { records, others } => {
+            s.records = records
+            s.others = others
+            s.content = .Ready
+            if s.is_load_message { s.message = "" }
+            s.is_load_message = false
+            if s.selected is .Some(id) && s.record(id) is .None {
+                s.selected = .None
+                s.deletion = .None
+                if s.current() is .Some(r) { s.message = "That ${r.one} doesn't exist any more." }
+            }
+        }
+        .Failed(failure) => {
+            if !s.is_inside() {
+                let on = if s.signing_up { name_field() } else { password_field() }
+                s.entering = false
+                s.notice = failure.message()
+                if failure is .WrongPassword { s.password.clear() }
+                cmds.focus(on)
+                return
+            }
+            if failure is .SignedOut { session_ended(mut s, failure, mut cmds) }
+            else if s.content is .Ready { // what was loaded before is still of use
+                s.message = failure.message()
+                s.is_load_message = true
+            }
+            else { s.content = .Failed(failure) }
+        }
+        .About(_) | .NoAbout | .Saved(_) | .SaveRefused(_) | .Deleted | .DeleteRefused(_) => (), // `on` handles these
+    }
+}
+
+// Going somewhere.
+
+/// Goes to `to` unless the form has something to lose. A form with changes asks first, and one that is being saved
+/// stays until the answer comes.
+priv fn leave_for(mut s: State, to: Leaving, mut cmds: ui.Cmds<Msg>) {
+    if to is .SignOut && s.is_sending() {
+        s.signing_out = true
+        return
+    }
+    if s.form is .Some(form) {
+        if form.sending is .Some(_) { return }
+        if form.is_changed(s.zone) {
+            s.leaving = .Some(to)
+            return
+        }
+    }
+    drop_form(mut s)
+    go(mut s, to, mut cmds)
+}
+
+fn drop_form(mut s: State) {
+    s.form = .None
+    s.picking = .None
+    s.leaving = .None
+}
+
+priv fn go(mut s: State, to: Leaving, mut cmds: ui.Cmds<Msg>) {
+    if !s.is_inside() {
+        // Only a form that outlived its session can be open here.
+        if to is .Quit { s.may_close = true }
+        return
+    }
+    if to is .Resource(_) | .Record(_) | .Menu && s.deletion is .Some(d) && d.sending is .None { s.deletion = .None }
+    match to {
+        .Form => (),
+        .Resource(i) => open_resource(mut s, i),
+        .Record(id) => {
+            s.selected = id
+            s.menu = false
+            s.message = ""
+        }
+        .Menu => {
+            s.menu = true
+            s.selected = .None
+        }
+        .SignOut => sign_out(mut s, mut cmds),
+        .Quit => s.may_close = !s.is_sending(),
+    }
+}
+
+priv fn open_resource(mut s: State, i: u64) {
+    s.resource = i
+    s.menu = false
+    s.selected = .None
+    s.message = ""
+    s.records = []
+    s.others = []
+    s.content = if s.app.resources.is_empty() { .Ready } else { .Loading }
+    load(mut s)
+}
+
+/// Asks for the records again, and leaves what is shown until the answer comes.
+fn load(mut s: State) {
+    let resource = s.current() ?? return
+    if !s.is_inside() { return }
+    let token = s.token()
+    let others = [other.clone() for other in s.app.references(resource) if s.app.resource_at(other.path) is .Some(i) && s.can_open(i)]
+    s.awaited = s.send(.List { token, resource, others })
+}
+
+/// Loads the page again if the news is about something on it. An open form keeps what was typed.
+priv fn hear(mut s: State, news: News, mut cmds: ui.Cmds<Msg>) {
+    match news {
+        .Ready => load(mut s),
+        .Changed { resource } => {
+            let on_show = s.current() ?? return
+            if resource == on_show.path || s.app.references(on_show).any({ r => r.path == resource }) { load(mut s) }
+        }
+        .SignedOut => session_ended(mut s, .SignedOut, mut cmds),
+    }
+}
+
+/// Selects the record after or before the selected one, or the first.
+priv fn step(mut s: State, forward: bool, mut cmds: ui.Cmds<Msg>) {
+    if s.records.is_empty() { return }
+    let to: u64 = 0
+    for i in 0..s.records.len() {
+        if s.selected == .Some(s.records[i].id) {
+            to = if forward { std.num.min(i + 1, s.records.len() - 1) } else if i == 0 { 0 } else { i - 1 }
+        }
+    }
+    let id = s.records[to].id
+    if s.selected != .Some(id) { leave_for(mut s, .Record(.Some(id)), mut cmds) }
+}
+
+// Deleting.
+
+priv fn delete(mut s: State) {
+    let resource = s.current() ?? return
+    if s.can_edit() && s.deletion is .Some(d) && d.sending is .None {
+        let id = d.id
+        let token = s.token()
+        let number = s.send(.Delete { token, resource, id })
+        s.deletion = .Some(Deletion { id, sending: .Some(number) })
+    }
+}
+
+priv fn is_deleting(s: State, number: u64) -> bool { s.deletion is .Some(d) && d.sending == .Some(number) }
+
+priv fn deleted(mut s: State, number: u64, mut cmds: ui.Cmds<Msg>) {
+    if !is_deleting(s, number) { return }
+    if s.deletion is .Some(d) {
+        let id = d.id
+        s.records = [r.clone() for r in s.records if r.id != id]
+        if s.selected == .Some(id) { s.selected = .None }
+    }
+    s.deletion = .None
+    if s.signing_out { sign_out(mut s, mut cmds) } else { load(mut s) }
+}
+
+priv fn delete_refused(mut s: State, number: u64, failure: Failure, mut cmds: ui.Cmds<Msg>) {
+    if !is_deleting(s, number) { return }
+    s.signing_out = false // stay, so that the user sees why
+    if failure is .SignedOut {
+        session_ended(mut s, failure, mut cmds)
+        return
+    }
+    let problem = match failure {
+        .Unreachable | .Unexpected => "The server didn't answer, so this may have been deleted or not. Reload the list to see.",
+        _ => failure.message(),
+    }
+    if s.deletion is .Some(d) { s.deletion = .Some(Deletion { id: d.id, problem }) }
+}
+
+// Requests.
+
+/// Returns the number of the request.
+fn State.send(mut s: State, move request: Request) -> u64 {
+    s.last_ticket += 1
+    s.outbox.push(Ticket { number: s.last_ticket, request })
+    s.last_ticket
+}
+
+/// Carries out a request. This waits for the network, so it runs away from the window.
+pub fn carry_out(request: Request) -> Answer needs { Core } {
+    try {
+        match request {
+            .About => .About(Core.about() ?? return .NoAbout),
+            .SignIn { email, password } => .SignedIn(Core.sign_in(email, password)?),
+            .SignUp { name, email, password } => .SignedIn(Core.sign_up(name, email, password)?),
+            .SignOut { token } => .SignedOut { ended: end_session(token) },
+            .List { token, resource, others } => {
+                let found: Vec<(str, Vec<Record>)> = []
+                let records = Core.list(token, resource)?
+                for other in others {
+                    let theirs = if other.path == resource.path { records.clone() } else { Core.list(token, other)? }
+                    found.push((other.path.clone(), theirs))
+                }
+                .Listed { records, others: found }
+            }
+            .Save { token, resource, id, changes } => save(token, resource, id, changes),
+            .Delete { token, resource, id } => remove(token, resource, id),
+        }
+    } catch {
+        e => .Failed(e)
+    }
+}
+
+/// Whether the session is over. It is when the server no longer knows it.
+priv fn end_session(token: str) -> bool needs { Core } {
+    match try Core.sign_out(token) {
+        .Ok(_) | .Err(.SignedOut) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn save(token: str, resource: Resource, id: Option<i64>, changes: Vec<Change>) -> Answer needs { Core } {
+    try {
+        .Saved(match id {
+            .Some(id) => Core.update(token, resource, id, changes)?,
+            .None => Core.create(token, resource, changes)?,
+        })
+    } catch {
+        failure => .SaveRefused(failure),
+    }
+}
+
+/// Deleting something that is gone already is a success too.
+priv fn remove(token: str, resource: Resource, id: i64) -> Answer needs { Core } {
+    match try Core.delete(token, resource, id) {
+        .Ok(_) | .Err(.NotFound) => .Deleted,
+        .Err(failure) => .DeleteRefused(failure),
+    }
+}

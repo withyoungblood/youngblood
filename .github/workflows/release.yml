@@ -1,0 +1,82 @@
+# Builds the youngblood command for each system and publishes it as a GitHub release. Started by hand only, to save
+# Actions minutes: Actions > Release > Run workflow, on main. The version is VERSION in cli/new.blood.
+# The tag is made last, so a build that fails leaves nothing behind.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, file: youngblood-linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, file: youngblood-linux-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps: &build
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check that the version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' cli/new.blood)
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"; then echo "::error::$tag is released already. Raise VERSION in cli/new.blood"; exit 1; fi
+      - name: Build it
+        env:
+          FILE: ${{ matrix.file || 'youngblood-macos-arm64' }}
+        run: |
+          bin/prepare-release
+          ./install.sh
+          mkdir dist
+          cp ~/.youngblood/bin/youngblood "dist/$FILE"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.blood/bin:$PATH" bin/test-install "dist/$FILE"
+          if [ "$RUNNER_OS" = macOS ]; then codesign --verify --strict --verbose=2 "dist/$FILE"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.file || 'youngblood-macos-arm64' }}
+          path: dist/
+          retention-days: 1
+
+  # Minutes on a Mac cost ten times as much, so this waits until the others have worked.
+  macos:
+    needs: linux
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps: *build
+
+  publish:
+    needs: macos
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(bin/prepare-release)
+          cp install.sh THIRD_PARTY_NOTICES.md dist/
+          cd dist
+          sha256sum youngblood-* > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 3
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Youngblood ${tag#v}" --generate-notes ./*

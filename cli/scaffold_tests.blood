@@ -1,0 +1,162 @@
+/// The generated code itself is checked by `bin/check-example`, which builds an app from it and runs its tests.
+namespace youngblood_cli
+
+priv fn refusal_of_field(word: str) -> str {
+    try {
+        let _ = parse_fields([word.clone()], [])?
+        ""
+    } catch { Problem { message } => message }
+}
+
+test "fields get the prefixes and endings that the admin looks for" {
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "title" }]
+    let fields = parse_fields(["title:text", "returned:flag", "due:time:optional", "book:reference", "left_at:time", "cover:file"], known)?
+    assert [f.column.clone() for f in fields] == ["title", "is_returned", "due_at", "book_id", "left_at", "cover_id"]
+    assert fields[2].is_optional && !fields[0].is_optional
+    assert fields[4].label() == "Left"
+}
+
+test "fields that wouldn't work are refused" {
+    for word in ["title", "title:string", "title:text:maybe", "id:number", "type:text", "created:time", "api_token:text", "cat:reference", "done:flag:optional", "A:text", "order:number", "to:text", "group:text"] {
+        assert !refusal_of_field(word).is_empty()
+    }
+    assert refusal_of_field("order:time").is_empty() // its column is called order_at
+    let twice = try { let _ = parse_fields(["a:text", "a:number"], [])?; false } catch { Problem { .. } => true }
+    assert twice
+}
+
+test "lines go above their comments, and those without one are handed back" {
+    let lines: Vec<NewLine> = [NewLine { marker: "show", text: "new" }, NewLine { marker: "answer", text: "lost" }]
+    let (text, missing) = insert_lines("a\n    // youngblood:show\nb\n", lines)
+    assert text == "a\n    new\n    // youngblood:show\nb\n"
+    assert missing == [NewLine { marker: "answer", text: "lost" }]
+}
+
+test "a migration gets the number after the highest" {
+    assert next_version("") == 1
+    assert next_version("Migration { version: 2, name }, Migration { version: 10, name }") == 11
+}
+
+test "no placeholder is left in what gets written" {
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "" }]
+    let all: Vec<str> = ["about:longtext", "pages:number", "due:time", "done:flag", "book:reference:optional", "note:text:optional", "scan:file", "cover:file:optional"]
+    let short: Vec<str> = ["title:text"]
+    for words in [short, all] {
+        for has_owner in [true, false] {
+            let changes = scaffold("shop", Names.of("item", "")?, parse_fields(words, known)?, has_owner, 2, true, true, .Sqlite)
+            for file in changes.files { assert !file.text.contains("<<") && !file.text.contains(">>>") }
+        }
+    }
+    for has_accounts in [true, false] { for file in job("shop", "send_reminder", has_accounts, true, .Sqlite).files { assert !file.text.contains("<<") } }
+    for file in new_app("shop", LIBRARY, .Sqlite)?.files { assert !file.text.contains("<<app") && !file.text.contains("<<A") }
+}
+
+test "the feature maps of resources and jobs name the app that they are part of" {
+    let files = job("shop", "send_reminder", true, true, .Sqlite).files
+    for file in scaffold("shop", Names.of("item", "")?, parse_fields(["title:text"], [])?, true, 2, true, true, .Sqlite).files { files.push(file.clone()) }
+    let maps = [file.text.clone() for file in files if file.path.starts_with(".features/")]
+    assert maps.len() == 2 && maps.all({ text => text.contains("\nrelated_features:\n  - shop (") })
+}
+
+test "an update can empty an optional number, time, file or reference, and no other field" {
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "" }]
+    let words: Vec<str> = ["title:text", "pages:number", "count:number:optional", "due:time:optional", "book:reference:optional", "cover:file:optional"]
+    let written = ""
+    for file in scaffold("shop", Names.of("item", "")?, parse_fields(words, known)?, true, 2, false, false, .Sqlite).files { written.push(file.text) }
+    for column in ["count", "due_at", "book_id", "cover_id"] {
+        assert written.contains("pub $column: youngblood.api.Change<i64> = .Keep")
+        assert written.contains("$column: sent.$column.applied_to(old.$column)")
+        assert written.contains("\"$column\":{\"type\":[\"integer\",\"null\"]")
+    }
+    assert written.contains("pub pages: Option<i64>,")
+}
+
+test "new apps start with this repository's package.lock" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("package.lock")? == LOCKED_PACKAGES }
+}
+
+test "nothing is written over, and a dry run writes nothing" {
+    provide { Screen.Plain, std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("shop")?
+        let changes = new_app("shop", LIBRARY, .Sqlite)?
+        changes.apply("shop", true)?
+        assert !std.sys.Fs.exists("shop/main.blood")?
+        std.sys.Fs.write("shop/README.md", std.bytes.of_str("mine"))?
+        let refused = try { changes.apply("shop", false)?; false } catch { Problem { message } => message.contains("README.md") }
+        assert refused
+        assert !std.sys.Fs.exists("shop/main.blood")?
+        assert std.sys.Fs.read_text("shop/README.md")? == "mine"
+        std.sys.Fs.remove("shop/README.md")?
+        changes.apply("shop", false)?
+        assert std.sys.Fs.read_text("shop/package.blood")?.contains("name: \"shop\"")
+    }
+}
+
+test "the apps get each resource's columns, and an app without them stays without" {
+    let known: Vec<Known> = [Known { names: Names.of("author", "")?, title: "name" }]
+    let fields = parse_fields(["title:text", "read:flag", "author:reference:optional"], known)?
+    let names = Names.of("reading_list", "")?
+    assert scaffold("shop", names, fields, true, 2, false, false, .Sqlite).files.all({ f => !f.path.starts_with(APPS) })
+    provide { Screen.Plain, std.sys.MemFs, std.sys.Stdio.Null } {
+        new_app("shop", LIBRARY, .Sqlite)?.apply("shop", false)?
+        scaffold("shop", names, fields, true, 2, true, true, .Sqlite).apply("shop", false)?
+        let made = std.sys.Fs.read_text("shop/apps/shared/reading_lists.blood")?
+        assert made.contains("one: \"reading list\", label: \"Reading lists\", title: \"title\"")
+        assert made.contains("column: \"is_read\", label: \"Read\", kind: .Flag }")
+        assert made.contains("kind: .Reference { path: \"authors\" }, is_optional: true }")
+        assert std.sys.Fs.read_text("shop/$SHARED")?.contains("            reading_lists(),\n            // youngblood:resources")
+        assert std.sys.Fs.read_text("shop/$APP")?.contains("shop.reading_lists.resource(mut parts)?,")
+    }
+}
+
+test "resources go in features/, and those in the root of an older app are still found" {
+    provide { Screen.Plain, std.sys.MemFs, std.sys.Stdio.Null } {
+        let fields = parse_fields(["title:text"], [])?
+        std.sys.Fs.make_dir_all("features")?
+        assert known_resources()?.is_empty() && move_hint()? == ""
+        for file in scaffold("shop", Names.of("book", "")?, fields, true, 2, false, false, .Sqlite).files {
+            assert file.path.starts_with("features/books/")
+            create(".", file)?
+        }
+        assert move_hint()? == ""
+        for file in scaffold("shop", Names.of("loan", "")?, fields, true, 3, false, false, .Sqlite).files {
+            create(".", NewFile { path: file.path.replace("features/", ""), text: file.text.clone() })?
+        }
+        assert [k.names.many.clone() for k in known_resources()?] == ["loans", "books"]
+        assert move_hint()?.contains("git mv loans features/")
+    }
+}
+
+test "without accounts, records have no owner and nothing asks who is there" {
+    let words: Vec<str> = ["title:text", "book:reference"]
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "title", has_owner: false }]
+    let made = scaffold("shop", Names.of("item", "")?, parse_fields(words, known)?, false, 2, true, true, .Sqlite)
+    for file in made.files { assert !file.text.contains("viewer") && !file.text.contains("owner_id") && !file.text.contains("ANYONE_CAN_READ") }
+    for line in made.lines { assert !line.text.contains("viewer") }
+    // With accounts, a record of a person can still point at one of those.
+    let own = scaffold("shop", Names.of("item", "")?, parse_fields(words, known)?, true, 2, true, true, .Sqlite)
+    assert own.files[0].text.contains("shop.books.get_book(id)?") && own.files[0].text.contains("pub const ANYONE_CAN_READ: bool = false\n")
+}
+
+test "one line opens a resource and its files to everyone" {
+    let made = scaffold("shop", Names.of("photo", "")?, parse_fields(["title:text", "image:file"], [])?, true, 2, true, true, .Sqlite)
+    let with_files = [f.text.clone() for f in made.files if f.path.ends_with("/resource.blood")][0].clone()
+    assert with_files.contains("        visitors_can_read: ANYONE_CAN_READ,\n        visitors_can_open_files: ANYONE_CAN_READ,\n")
+    assert made.files[0].text.contains("The same goes for the files in photos.")
+    let without = scaffold("shop", Names.of("note", "")?, parse_fields(["title:text"], [])?, true, 2, true, true, .Sqlite)
+    assert !without.files.any({ f => f.text.contains("visitors_can_open_files") })
+}
+
+test "accounts are added once, and the resources from before are named" {
+    provide { Screen.Plain, std.sys.MemFs, std.sys.Stdio.Null } {
+        let fields = parse_fields(["title:text"], [])?
+        for (one, has_owner) in [("book", false), ("loan", true)] {
+            for file in scaffold("shop", Names.of(one, "")?, fields, has_owner, 2, false, false, .Sqlite).files { create(".", file)? }
+        }
+        assert [k.names.many.clone() for k in known_resources()? if !k.has_owner] == ["books"]
+    }
+    let app = ""
+    for file in new_app("shop", LIBRARY, .Sqlite)?.files { if file.path == APP { app = file.text.clone() } }
+    assert app.contains(NO_ACCOUNTS) && !with_accounts(app).contains(NO_ACCOUNTS)
+    assert about_accounts("shop", ["books"]).contains("visitors_can_read: true") && !about_accounts("shop", []).contains("visitors_can_read")
+}

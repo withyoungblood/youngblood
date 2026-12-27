@@ -1,0 +1,43 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace kitchen_sink.photos
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_photos", "List photos", .Reads, "Lists the photos that the user can read.", "", [])?,
+        youngblood.mcp.describe("create_photo", "Create a photo", .Adds,
+            "Saves a new photo. Check list_photos first.",
+            r#""title":{"type":"string"},"image_id":{"type":"integer","description":"The id of a file that was uploaded to /api/v1/files"},"document_id":{"type":"integer","description":"The id of a file that was uploaded to /api/v1/files"},"item_id":{"type":"integer","description":"An id from list_items"}"#, ["title", "image_id"])?,
+        youngblood.mcp.describe("update_photo", "Update a photo", .Replaces,
+            "Changes one of the user's photos. Leave a field out to keep its current value. Null empties an optional number, time, file or reference.",
+            r#""id":{"type":"integer","description":"An id from list_photos"},"changes":{"type":"object","properties":{"title":{"type":"string"},"image_id":{"type":"integer","description":"The id of a file that was uploaded to /api/v1/files"},"document_id":{"type":["integer","null"],"description":"The id of a file that was uploaded to /api/v1/files"},"item_id":{"type":["integer","null"],"description":"An id from list_items"},"updated_at":{"type":"integer","description":"What list_photos said. The change is refused if the photo has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PhotoChanges { id: i64, changes: PhotoUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_photos" => youngblood.mcp.answer(photo_list(list_photos(viewer)?)),
+        "create_photo" => {
+            let args = call.decode<NewPhoto>()?
+            let input = PhotoInput {
+                title: args.title,
+                image_id: .Some(args.image_id),
+                document_id: args.document_id,
+                item_id: args.item_id,
+            }
+            youngblood.mcp.answer(photo_json(create_photo(viewer, input)?))
+        }
+        "update_photo" => {
+            let args = call.decode<PhotoChanges>()?
+            let old = get_photo(viewer, args.id)?
+            youngblood.mcp.answer(photo_json(update_photo(viewer, old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

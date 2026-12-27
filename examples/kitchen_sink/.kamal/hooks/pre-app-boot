@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stops the running version before the new one starts, because only one at a time may write to the SQLite file. The app is away
+# for a few seconds. If the new version does not start, `youngblood deploy` starts the old one again.
+set -eu
+exec kamal server exec --quiet --hosts "$KAMAL_HOSTS" '
+  running=$(docker ps --quiet --filter label=service=kitchen-sink --filter label=role=web)
+  if [ -n "$running" ]; then echo "$running" > .kamal/kitchen-sink-stopped && docker stop --time 30 $running; fi
+'

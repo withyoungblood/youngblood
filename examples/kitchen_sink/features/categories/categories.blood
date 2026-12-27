@@ -1,0 +1,108 @@
+/// The model. Every function takes the user it acts for, so that only the person who added a category can change it.
+namespace kitchen_sink.categories
+
+pub const CREATE_CATEGORIES: str = """
+CREATE TABLE categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX categories_by_owner ON categories(owner_id)
+"""
+
+/// Whether everyone can read all categories, even without signing in. Only the person who added a category can change it,
+/// either way.
+pub const ANYONE_CAN_READ: bool = false
+
+pub const MAX_CHARS: u64 = 200
+
+@derive(sql.Row)
+pub struct Category { pub id: i64, pub updated_at: i64, pub name: str }
+
+/// What a person can fill in.
+pub struct CategoryInput { pub name: str }
+
+pub fn list_categories(viewer: youngblood.User) -> Vec<Category> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, name FROM categories WHERE ${readable_by(viewer)} ORDER BY name".query_as<Category>()?
+}
+
+pub fn get_category(viewer: youngblood.User, id: i64) -> Category
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, name FROM categories WHERE id = $id AND ${readable_by(viewer)}".query_opt<Category>()?)?
+}
+
+pub fn create_category(viewer: youngblood.User, input: CategoryInput) -> Category
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let category = check(input)?
+    sql"""
+        INSERT INTO categories(owner_id, name)
+        VALUES(${viewer.id}, ${category.name})
+        RETURNING id, updated_at, name
+        """.returning_one<Category>()?
+}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the category has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_category(viewer: youngblood.User, id: i64, seen: Option<i64>, input: CategoryInput) -> Category
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    require_owner(viewer, id)?
+    let category = check(input)?
+    // It grows with every change, even within a second.
+    let saved = sql"""
+        UPDATE categories SET name = ${category.name}, updated_at = max(updated_at + 1, unixepoch())
+        WHERE id = $id AND owner_id = ${viewer.id} AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, name
+        """.query_opt<Category>()?
+    if saved.is_none() {
+        let _ = get_category(viewer, id)?
+        fail youngblood.outdated("This category was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_category(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    require_owner(viewer, id)?
+    let deleted = sql"DELETE FROM categories WHERE id = $id AND owner_id = ${viewer.id}".exec()?
+    if deleted == 0 { fail youngblood.missing("That category doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+priv fn check(input: CategoryInput) -> CategoryInput fails { youngblood.Refusal } {
+    let category = CategoryInput { name: input.name.trim() }
+    if category.name.is_empty() { fail youngblood.invalid("Enter a name.") }
+    if std.text.char_count(category.name) > MAX_CHARS {
+        fail youngblood.invalid("Each field can have up to $MAX_CHARS characters.")
+    }
+    category
+}
+
+priv fn readable_by(viewer: youngblood.User) -> sql.Query {
+    if ANYONE_CAN_READ { sql"1 = 1" } else { sql"owner_id = ${viewer.id}" }
+}
+
+/// Whether `viewer` added it, which lets them change it.
+pub fn is_owner(viewer: youngblood.User, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM categories WHERE id = $id AND owner_id = ${viewer.id}".scalar<i64>()? == 1
+}
+
+priv fn require_owner(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if is_owner(viewer, id)? { return }
+    let _ = get_category(viewer, id)?
+    fail youngblood.forbidden("Only the person who added this category can change it.")
+}
+
+/// The same answer for a category that doesn't exist and one that the person can't read.
+priv fn found(move maybe: Option<Category>) -> Category fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(category) => category,
+        .None => fail youngblood.missing("That category doesn't exist."),
+    }
+}

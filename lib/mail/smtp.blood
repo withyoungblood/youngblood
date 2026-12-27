@@ -1,0 +1,103 @@
+/// Hands a message to a mail server on this computer, over SMTP.
+namespace youngblood.mail
+
+priv const MAX_REPLY_BYTES: u64 = 65_536
+
+priv fn send_to_server(port: u16, from: str, email: Email)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { Undelivered }
+{
+    let message = message_text(from, email)?
+    try {
+        with_timeout(std.time.seconds(30)) { converse(port, from, email.to, message)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail Undelivered { reason: "The mail server on port $port didn't answer in time.", is_final: false },
+        std.sys.IoError { .. } => fail Undelivered { reason: "Could not reach a mail server on port $port of this computer.", is_final: false },
+        Undelivered { reason, is_final } => fail Undelivered { reason, is_final },
+    }
+}
+
+priv fn converse(port: u16, from: str, to: str, message: str) needs { std.sys.Net } fails { std.sys.IoError, Undelivered } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close(move socket) ?? ()
+    let unread = std.bytes.Bytes.new()
+    expect(socket, mut unread, 220)?
+    for (line, code) in [("EHLO localhost", 250i64), ("MAIL FROM:<$from>", 250), ("RCPT TO:<$to>", 250), ("DATA", 354)] {
+        std.sys.Net.send(socket, std.bytes.of_str("$line\r\n"))?
+        expect(socket, mut unread, code)?
+    }
+    std.sys.Net.send(socket, std.bytes.of_str("$message\r\n.\r\n"))?
+    expect(socket, mut unread, 250)?
+    // The server has the message now, so a problem from here on must not cause a second one.
+    std.sys.Net.send(socket, std.bytes.of_str("QUIT\r\n")) ?? ()
+}
+
+/// Reads one reply, which can have several lines: `250-` starts each one but the last. A code in the 500s is a
+/// refusal that won't change.
+priv fn expect(socket: std.os.Fd, mut unread: std.bytes.Bytes, code: i64) needs { std.sys.Net } fails { std.sys.IoError, Undelivered } {
+    while true {
+        let line = read_line(socket, mut unread)?
+        if check_line(line, code)? { return }
+    }
+}
+
+/// Whether this is the last line of a reply. Fails if the last line has another code.
+priv fn check_line(line: str, code: i64) -> bool fails { Undelivered } {
+    if line.len() > 3 && line.byte(3) == 45 { return false }
+    let answer = if line.len() >= 3 && line.is_char_boundary(3) { std.num.parse_i64(line[0..3]) ?? 0 } else { 0 }
+    if answer == code { return true }
+    fail Undelivered { reason: "The mail server refused the message: ${line.trim()}", is_final: answer >= 500 && answer < 600 }
+}
+
+priv fn read_line(socket: std.os.Fd, mut unread: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError, Undelivered } {
+    while true {
+        let held = unread.view_of()
+        for i in 0..held.len() {
+            if held[i] != 10 { continue }
+            let line = std.bytes.to_str(held[0..i]) ?? "a reply that isn't text"
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(held[i + 1..held.len()])
+            unread = move rest
+            return line
+        }
+        let is_too_long = unread.len() > MAX_REPLY_BYTES
+        if is_too_long || std.sys.Net.recv_upto(socket, mut unread, 4_096)? == 0 {
+            fail Undelivered { reason: "The mail server ended the conversation early.", is_final: false }
+        }
+    }
+    ""
+}
+
+/// The headers and body. The body is Base64, which keeps every character and every line length intact on the way.
+priv fn message_text(from: str, email: Email) -> str needs { std.sys.Clock, std.sys.Random } fails { Undelivered } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail Undelivered { reason: "Could not read random bytes.", is_final: false })
+    let domain = from.split("@")[1].clone()
+    let date = std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%a, %d %b %Y %H:%M:%S +0000")
+    let headers: Vec<str> = [
+        "From: <$from>", "To: <${email.to}>", "Subject: ${encoded_words(email.subject)}", "Date: $date", "Message-ID: <$id@$domain>",
+        "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: base64",
+        // Tells other mail programs not to answer with an out-of-office note.
+        "Auto-Submitted: auto-generated",
+    ]
+    let body = std.enc.base64_str(std.bytes.of_str(email.text.replace("\r\n", "\n").replace("\n", "\r\n")), .Standard)
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + 76, body.len())
+        lines.push("${body[at..end]}")
+        at = end
+    }
+    "${std.text.join(headers, "\r\n")}\r\n\r\n${std.text.join(lines, "\r\n")}"
+}
+
+/// A header may only hold ASCII, in lines of limited length. Other text is sent as encoded words of up to 75 bytes.
+priv fn encoded_words(text: str) -> str {
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.floor_char_boundary(std.num.min(at + 45, text.len()))
+        words.push("=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(text[at..end]), .Standard)}?=")
+        at = end
+    }
+    std.text.join(words, "\r\n ")
+}

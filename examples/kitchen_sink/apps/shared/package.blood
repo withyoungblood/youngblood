@@ -1,0 +1,14 @@
+/// What is in the app, for every platform.
+Package {
+    name: "kitchen_sink.client"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "youngblood.client"
+            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/shared" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+}

@@ -1,0 +1,95 @@
+/// `config/database.yml`, and what comes before it.
+namespace youngblood
+
+priv const EXAMPLE: str = r#"# Where the records are.
+development:
+  host: localhost   # this computer
+  database: "notes"
+  username:
+
+production:
+  host: db.example
+  port: 6432
+  database: notes
+  username: 'ada'
+  password: $NOTES_PASSWORD
+  options: sslmode=require
+"#
+
+priv fn database_with(file: str, kind: Database, settings: Vec<(str, str)>) -> str {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("USER", "me")
+        for s in settings { std.sys.Env.Test.set(s.0, s.1) }
+        try {
+            std.sys.Fs.make_dir_all("config")?
+            std.sys.write_text(DATABASE_FILE, file)?
+            prepare_for("notes", kind)?.database
+        } catch {
+            BadSettings { message } => message,
+            std.sys.IoError { .. } => "could not write the file",
+        }
+    }
+}
+
+test "the file names the database, and an environment variable comes first" {
+    assert database_with(EXAMPLE, .Postgres, []) == "postgres://me@localhost:5432/notes"
+    let production = ("NOTES_ENV", "production")
+    assert database_with(EXAMPLE, .Postgres, [production, ("NOTES_PASSWORD", "p@ss/1")]) == "postgres://ada:p%40ss%2F1@db.example:6432/notes?sslmode=require"
+    assert database_with(EXAMPLE, .Postgres, [("DATABASE_URL", "postgres://a@b/c")]) == "postgres://a@b/c"
+    assert database_with(EXAMPLE, .Postgres, [("DATABASE_URL", "postgres://a@b/c"), ("NOTES_DB", "postgres://d@e/f")]) == "postgres://d@e/f"
+    assert database_with("development:\r\n  database: other.db\r\n", .Sqlite, []) == "other.db"
+    assert database_with("development:\n  database: notes", .Mysql, []) == "mysql://root@127.0.0.1:3306/notes"
+    assert database_with("development:\n  url: $$MAIN", .Mysql, [("MAIN", "mysql://a@b/c")]) == "mysql://a@b/c"
+}
+
+test "a mistake is refused with its line, and without the value" {
+    let cases: Vec<(str, str)> = [
+        ("development:\n  database: notes\n  password: $$SECRET", "line 3: the environment variable SECRET has no value"),
+        ("development:\n\tdatabase: notes", "line 2: the line starts with a tab"),
+        ("development:\n  database notes", "line 2: the line is not a setting"),
+        ("development:\n  database:notes", "line 2: the line is not a setting"),
+        ("database: notes", "line 1: database is not in a section"),
+        ("  database: notes", "line 1: database is not in a section"),
+        ("development:\n  adapter: mysql", "line 2: adapter is not a setting"),
+        ("development:\n  database: a\n  database: b", "line 3: development has database two times"),
+        ("development:\ndevelopment:", "line 2: the section development is there two times"),
+        ("development:\n  database: a\n  port: web", "line 3: port must be"),
+        ("development:\n  database: a\n  host: b:5432", "line 3: host has a port in it"),
+        ("development:\n  host: a", "line 1: development has no database"),
+        ("development:\n  password: 'pa55", "line 2: the value has no quote at the end"),
+        ("development:\n  password: 'pa55' x", "line 2: there is text after"),
+        ("development:\n  password: 'pa''55'", "line 2: the value has a quote"),
+        ("development:\n  password: &pa55", "line 2: the value has a special character"),
+        ("development:\n  password: $$pa55-x", "line 2: $$ starts the name"),
+        ("development:\n  <<: *default", "line 2: the line is not a setting"),
+        ("development:\n  url: mysql://a:pa55@b/c", "line 2: url must be"),
+        ("development:\n  url: postgres://a:pa55@b/c\n  host: d", "line 1: development has a url"),
+        ("production:\n  database: a", "has no section development. Its sections are production."),
+        ("", "no section development. Add it."),
+    ]
+    for (file, expected) in cases {
+        let message = database_with(file, .Postgres, [])
+        assert message.contains(expected) && message.starts_with(DATABASE_FILE) && !message.contains("pa55")
+    }
+    assert database_with("development:\n  host: a", .Sqlite, []).contains("line 2: host is not a setting for SQLite")
+}
+
+test "production without the file is refused, instead of another database" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("NOTES_ENV", "production")
+        assert refused("notes").contains("NOTES_ENV is production, but this folder has no config/database.yml")
+        std.sys.Env.Test.set("NOTES_DB", "other.db")
+        assert prepare("notes")?.database == "other.db"
+    }
+}
+
+test "tests have a section of their own" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert test_database(.Postgres)? == ""
+        std.sys.Fs.make_dir_all("config")?
+        std.sys.write_text(DATABASE_FILE, "test:\n  database: spare\n  username: me")?
+        assert test_database(.Postgres)? == "postgres://me@localhost:5432/spare"
+        std.sys.Env.Test.set("TEST_DATABASE_URL", "postgres://a@b/c")
+        assert test_database(.Postgres)? == "postgres://a@b/c"
+    }
+}

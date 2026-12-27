@@ -1,0 +1,100 @@
+/// whiteboard.html: a drawing of what the app does, which people change on the page and agents change in the file.
+///
+/// Each `<section>` is a box and each link in it is an arrow, so the file needs no format of its own.
+namespace youngblood_cli.whiteboard
+
+pub const FILE: str = "whiteboard.html"
+priv const MAPS: str = ".features"
+
+/// One of the app's feature maps, as the box that shows it.
+@derive(Eq, Show, std.Json)
+pub struct MappedBox { pub id: str, pub html: str }
+
+/// A feature map as it is on disk.
+pub struct MapFile { pub name: str, pub text: str }
+
+pub fn read_maps() -> Vec<MapFile> needs { std.sys.Fs } {
+    let maps: Vec<MapFile> = []
+    for entry in std.sys.Fs.list(MAPS) ?? [] {
+        if !entry.name.ends_with(".yaml") { continue }
+        // One that is being written or can't be read is left out until the next time.
+        let text = std.sys.Fs.read_text("$MAPS/${entry.name}") ?? continue
+        maps.push(MapFile { name: entry.name.clone(), text })
+    }
+    maps
+}
+
+/// The box for a feature map: its purpose, the steps of its main user flow, and an arrow to each related feature.
+/// Returns `.None` if the file isn't a feature map.
+pub fn box_of(text: str) -> Option<MappedBox> {
+    let map = yaml.parse(text) ?? return .None
+    let root = map.root_id()?
+    let id = map.as_str(map.get(root, "feature_name")?)?
+    if id.is_empty() { return .None }
+    let html = "<section id=\"${escape(id)}\">\n    <h2>${escape(youngblood_cli.label_of(id))}</h2>\n"
+    if text_at(map, root, "purpose") is .Some(purpose) { html.push("    <p>${escape(purpose)}</p>\n") }
+    if map.get(root, "user_flow") is .Some(flow) && text_at(map, flow, "primary") is .Some(primary) {
+        html.push("    <ol>\n")
+        for step in primary.split("→") { html.push("      <li>${escape(step.trim())}</li>\n") }
+        html.push("    </ol>\n")
+    }
+    if map.get(root, "related_features") is .Some(related) {
+        for i in 0..map.child_count(related) {
+            let line = match map.at(related, i) { .Some(item) => map.as_str(item) ?? "", .None => "" }
+            // As in `books (each loan points at one)`.
+            let to = line.split(" (")[0].trim()
+            if to.is_empty() || to == id { continue }
+            let why = if line.len() > to.len() + 3 && line.ends_with(")") { "${line[to.len() + 2..line.len() - 1]}" } else { "" }
+            html.push("    <a href=\"#${escape(to)}\">${escape(why)}</a>\n")
+        }
+    }
+    .Some(MappedBox { id, html: "$html  </section>" })
+}
+
+priv fn text_at(map: yaml.Doc, parent: yaml.NodeId, key: str) -> Option<str> {
+    let text = map.as_str(map.get(parent, key)?)?
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+pub fn boxes_of(maps: Vec<MapFile>) -> Vec<MappedBox> {
+    let boxes: Vec<MappedBox> = []
+    for map in maps { if box_of(map.text) is .Some(made) { boxes.push(made) } }
+    boxes
+}
+
+/// A new app has only the map of the app itself. That says nothing about what the app is for, so its whiteboard starts empty.
+/// The page still offers to add the map.
+priv fn first_boxes(app: str, boxes: Vec<MappedBox>) -> Vec<MappedBox> {
+    if boxes.len() == 1 && boxes[0].id == app { [] } else { boxes }
+}
+
+/// A new whiteboard.html with these boxes. It has no closing tags, which HTML allows, so that a box can be added at the end.
+pub fn new_whiteboard(title: str, boxes: Vec<MappedBox>) -> str {
+    let inside = ""
+    for made in boxes { inside.push("  ${made.html}\n\n") }
+    "$START  <title>${escape(title)}</title>\n</head>\n<body>\n$inside"
+}
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// An agent that knows nothing else has to be able to go by the comment.
+priv const START: str = r##"<!doctype html>
+<!--
+  A drawing of what this app does, which people and coding agents change together.
+  Run `youngblood whiteboard` to see it in the browser. The page shows each edit of this file at once, and saves here
+  what someone changes on the page.
+
+  Each <section> is a box, with a heading, paragraphs and lists. Its id is the feature's name, such as book_loans.
+  Each <a> in a box is an arrow to another box, as in <a href="#books">borrows</a>. Its text is optional.
+  A new box can go at the end of the file.
+  A box can have a place, as in style="left: 400px; top: 80px". Without one, the page finds a free spot.
+
+  Someone may be moving boxes right now, so read this file again before you edit it, and change only the lines that
+  you need to. A box whose id has no feature map in .features/ isn't built yet.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+"##

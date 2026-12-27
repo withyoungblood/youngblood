@@ -1,0 +1,127 @@
+/// The open event streams, and what is sent over them.
+///
+/// A stream carries server-sent events, which browsers read with `EventSource` and other clients as lines of
+/// text over HTTP:
+/// - `ready` comes first. The client loads what it shows, because it may have missed changes before this.
+/// - `changed` has `{"resource":"books"}`. The client loads its books again, through the endpoints or pages that
+///   decide what this person can read.
+/// - `signed_out` comes last, when the session or token has ended. The client closes the stream.
+namespace youngblood.live
+
+pub const TICK_MS: u64 = 500
+/// Proxies and phones drop a connection that stays silent.
+pub const HEARTBEAT_MS: u64 = 20_000
+pub const MAX_STREAMS_PER_PERSON: u64 = 50
+
+pub const RESOURCE: str = "live"
+
+pub fn endpoint() -> youngblood.api.Endpoint {
+    youngblood.api.Endpoint {
+        action: "changes", method: .Get, path: "/changes", summary: "Hear about changes as they happen",
+        detail: "Stays open and sends server-sent events. The first is ready: load what you show, now and whenever you have reconnected, because changes in between aren't repeated. After that, changed says what kind of record to load again, as in {\"resource\":\"books\"}, and covers only records that you can read. The last is signed_out, when the session or token has ended. Lines that start with a colon keep the connection alive. A person can have up to $MAX_STREAMS_PER_PERSON streams open.",
+        is_stream: true, refusals: [429],
+    }
+}
+
+/// `token` is checked again for each event, so that nothing is sent once it has been revoked. In an app without
+/// accounts there is none, and `user_id` is `youngblood.EVERYONE`.
+pub struct Stream { pub conn: http.ConnId, pub user_id: i64, pub token: str }
+
+/// The streams that are open on this server.
+pub service Streams {
+    /// Returns false if this person has too many.
+    fn open(move stream: Stream) -> bool
+    fn close(conn: http.ConnId)
+    /// The streams of one person, or all of them for `youngblood.EVERYONE`.
+    fn of(user_id: i64) -> Vec<Stream>
+    /// The number of the last note that was handled.
+    fn position() -> i64
+    /// Numbers before it that had no note yet.
+    fn missing() -> Vec<Missing>
+    fn move_to(position: i64, missing: Vec<Missing>)
+}
+
+/// A number without a note. A save that was undone leaves one behind for good, so it is looked for `ticks` more times.
+@derive(Copy)
+pub struct Missing { pub id: i64, pub ticks: u64 }
+priv const LOOK_TIMES: u64 = 120 // a minute, for as long as a note is kept
+
+priv struct State { open: Vec<Stream>, position: i64, missing: Vec<Missing> }
+
+pub layer Streams.Memory(position: i64): Streams {
+    let state: std.sync.Mutex<State> = starting_at(position)
+    defer release(move state)
+
+    fn open(move stream: Stream) -> bool {
+        std.sync.Mutex.with<State, bool>(state, |mut s: State| -> bool {
+            let count: u64 = 0
+            for o in s.open { if o.user_id == stream.user_id { count += 1 } }
+            if count >= MAX_STREAMS_PER_PERSON { return false }
+            s.open.push(stream.clone())
+            true
+        })
+    }
+    fn close(conn: http.ConnId) {
+        std.sync.Mutex.with<State, ()>(state, |mut s: State| { s.open.retain({ o => o.conn != conn }) })
+    }
+    fn of(user_id: i64) -> Vec<Stream> {
+        std.sync.Mutex.with<State, Vec<Stream>>(state, |mut s: State| -> Vec<Stream> { [o.clone() for o in s.open if user_id == youngblood.EVERYONE || o.user_id == user_id] })
+    }
+    fn position() -> i64 { std.sync.Mutex.with<State, i64>(state, |mut s: State| -> i64 { s.position }) }
+    fn missing() -> Vec<Missing> { std.sync.Mutex.with<State, Vec<Missing>>(state, |mut s: State| -> Vec<Missing> { s.missing.clone() }) }
+    fn move_to(position: i64, missing: Vec<Missing>) {
+        std.sync.Mutex.with<State, ()>(state, |mut s: State| {
+            s.position = position
+            s.missing = missing.clone()
+        })
+    }
+}
+
+priv fn starting_at(position: i64) -> std.sync.Mutex<State> { std.sync.Mutex.new(State { open: [], position, missing: [] }) }
+
+priv fn release(move state: std.sync.Mutex<State>) { let _ = std.sync.Mutex.into_inner<State>(move state) }
+
+/// Sends new changes to the people they are for, twice a second.
+pub layer Sender: http.Ticker needs { Streams, http.SseHub, youngblood.accounts.Auth, sql.Db, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        try {
+            send_changes()?
+        } catch {
+            // Tried again at the next tick, from the same position.
+            e => std.sys.Stdio.eprintln("error: could not send live updates: $e"),
+        }
+        .Continue
+    }
+}
+
+pub fn send_changes() needs { Streams, http.SseHub, youngblood.accounts.Auth, sql.Db } fails { sql.Error } {
+    let from = Streams.position()
+    let to = std.num.max(last_change()?, from)
+    let waiting = Streams.missing()
+    let late = arrived([m.id for m in waiting])?
+    if to == from && waiting.is_empty() { return }
+    // Before the changes are read, so that one that appears in between is sent twice rather than never.
+    let missing = [Missing { id, ticks: LOOK_TIMES } for id in missing_between(from, to)?]
+    for m in waiting { if m.ticks > 1 && !late.contains(m.id) { missing.push(Missing { id: m.id, ticks: m.ticks - 1 }) } }
+    for c in changes_between(from, to, late)? {
+        for s in Streams.of(c.user_id) {
+            if s.user_id == youngblood.EVERYONE || youngblood.api.viewer_of(s.token)?.is_some() {
+                let _ = http.SseHub.push_to(s.conn, changed(c.resource))
+            } else {
+                let _ = http.SseHub.push_to(s.conn, http.SseFrame { event: "signed_out", data: "{}" })
+                Streams.close(s.conn)
+            }
+        }
+    }
+    Streams.move_to(to, missing)
+    if to > from { forget_old_changes()? }
+}
+
+pub fn ready() -> http.SseFrame { http.SseFrame { event: "ready", data: "{}" } }
+
+@derive(std.Json)
+priv struct Changed { resource: str }
+
+priv fn changed(resource: str) -> http.SseFrame {
+    http.SseFrame { event: "changed", data: std.json.encode(Changed { resource: resource.clone() }) }
+}

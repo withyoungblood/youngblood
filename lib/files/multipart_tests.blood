@@ -1,0 +1,30 @@
+namespace youngblood.files
+
+priv const FORM: str = "multipart/form-data; boundary=x"
+
+priv fn value(body: str, part: Part) -> str { body[part.from..part.to].clone() }
+
+test "fields and files are found" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--x\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a %22b%22.png\"\r\nContent-Type: image/png\r\n\r\n\r\n--y\r\n\r\n--x--\r\n"
+    let parts = multipart(FORM, std.bytes.of_str(body)) ?? []
+    assert parts.len() == 2
+    assert parts[0].name == "note"
+    assert !parts[0].is_file && parts[1].is_file
+    assert value(body, parts[0]) == "hello"
+    assert parts[1].file_name == "a \"b\".png"
+    assert value(body, parts[1]) == "\r\n--y\r\n"
+    assert multipart("Multipart/Form-Data; boundary=\"x\"", std.bytes.of_str(body)).is_some()
+}
+
+test "a body that stops early is refused" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\nhello\r\n--x--"
+    assert multipart(FORM, std.bytes.of_str(body)).is_some()
+    for end in 0..body.len() { assert multipart(FORM, std.bytes.of_str(body[0..end])).is_none() }
+    assert multipart("multipart/form-data", std.bytes.of_str(body)).is_none()
+    assert multipart("multipart/form-data; boundary=", std.bytes.of_str(body)).is_none()
+    assert multipart("text/plain; boundary=x", std.bytes.of_str(body)).is_none()
+    assert multipart(FORM, std.bytes.of_str("--x\r\nX: ${std.text.repeat("a", MAX_PART_HEADER_BYTES)}\r\n\r\nhello\r\n--x--")).is_none()
+    let part = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n"
+    assert multipart(FORM, std.bytes.of_str("${std.text.repeat(part, MAX_PARTS)}--x--")).is_some()
+    assert multipart(FORM, std.bytes.of_str("${std.text.repeat(part, MAX_PARTS + 1)}--x--")).is_none()
+}

@@ -1,0 +1,67 @@
+/// The app's own static files, such as pictures, scripts and `robots.txt`. They are in the folder `public`.
+namespace youngblood.web
+
+/// A file is in memory while it is sent, so a larger one is refused.
+pub const MAX_PUBLIC_FILE_BYTES: u64 = 67_108_864
+
+/// Browsers keep a copy, and ask each time whether it is still current. The names have no version in them, so a copy that a
+/// browser used without asking could be old.
+priv const ASK_FIRST: str = "no-cache"
+
+/// Answers with a file from `folder` where the server would otherwise say that there is nothing. So a page of the app or the
+/// framework always comes before a file with the same address. Files are read for each request, so a change shows at once.
+///
+/// Everyone can read them without signing in.
+pub layer WithPublicFiles(folder: str, move site: Site, move plan: youngblood.Plan): http.Exchange needs { http.Exchange, std.sys.Fs, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        // `Server` refuses a request that was sent to another address.
+        if plan.info.has_accounts || is_for_site(req, site) {
+            if public_file(req, folder, site, plan) is .Some(answer) { return .Reply(answer) }
+        }
+        http.Exchange.handle(meta, mut req, body)
+    }
+
+    ..
+}
+
+/// The answer with the file, or `.None` if the request isn't for one.
+priv fn public_file(req: http.Request, folder: str, site: Site, plan: youngblood.Plan) -> Option<http.Response> needs { std.sys.Fs, std.sys.Stdio } {
+    if !(req.method() is .Get | .Head) { return .None }
+    let .Some(unmatched) = http.unmatched_response(req) else { return .None }
+    if unmatched.status != 404 { return .None }
+    let path = std.bytes.to_str(req.path()) ?? return .None
+    if !is_public_path(path) { return .None }
+    // This refuses `..`, and links that lead out of the folder. It also answers 304, and sends parts of a file for video.
+    let options = http.FileOptions {
+        index: .None, redirect_trailing_slash: false, symlinks: .WithinRoot, max_buffered_bytes: MAX_PUBLIC_FILE_BYTES, sniff_content_type: false,
+    }
+    let answer = http.serve_file(std.path.OsPath.from_str(folder), path, req, options)
+    if answer.status == 404 { return .None }
+    if answer.status == 413 {
+        std.sys.Stdio.eprintln("error: $path in $folder is larger than ${MAX_PUBLIC_FILE_BYTES / 1_048_576} MB, so it is not sent. Make it smaller, or serve it from another place.")
+    }
+    // Blood knows the types of all other usual files.
+    if answer.status is 200 | 206 {
+        if path.ends_with(".glb") { answer = answer.with_content_type("model/gltf-binary") }
+        if path.ends_with(".gltf") { answer = answer.with_content_type("model/gltf+json") }
+    }
+    .Some(with_security_headers(move answer, site, file_policy(path, plan), ASK_FIRST))
+}
+
+/// Whether the address can be that of a file. Hidden files are often there by accident, such as `.env` or `.git`.
+priv fn is_public_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    for part in path[1..path.len()].clone().split("/") {
+        let name = ""
+        std.url.decode_segment(part, mut name) ?? return false
+        if name.is_empty() || name.starts_with(".") || name.contains("/") || name.contains("\\") || name.contains("\0") { return false }
+    }
+    true
+}
+
+/// What the file may do when it is opened by itself. A web worker follows the policy of its own script and not that of the page, so
+/// scripts may run WebAssembly in an app with a page that does.
+priv fn file_policy(path: str, plan: youngblood.Plan) -> str {
+    let is_script = path.ends_with(".js") || path.ends_with(".mjs")
+    if is_script && plan.pages.any({ p => p.page.runs_wasm }) { WASM_POLICY.clone() } else { PAGE_POLICY.clone() }
+}

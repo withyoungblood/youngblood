@@ -1,0 +1,287 @@
+/// The admin through the whole app, as a browser uses it.
+namespace youngblood.web
+
+test "every table is in the admin or deliberately hidden from it" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            assert youngblood.unlisted_tables()?.is_empty()
+            sql.exec_script("CREATE TABLE forgotten (id INTEGER PRIMARY KEY)")?
+            assert youngblood.unlisted_tables()? == ["forgotten"]
+        }
+    }
+}
+
+test "every table can be listed, and no secret is shown" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let root = admin_cookie("root@example.com")?
+            let ada = join("ada")?
+            let _ = post("/notes", ada, "title=Engine")?
+            let _ = youngblood.accounts.create_access_token("notes", 1, "Script")?
+            for r in youngblood.admin.all_tables() {
+                assert get("/admin/${r.table}", root)?.status == 200
+                assert get("/admin/${r.table}/new", root)?.status == (if r.can_create { 200 } else { 404 })
+                if sql"SELECT min(rowid) FROM ${sql.ident(r.table)}".scalar_opt<i64>()? is .Some(id) {
+                    let record = get("/admin/${r.table}/$id", root)?
+                    assert record.status == 200
+                    assert !text(record).contains("argon2id")
+                    assert !text(record).contains("token_hash")
+                }
+            }
+            assert get("/admin", root)?.status == 200
+            for path in ["/admin/sessions", "/admin/credentials", "/admin/admin_sessions", "/admin/note_keys", "/admin/sqlite_master", "/admin/notes/99", "/admin/notes/x"] {
+                assert get(path, root)?.status == 404
+            }
+        }
+    }
+}
+
+test "app accounts can't open the admin, and admins aren't signed in to the app" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let app_token = ada.replace("notes_session=", "notes_admin=")
+            for cookie in ["none=0", ada, app_token] {
+                for path in ["/admin", "/admin/users", "/admin/users/1", "/admin/users/1/delete"] {
+                    assert get(path, cookie)?.header("location") == .Some("/admin/sign-in")
+                }
+                assert post("/admin/users/1", cookie, "name=Eve")?.header("location") == .Some("/admin/sign-in")
+            }
+            let root = admin_cookie("root@example.com")?
+            assert get("/notes", root)?.header("location") == .Some("/sign-in")
+            assert post_from("http://evil.example", "/admin/users/1", root, "name=Eve")?.status == 403
+            assert sql"SELECT name FROM users".scalar<str>()? == "ada"
+        }
+    }
+}
+
+test "records can be created, edited and deleted, and each change is logged" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let _ = join("ada")?
+            let root = admin_cookie("root@example.com")?
+            assert post("/admin/notes/new", root, "owner_id=1&title=Engine")?.status == 303
+            assert post("/admin/notes/1", root, "title=Engine+2")?.status == 303
+            assert text(get("/admin/notes?q=ENGINE", root)?).contains("Engine 2")
+            assert !text(get("/admin/notes?q=compiler", root)?).contains("Engine 2")
+            let _ = sql"UPDATE notes SET created_at = 100".exec()?
+            assert text(get("/admin/notes/1", root)?).contains("1970-01-01 00:01:40")
+            // Saving without a change writes nothing.
+            assert post("/admin/notes/1", root, "title=Engine+2")?.status == 303
+            assert post("/admin/notes/1/delete", root, "")?.status == 303
+            let log = sql"SELECT group_concat(action || ':' || record || ':' || fields, ' ') FROM admin_log WHERE resource = 'notes'".scalar<str>()?
+            assert log == "created:Engine:owner_id, title edited:Engine 2:title deleted:Engine 2:"
+        }
+    }
+}
+
+test "refused values are explained, and what was typed is kept" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let _ = join("ada")?
+            let root = admin_cookie("root@example.com")?
+            let long = post("/admin/notes/new", root, "owner_id=1&title=${std.text.repeat("a", 201)}")?
+            assert long.status == 422
+            assert text(long).contains("up to 200 characters")
+            let refused = post("/admin/notes/new", root, "owner_id=1&title=forbidden+fruit")?
+            assert text(refused).contains("That word isn&#39;t allowed.") || text(refused).contains("That word isn't allowed.")
+            assert text(refused).contains("forbidden fruit")
+            assert post("/admin/notes/new", root, "owner_id=9&title=x")?.status == 422
+            assert post("/admin/users/new", root, "name=Eve&email=ADA%40example.com")?.status == 422
+            assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "a change that someone else made is not overwritten without a warning" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let _ = post("/notes", ada, "title=First")?
+            let root = admin_cookie("root@example.com")?
+            let print = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("First")))
+            let _ = sql"UPDATE notes SET title = 'Second'".exec()?
+            let warned = post("/admin/notes/1", root, "title=Mine&was%3Atitle=$print")?
+            assert warned.status == 422
+            assert text(warned).contains("Someone else changed Title")
+            assert sql"SELECT title FROM notes".scalar<str>()? == "Second"
+        }
+    }
+}
+
+test "before a delete, the admin says what goes with it or what prevents it" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let _ = post("/notes", ada, "title=Engine")?
+            let root = admin_cookie("root@example.com")?
+            assert text(get("/admin/users/1/delete", root)?).contains("1 note (owner)")
+            let _ = sql"INSERT INTO note_keys(note_id) VALUES(1)".exec()?
+            assert text(get("/admin/notes/1/delete", root)?).contains("can&#39;t be deleted") || text(get("/admin/notes/1/delete", root)?).contains("can't be deleted")
+            assert post("/admin/notes/1/delete", root, "")?.status == 409
+            let _ = sql"DELETE FROM note_keys".exec()?
+            assert post("/admin/users/1/delete", root, "")?.status == 303
+            assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "an admin can set a password and turn an account off" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let root = admin_cookie("root@example.com")?
+            assert post("/admin/users/1", root, "name=Ada+L")?.status == 303
+            assert get("/notes", ada)?.status == 200
+            assert post("/admin/users/1", root, "password=another+long+password")?.status == 303
+            assert get("/notes", ada)?.status == 303
+            let token = youngblood.accounts.create_access_token("notes", 1, "Assistant")?
+            assert youngblood.accounts.find_access_token_user(token.value)?.is_some()
+            assert post("/admin/users/1", root, "is_active=0")?.status == 303
+            assert youngblood.accounts.find_access_token_user(token.value)?.is_none()
+            // Only someone who knows the password learns that the account is disabled.
+            assert post("/sign-in", "none=0", WRONG)?.status == 401
+            assert post("/sign-in", "none=0", "email=ada%40example.com&password=another+long+password")?.status == 403
+        }
+    }
+}
+
+test "admins can't lock everyone out, and create_admin resets one" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let root = admin_cookie("root@example.com")?
+            assert post("/admin/admin_users/1", root, "is_active=0")?.status == 422
+            assert post("/admin/admin_users/new", root, "email=second%40example.com&password=correct+horse+battery")?.status == 303
+            assert post("/admin/admin_users/new", root, "email=third%40example.com")?.status == 303
+            assert post("/admin/sign-in", "none=0", "email=third%40example.com&password=")?.status == 401
+            let second = cookie_of(post("/admin/sign-in", "none=0", "email=second%40example.com&password=correct+horse+battery")?)?
+            assert post("/admin/admin_users/1", second, "is_active=0")?.status == 303
+            assert get("/admin", root)?.status == 303
+            let again = admin_cookie("ROOT@example.com")?
+            assert get("/admin", again)?.status == 200
+        }
+    }
+}
+
+test "the overview points at failed jobs, and an admin can run them again" {
+    provide {
+        std.sys.MemFs, youngblood.mail.ToFolder("mail"), std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"),
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let root = admin_cookie("root@example.com")?
+            let ada = join("ada")?
+            assert !text(get("/admin", root)?).contains("1 failed")
+            youngblood.jobs.enqueue("no_such_job", youngblood.NoteJob { user_id: 1, title: "private words" })?
+            assert youngblood.jobs.run_due()? == 1
+            assert text(get("/admin", root)?).contains("1 failed")
+            let page = text(get("/admin/background_jobs/1", root)?)
+            assert page.contains("Run again") && page.contains("no job with this name")
+            assert !page.contains("private words")
+            assert post("/admin/background_jobs/1/attend", ada, "")?.header("location") == .Some("/admin/sign-in")
+            assert post("/admin/background_jobs/1/attend", root, "")?.status == 303
+            assert sql"SELECT state FROM background_jobs".scalar<str>()? == "waiting"
+            assert !text(get("/admin/background_jobs/1", root)?).contains("Run again")
+            assert text(get("/admin", root)?).contains("edited the background job")
+            assert post("/admin/users/1/attend", root, "")?.status == 404
+            assert post("/admin/background_jobs/9/attend", root, "")?.status == 404
+        }
+    }
+}

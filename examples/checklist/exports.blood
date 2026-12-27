@@ -1,0 +1,56 @@
+/// The four functions that a phone calls, all on its main thread. `ios/App/main.m` and `android/bridge.c` do.
+namespace checklist
+
+/// C's own functions, which both phones have.
+extern service C {
+    fn tzset() = "tzset"
+    fn localtime_r(@ptr at: [i64], mut out: LocalTime) -> u64 = "localtime_r"
+}
+
+/// `struct tm`, as both phones have it.
+@repr(C) @derive(Copy)
+struct LocalTime {
+    second: i32 = 0, minute: i32 = 0, hour: i32 = 0, day: i32 = 0, month: i32 = 0, year: i32 = 0, weekday: i32 = 0, day_of_year: i32 = 0
+    is_summer: i32 = 0, offset: i64 = 0, zone: u64 = 0
+}
+
+layer PhoneClock: Clock needs { C } {
+    fn offset(at: i64) -> i64 {
+        C.tzset() // the phone may be in another time zone now
+        let local = LocalTime {}
+        let _ = C.localtime_r([at], mut local)
+        local.offset
+    }
+}
+
+@export("checklist_open")
+pub fn open() -> u64 { std.hot.box_new(State {}) }
+
+@export("checklist_close")
+pub fn close(app: u64) -> bool { std.hot.try_box_drop<State>(app) }
+
+@export("checklist_use")
+pub fn use(app: u64, key: [u8], value: [u8]) {
+    let .Some(state) = std.hot.try_box_take<State>(app) else { return }
+    provide { C, PhoneClock } { state.use(std.text.from_utf8_lossy(key), std.text.from_utf8_lossy(value)) }
+    std.hot.box_put(app, move state)
+}
+
+/// Writes the JSON of the screens and returns its length. It writes nothing if that is more than `out` has room for.
+@export("checklist_read")
+pub fn read(app: u64, mut out: [u8]) -> u64 {
+    let .Some(state) = std.hot.try_box_take<State>(app) else { return 0 }
+    let json = std.bytes.of_str(provide { C, PhoneClock } { state.screens().json() })
+    std.hot.box_put(app, move state)
+    if out.len() >= json.len() { for i in 0..json.len() { out[i] = json[i] } }
+    json.len()
+}
+
+extern service Java { fn load(vm: u64) -> i32 = "checklist_load" }
+
+/// Android calls this first. It isn't in `android/bridge.c` because a library only exports what is written in Blood.
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 {
+    let _ = reserved
+    provide { Java } { Java.load(vm) }
+}

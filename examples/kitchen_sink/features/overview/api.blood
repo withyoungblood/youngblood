@@ -1,0 +1,68 @@
+namespace kitchen_sink.overview
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct CategoryJson { pub name: str, pub items: i64 }
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct UpcomingJson {
+    pub id: i64,
+    pub title: str,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub starts_at: i64,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct OverviewJson {
+    pub items: i64,
+    pub featured: i64,
+    /// The quantity of every item added together.
+    pub quantity: i64,
+    pub readings: i64,
+    pub categories: Vec<CategoryJson>,
+    /// The next five items to start.
+    pub upcoming: Vec<UpcomingJson>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/overview", summary: "Get your totals",
+            answer: youngblood.api.shape<OverviewJson>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "add_readings", method: .Post, path: "/overview/readings", summary: "Add today's readings of your featured items",
+            detail: "A background job adds them, which takes a moment.", status: 202,
+        },
+        youngblood.api.Endpoint {
+            action: "email", method: .Post, path: "/overview/email", summary: "Email yourself what starts next",
+            detail: "A background job sends it, which takes a moment.", status: 202,
+        },
+    ]
+}
+
+pub fn answer(action: str, _req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "get" => http.Response.json(200, overview_json(get_overview(viewer)?)),
+        "add_readings" => {
+            queue_readings(viewer)?
+            http.Response.empty(202)
+        }
+        "email" => {
+            email_upcoming(viewer)?
+            http.Response.empty(202)
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn overview_json(o: Overview) -> OverviewJson {
+    OverviewJson {
+        items: o.totals.items, featured: o.totals.featured, quantity: o.totals.quantity, readings: o.totals.readings,
+        categories: [CategoryJson { name: c.name.clone(), items: c.items } for c in o.categories],
+        upcoming: [UpcomingJson { id: u.id, title: u.title.clone(), starts_at: u.starts_at } for u in o.upcoming],
+    }
+}

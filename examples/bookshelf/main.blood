@@ -1,0 +1,19 @@
+namespace bookshelf
+
+/// `bookshelf` serves the app, `bookshelf create-admin EMAIL` makes an admin, and `bookshelf mcp` serves MCP over stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            // Reads the settings, and creates a database file that only its owner can read.
+            let settings = youngblood.prepare("bookshelf")?
+            provide {
+                sql.sqlite.Open(settings.database, .{}), std.tasks.PoolTasks, youngblood.mail.FromSettings(settings.mail.clone()), Bookshelf,
+            } {
+                youngblood.run(settings)
+            }
+        } catch {
+            youngblood.BadSettings { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+            _ => { std.sys.Stdio.eprintln("error: could not open the database"); 1 }
+        }
+    }
+}

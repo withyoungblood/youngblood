@@ -1,0 +1,248 @@
+/// Brings the Xcode project of an app that was made earlier up to date, for `youngblood update`.
+///
+/// A file is only replaced when it is what an earlier version wrote, apart from the settings in `KEPT`. Xcode writes the
+/// project in an order of its own when it saves a setting, so a project is compared by what it means and not by its text.
+/// When BUILD_BLOOD or PROJECT changes, add what changed as the first item of `build_edits` or `project_edits`. A test
+/// compares the earlier forms with what was really written.
+namespace youngblood_cli.ios
+
+pub struct Upgrade {
+    pub files: Vec<youngblood_cli.NewFile> = [],
+    pub replaced: Vec<youngblood_cli.NewFile> = [],
+    /// What is different now, or what the person has to do by hand.
+    pub hint: str = "",
+}
+
+/// Text in the newer form of a file, and what the form before it had there.
+priv struct Edit { new: str, old: str }
+
+/// Each item leads from one form to the one before it.
+priv fn build_edits() -> Vec<Vec<Edit>> {
+    [
+        // Before an app could have SwiftUI views of its own.
+        [Edit { new: " -emit-module -emit-module-path \"$$out/NativeScreens.swiftmodule\" \\\n        -emit-library ", old: " -emit-library " }],
+        // Before the SwiftUI code moved to the package native_screens.
+        [
+            Edit { new: "Blood's own Objective-C is in ui/ and in host/\n# is Youngblood's, with the SwiftUI code of native_screens.\n", old: "Blood's own Objective-C is in ui/ and Youngblood's\n# in host/.\n" },
+            Edit { new: "screens=\"$$(package native_screens)\"\n", old: "" },
+            Edit { new: "/host/* \"$$screens\"/ios/* ", old: "/host/* " },
+            Edit { new: "# The SwiftUI code of native_screens, which", old: "# Youngblood's SwiftUI code, which" },
+            Edit { new: "-module-name NativeScreens ", old: "-module-name YoungbloodScreens " },
+            Edit { new: "/libNativeScreens.a", old: "/libYoungbloodScreens.a" },
+            Edit { new: LOCAL_PART.clone(), old: "" },
+        ],
+        // Before NATIVE_SCREENS was YES in new apps.
+        [
+            Edit { new: "# Youngblood's SwiftUI code, which shows the screens. With NATIVE_SCREENS=NO, Blood draws them.\n", old: "# Youngblood's SwiftUI code, for an app that shows its list and form with it.\n" },
+            Edit { new: "    optimize=-O\n    if [ \"$$CONFIGURATION\" = Debug ]; then optimize=-Onone; fi\n", old: "" },
+            Edit { new: " $$optimize -wmo ", old: " -O -wmo " },
+        ],
+        // Before SwiftUI.
+        [Edit { new: SWIFT_PART.clone(), old: "[ \"$$PLATFORM_NAME\" != iphonesimulator ] || target=ios-sim-arm64\n" }],
+    ]
+}
+
+/// The place in `build_edits` of the first form that didn't have NATIVE_SCREENS turned on, counted from 1.
+priv const OFF_AT_FIRST: u64 = 3
+
+priv const LOCAL_PART: str = r##"    ${BLOOD_PKG_ALLOW_LOCAL:+BLOOD_PKG_ALLOW_LOCAL="$BLOOD_PKG_ALLOW_LOCAL"} \
+"##
+
+priv const SWIFT_PART: str = r##"swift_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET"
+if [ "$PLATFORM_NAME" = iphonesimulator ]; then target=ios-sim-arm64 swift_target="$swift_target-simulator"; fi
+# Youngblood's SwiftUI code, for an app that shows its list and form with it.
+if [ "${NATIVE_SCREENS:-NO}" = YES ]; then
+    env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" DEVELOPER_DIR="$DEVELOPER_DIR" \
+        xcrun --sdk "$PLATFORM_NAME" swiftc -swift-version 5 -O -wmo -parse-as-library -target "$swift_target" \
+        -module-name YoungbloodScreens -emit-library -static -o "$out/libYoungbloodScreens.a" "$out/host/Screens.swift"
+fi
+"##
+
+/// NATIVE_SCREENS is a setting, so the form that only had another value for it isn't listed.
+priv fn project_edits() -> Vec<Vec<Edit>> {
+    [
+        // Before an app could have SwiftUI views of its own.
+        [
+            Edit { new: "\t\t\t\tSWIFT_OPTIMIZATION_LEVEL = \"-Onone\";\n", old: "" },
+            Edit { new: "\t\t\t\tSWIFT_COMPILATION_MODE = wholemodule;\n", old: "" },
+            Edit {
+                new: "\t\t\t\tSWIFT_ACTIVE_COMPILATION_CONDITIONS = \"NATIVE_SCREENS_$$(NATIVE_SCREENS)\";\n\t\t\t\tSWIFT_INCLUDE_PATHS = \"$$(DERIVED_FILE_DIR)\";\n\t\t\t\tSWIFT_VERSION = 5.0;\n",
+                old: "",
+            },
+        ],
+        // Before the SwiftUI code moved to the package native_screens.
+        [Edit { new: "\"-lNativeScreens\"", old: "\"-lYoungbloodScreens\"" }],
+        // Before SwiftUI.
+        [
+            Edit { new: "\t\t\t\tGCC_PREPROCESSOR_DEFINITIONS = \"YOUNGBLOOD_NATIVE_SCREENS_$$(NATIVE_SCREENS)=1\";\n", old: "" },
+            Edit {
+                new: "LIBRARY_SEARCH_PATHS = (\n\t\t\t\t\t\"$$(DERIVED_FILE_DIR)\",\n\t\t\t\t\t\"$$(SDKROOT)/usr/lib/swift\",\n\t\t\t\t\t\"$$(TOOLCHAIN_DIR)/usr/lib/swift/$$(PLATFORM_NAME)\",\n\t\t\t\t);\n",
+                old: "LIBRARY_SEARCH_PATHS = \"$$(DERIVED_FILE_DIR)\";\n",
+            },
+            Edit { new: "\t\t\t\tNATIVE_SCREENS = YES;\n\t\t\t\tNATIVE_SCREENS_YES = \"-lYoungbloodScreens\";\n", old: "" },
+            Edit { new: "\t\t\t\t\t\"$$(NATIVE_SCREENS_$$(NATIVE_SCREENS))\",\n", old: "" },
+        ],
+    ]
+}
+
+priv const SCREENS: str = "NATIVE_SCREENS"
+priv const TEAM: str = "DEVELOPMENT_TEAM"
+/// The settings that people change in Xcode. An update keeps them, for Debug and Release apart.
+priv const KEPT: str = "SERVER PRODUCT_BUNDLE_IDENTIFIER DEVELOPMENT_TEAM MARKETING_VERSION CURRENT_PROJECT_VERSION INFOPLIST_KEY_CFBundleDisplayName NATIVE_SCREENS"
+/// The objects that hold those settings, first Debug and then Release.
+priv const CONFIGURATIONS: str = "594F554E47424C4F4F00000D 594F554E47424C4F4F00000E"
+
+/// What to replace in the app in this folder. Nothing if it has no iPhone app, or if its library has no SwiftUI screens to build.
+pub fn upgrade_here(app: str, has_screens: bool) -> Upgrade needs { std.sys.Fs } fails { youngblood_cli.Problem } {
+    let build = "$FOLDER/build-blood"
+    let project = project_path(app)
+    if !has_screens || !(std.sys.Fs.exists(build) ?? false) { return Upgrade {} }
+    let build_text = std.sys.Fs.read_text(build) ?? fail youngblood_cli.Problem { message: "cannot read $build." }
+    let views = "$FOLDER/App/Views.swift"
+    // It is somewhere else if the person gave it another name.
+    let has_project = std.sys.Fs.exists(project) ?? false
+    let project_text = if has_project { std.sys.Fs.read_text(project) ?? fail youngblood_cli.Problem { message: "cannot read $project." } } else { "" }
+    let made = upgrade(app, build_text, project_text)
+    // The newer project compiles it.
+    if made.replaced.any({ f => f.path == project }) && !(std.sys.Fs.exists(views) ?? false) {
+        made.files.push(youngblood_cli.NewFile { path: views.clone(), text: made_text(app, views) })
+    }
+    made
+}
+
+priv fn project_path(app: str) -> str { "$FOLDER/${youngblood_cli.type_name(app)}.xcodeproj/project.pbxproj" }
+
+priv fn upgrade(app: str, build: str, project: str) -> Upgrade {
+    let build_path = "$FOLDER/build-blood"
+    let project_path = project_path(app)
+    let new_build = made_text(app, build_path)
+    let new_project = made_text(app, project_path)
+    let replaced: Vec<youngblood_cli.NewFile> = []
+    let build_form = form_of_build(build, new_build)
+    if build_form is .Some(n) && n > 0 { replaced.push(youngblood_cli.NewFile { path: build_path.clone(), text: new_build }) }
+
+    let .Some(project_form) = form_of_project(project, new_project) else {
+        let hint = if project.contains("-lYoungbloodScreens") {
+            RENAMED.clone()
+        } else if project.contains(SCREENS) || (project.is_empty() && build_form == .Some(0)) {
+            ""
+        } else {
+            by_hand(app, project_path, "Then make your changes again.")
+        }
+        return Upgrade { replaced, hint }
+    }
+    // The newer project needs what build-blood makes of the SwiftUI code.
+    if build_form is .None && !build.contains("/NativeScreens.swiftmodule") {
+        return Upgrade { replaced, hint: by_hand(app, build_path, "Then make your changes again, and run youngblood update.") }
+    }
+    if project_form == 0 { return Upgrade { replaced } }
+    let settings = read_project(project).unwrap_or([])
+    let is_on = configurations().any({ id => value_of(settings, place_of(id, SCREENS)) == .Some("YES") })
+    // Earlier projects came with NO, or without the setting. Beside a later build-blood, NO is what someone chose.
+    let is_chosen = project.contains(SCREENS) && build_form is .Some(n) && n < OFF_AT_FIRST
+    let turn_on = !is_on && !is_chosen
+    replaced.push(youngblood_cli.NewFile { path: project_path, text: with_settings(new_project, settings, turn_on) })
+    Upgrade { replaced, hint: if turn_on { TURNED_ON.clone() } else { "" } }
+}
+
+priv const TURNED_ON: str = """
+    With this update, the iPhone app uses Apple's own controls. To go back to the screens that Blood draws, set
+    NATIVE_SCREENS to NO in the build settings of the Xcode project.
+    """
+
+/// For a project that links the SwiftUI code by its old name.
+priv const RENAMED: str = """
+    The Xcode project of the iPhone app has your changes, so it did not change. To use Apple's own controls, set these
+    build settings for Debug and Release: NATIVE_SCREENS to YES, and NATIVE_SCREENS_YES to -lNativeScreens.
+    """
+
+priv fn by_hand(app: str, path: str, after: str) -> str {
+    """
+        This file has your changes, so it did not change:
+          $path
+        Without the new file, the iPhone app cannot use all of Apple's own controls, or cannot build with them.
+        To replace the file, run youngblood new $app in an empty folder, and copy the file from there. $after
+        """
+}
+
+/// What a new app gets at `path`. None of the files here depends on where the library comes from.
+priv fn made_text(app: str, path: str) -> str {
+    for file in files(app, "") { if file.path == path { return file.text.clone() } }
+    ""
+}
+
+/// The forms that a file had before, newest first.
+priv fn earlier(text: str, edits: Vec<Vec<Edit>>) -> Vec<str> {
+    let found: Vec<str> = []
+    let form = text.clone()
+    for step in edits {
+        for edit in step { form = form.replace(edit.new, edit.old) }
+        found.push(form.clone())
+    }
+    found
+}
+
+/// How many forms ago the file was like this, where 0 is what a new app gets. `.None` if it has other changes.
+priv fn form_of_build(text: str, current: str) -> Option<u64> {
+    if text == current { return .Some(0) }
+    let forms = earlier(current, build_edits())
+    for i in 0..forms.len() { if forms[i] == text { return .Some(i + 1) } }
+    .None
+}
+
+/// The same for the project.
+priv fn form_of_project(text: str, current: str) -> Option<u64> {
+    let found = read_project(text)?
+    if is_same(found, current) { return .Some(0) }
+    let forms = earlier(current, project_edits())
+    for i in 0..forms.len() { if is_same(found, forms[i]) { return .Some(i + 1) } }
+    .None
+}
+
+/// Whether a project is `form` with other values for the settings in KEPT. A team is the only one that can be extra.
+priv fn is_same(found: Vec<Setting>, form: str) -> bool {
+    let made = read_project(form) ?? return false
+    let kept: Vec<str> = []
+    for id in configurations() { for name in KEPT.split(" ") { kept.push(place_of(id, name)) } }
+    let teams = [place_of(id, TEAM) for id in configurations()]
+    let left = [s.clone() for s in found if !teams.contains(s.place)]
+    if left.len() != made.len() { return false }
+    for i in 0..made.len() {
+        if left[i].place != made[i].place { return false }
+        if left[i].value != made[i].value && !kept.contains(made[i].place) { return false }
+    }
+    true
+}
+
+priv fn configurations() -> Vec<str> { CONFIGURATIONS.split(" ") }
+
+priv fn place_of(id: str, name: str) -> str { "objects\n$id\nbuildSettings\n$name" }
+
+/// `project` with the person's values for the settings in KEPT.
+priv fn with_settings(project: str, settings: Vec<Setting>, turn_on: bool) -> str {
+    let rows: Vec<str> = []
+    let id = ""
+    for row in project.split("\n") {
+        // Such as `594F554E47424C4F4F00000D /* Debug */ = {`
+        if row.starts_with("\t\t") && !row.starts_with("\t\t\t") { id = row.trim().split(" ")[0].clone() }
+        let name = row.trim().split(" ")[0]
+        let kept: Option<str> = if row.starts_with("\t\t\t\t") && KEPT.split(" ").contains(name) { value_of(settings, place_of(id, name)) } else { Option.None }
+        rows.push(match kept {
+            .Some(value) if name != SCREENS || !turn_on => "\t\t\t\t$name = ${quoted(value)};",
+            _ => row.clone(),
+        })
+        if name == "CURRENT_PROJECT_VERSION" {
+            if value_of(settings, place_of(id, TEAM)) is .Some(team) { rows.push("\t\t\t\t$TEAM = ${quoted(team)};") }
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+/// Quoted as Xcode does it, which leaves plain words as they are.
+priv fn quoted(value: str) -> str {
+    let is_plain = !value.is_empty()
+    for i in 0..value.len() { if !is_word(value.byte(i)) { is_plain = false } }
+    if is_plain { value.clone() } else {
+        "\"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")}\""
+    }
+}

@@ -1,0 +1,12 @@
+# What the server does not need, and what must not get into the image.
+.git
+.blood
+.kamal
+.env*
+/apps
+/build
+/config
+/mail
+*.db
+*.db-*
+/*-files

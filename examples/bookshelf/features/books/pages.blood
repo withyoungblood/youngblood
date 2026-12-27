@@ -1,0 +1,111 @@
+/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace bookshelf.books
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/books" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/books" },
+        youngblood.web.Page { action: "show", method: .Get, path: "/books/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/books/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/books/{id}" },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/books/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked where a form came from.
+pub fn show(action: str, req: http.Request) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, list_books()?, BookInput { title: "" }, ""),
+        "create" => {
+            let input = read_form(req)
+            try {
+                let _ = create_book(input)?
+                .Redirect { path: "/books" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, list_books()?, input, message),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let book = get_book(youngblood.web.path_id(req)?)?
+            show_page(book)
+        }
+        "edit" => {
+            let book = get_book(youngblood.web.path_id(req)?)?
+            let input = BookInput { title: book.title, author: book.author }
+            edit_page(200, book.id, .Some(book.updated_at), input, "")?
+        }
+        "update" => {
+            let id = get_book(youngblood.web.path_id(req)?)?.id
+            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)
+            try {
+                let _ = update_book(id, seen, input)?
+                .Redirect { path: "/books" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(422, id, seen, input, message)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_book(youngblood.web.path_id(req)?)?
+            .Redirect { path: "/books" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> BookInput {
+    BookInput { title: youngblood.web.field(req, "title"), author: youngblood.web.field(req, "author") }
+}
+
+priv fn list_page(status: u16, books: Vec<Book>, input: BookInput, message: str) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/books/${b.id}">${b.title}</a><span class="muted">${b.author}</span></li>
+        """ for b in books])
+    .Page { status, title: "Books", content: html"""
+        <h1>Books</h1>
+        <ul class="rows" data-live>$rows</ul>
+        <h2>Add a book</h2>
+        ${form("/books", .None, input, message)}
+        """ }
+}
+
+priv fn show_page(b: Book) -> youngblood.web.Answer {
+    .Page { status: 200, title: "Book", content: html"""
+        <h1 data-live>${b.title}</h1>
+        <dl class="record" data-live>
+            <dt>Author</dt><dd>${b.author}</dd>
+        </dl>
+        <p><a class="button" href="/books/${b.id}/edit">Edit</a></p>
+        """ }
+}
+
+priv fn edit_page(status: u16, id: i64, seen: Option<i64>, input: BookInput, message: str) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(youngblood.everyone(), "books", id, "/books/$id/delete")?
+    .Page { status, title: "Edit book", content: html"""
+        <h1>Edit book</h1>
+        ${form("/books/$id", seen, input, message)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: BookInput, message: str) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path">
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <label>Title<input name="title" value="${input.title}" maxlength="$MAX_CHARS" required></label>
+            <label>Author<input name="author" value="${input.author}" maxlength="$MAX_CHARS"></label>
+            <button>Save</button>
+        </form>
+        """
+}

@@ -1,0 +1,142 @@
+/// Limits how often a password can be guessed. The app and the admin both use it, for their own accounts.
+///
+/// Failures are counted for fifteen minutes from the first one, in three ways: for an account from one
+/// client, for an account from anywhere, and for a client on any account. The first limit is low. The
+/// second is higher, so that a stranger who guesses at an account from elsewhere is slowed down long
+/// before its owner is locked out.
+///
+/// An address without an account is counted like any other, so a limit doesn't reveal who has one.
+namespace youngblood.limits
+
+pub const PER_ACCOUNT_AND_CLIENT: i64 = 10
+pub const PER_ACCOUNT: i64 = 100
+pub const PER_CLIENT: i64 = 50
+pub const WINDOW_SECONDS: i64 = 900
+/// No account has a longer address than this.
+pub const MAX_EMAIL_BYTES: u64 = 254
+/// Room for a form or JSON body that signs someone in, however its characters are escaped.
+pub const MAX_SIGN_IN_BYTES: u64 = 16_384
+
+/// Which accounts an attempt is for.
+@derive(Copy, Eq, Show)
+pub enum Site { App, Admin }
+
+/// Signing in is refused for a while, whether or not the password is right.
+@derive(Copy, Eq, Show)
+pub struct TooManyAttempts { pub retry_seconds: i64 }
+
+pub fn TooManyAttempts.message(e: TooManyAttempts) -> str {
+    "Too many attempts to sign in. Try again in ${minutes(e.retry_seconds)}."
+}
+
+/// A number of seconds in words, rounded up to minutes.
+priv fn minutes(seconds: i64) -> str {
+    let count = (seconds + 59) / 60
+    "$count ${if count == 1 { "minute" } else { "minutes" }}"
+}
+
+/// Stands in for a client whose address isn't known. An empty one would mean every client.
+priv const UNKNOWN_CLIENT: str = "unknown"
+
+/// One attempt to sign in. Make it with `Attempt.new`.
+pub struct Attempt { site: Site, email: str, client: str }
+
+/// `client` is the address that the attempt came from, or empty when that isn't known.
+pub fn Attempt.new(site: Site, email: str, client: str) -> Attempt {
+    Attempt { site, email: std.text.lower(email.trim()), client: if client.is_empty() { UNKNOWN_CLIENT.clone() } else { client.clone() } }
+}
+
+/// Whether an account could have this address. If not, refuse it without counting it, so that nobody can
+/// fill the database with long addresses.
+pub fn Attempt.is_possible(a: Attempt) -> bool { a.email.contains("@") && a.email.len() <= MAX_EMAIL_BYTES }
+
+/// Call this before looking at the password.
+pub fn check(a: Attempt) needs { sql.Db } fails { TooManyAttempts, sql.Error } {
+    let site = a.site.name()
+    let wait: i64 = 0
+    for c in a.counters() {
+        let left = sql"SELECT expires_at - ${youngblood.db.now()} FROM sign_in_failures WHERE site = $site AND email = ${c.email} AND client = ${c.client} AND failures >= ${c.limit} AND expires_at > ${youngblood.db.now()}".scalar_opt<i64>()? ?? 0
+        if left > wait { wait = left }
+    }
+    if wait > 0 { fail TooManyAttempts { retry_seconds: wait } }
+}
+
+/// Counts a wrong password or an unknown account.
+pub fn record_failure(a: Attempt) needs { sql.Db } fails { sql.Error } {
+    let site = a.site.name()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"DELETE FROM sign_in_failures WHERE expires_at <= ${youngblood.db.now()}".exec()?
+            for c in a.counters() {
+                let _ = sql"INSERT INTO sign_in_failures(site, email, client, failures, expires_at) VALUES($site, ${c.email}, ${c.client}, 1, ${youngblood.db.now()} + $WINDOW_SECONDS) ${youngblood.db.or_update("site, email, client")} failures = sign_in_failures.failures + 1".exec()?
+            }
+        }
+    })?
+}
+
+/// Forgets the account's failures from this client, after it signed in. The other counts stay, because
+/// someone else may have caused them.
+pub fn record_success(a: Attempt) needs { sql.Db } fails { sql.Error } {
+    let site = a.site.name()
+    let _ = sql"DELETE FROM sign_in_failures WHERE site = $site AND email = ${a.email} AND client = ${a.client}".exec()?
+}
+
+/// Forgets every failure for an account. A client that reached its own limit stays limited.
+pub fn unlock(site: Site, email: str) needs { sql.Db } fails { sql.Error } {
+    let site_name = site.name()
+    let _ = sql"DELETE FROM sign_in_failures WHERE site = $site_name AND email = $email".exec()?
+}
+
+priv struct Counter { email: str, client: str, limit: i64 }
+
+/// Unknown clients aren't limited across accounts, because they may be different people.
+priv fn Attempt.counters(a: Attempt) -> Vec<Counter> {
+    let all = [
+        Counter { email: a.email.clone(), client: a.client.clone(), limit: PER_ACCOUNT_AND_CLIENT },
+        Counter { email: a.email.clone(), client: "", limit: PER_ACCOUNT },
+    ]
+    if a.client != UNKNOWN_CLIENT { all.push(Counter { email: "", client: a.client.clone(), limit: PER_CLIENT }) }
+    all
+}
+
+priv fn Site.name(s: Site) -> str {
+    match s { .App => "app", .Admin => "admin" }
+}
+
+/// The client's address according to the proxy in front of the app, or an empty string if it didn't say.
+///
+/// Only call this when there is a proxy. It reads the last address in `X-Forwarded-For`, which the proxy
+/// added itself. Those before it, and any earlier header with the same name, may come from the client.
+pub fn forwarded_client(req: http.Request) -> str {
+    let raw = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    let last = ""
+    loop (at: u64 = lines.off.to_u64()) {
+        let rest = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
+        let .Ok(found) = try http.header_in(raw, rest, "X-Forwarded-For") else { break }
+        let from = found.off.to_u64()
+        last = std.bytes.to_str(raw[from..from + found.len.to_u64()]) ?? ""
+        let next = http.line_end_of(raw, from, end) + 2
+        if next >= end { break }
+        continue(next)
+    }
+    let hops = last.split(",")
+    network(hops[hops.len() - 1].trim())
+}
+
+/// An address in its standard form. An IPv6 address is shortened to its first half, because one connection
+/// usually gets all the addresses that share it.
+priv fn network(address: str) -> str {
+    match std.sys.IpAddr.parse(address) ?? return "" {
+        .V4(ip) => ip.text(),
+        .V6(ip) => {
+            let bytes = ip.octets()
+            let is_mapped = true // an IPv4 address written as IPv6 starts with zeros
+            for i in 0..8 { if bytes[i] != 0 { is_mapped = false } }
+            if is_mapped { return ip.text() }
+            for i in 8..16 { bytes[i] = 0 }
+            "${std.sys.Ipv6Addr.from_octets(bytes).text()}/64"
+        }
+    }
+}

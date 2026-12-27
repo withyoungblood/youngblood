@@ -1,0 +1,20 @@
+/// The Android app. Gradle builds it from this folder, with the library that this package makes.
+Package {
+    name: "bookshelf.android"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bookshelf.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep {
+            name: "youngblood.android"
+            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/android" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["JNI_OnLoad", "youngblood_open", "youngblood_close", "youngblood_event", "youngblood_screens", "youngblood_carry_out"
+            "youngblood_listen", "youngblood_forget"]
+        common: Link { libs: ["log", "m", "dl"] }
+    }
+}

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Generates Bookshelf with the tool and library in this folder, and builds its Android app. Needs the Android SDK and NDK.
+# Leaves the app in the given folder.
+set -euo pipefail
+[ $# = 1 ] || { echo "usage: bin/build-android OUTPUT-FOLDER" >&2; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+(cd "$root" && blood pkg fetch && blood build youngblood_cli.main -o "$work/youngblood")
+
+# Apps get the library from a Git repository, so this puts the current code in one. Every member of the workspace has to be there.
+mkdir "$work/library"
+cp -r "$root/lib" "$root/cli" "$root/clients" "$root/workspace.blood" "$root/package.lock" "$work/library/"
+git -C "$work/library" init -q -b main
+git -C "$work/library" add -A
+git -C "$work/library" -c user.name=check -c user.email=check@example.com -c commit.gpgsign=false commit -qm library
+
+export BLOOD_PKG_ALLOW_LOCAL=1
+cd "$work"
+./youngblood new bookshelf --library "file://$work/library#main"
+cd bookshelf
+../youngblood generate scaffold book title:text author:text:optional
+cd apps/android
+if ! ./gradlew --console=plain assembleDebug lintDebug; then
+  # Gradle shows only the first of lint's findings.
+  cat app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt 2> /dev/null || true
+  exit 1
+fi
+cp app/build/outputs/apk/debug/app-debug.apk "$out/bookshelf.apk"

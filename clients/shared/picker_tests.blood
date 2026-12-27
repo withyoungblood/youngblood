@@ -1,0 +1,44 @@
+namespace youngblood.client
+
+priv const JAN_31: i64 = 20_484 // 2026-01-31, a Saturday
+
+test "a value is shown as it is, and comes back unchanged with its second" {
+    for at in [1_769_850_040i64, 0, -1, -86_401] {
+        let p = Picker.new(.Some(at), 5)
+        assert p.apply(.Set) == .Some(at)
+    }
+    let empty = Picker.new(.None, 1_769_850_040)
+    assert empty.time.value == "09:00" && empty.apply(.Set) == .Some(1_769_850_000)
+}
+
+test "moving by months stops at the last day of a shorter one" {
+    assert "${std.time.civil_from_days(JAN_31)}" == "2026-01-31"
+    for (n, there) in [(1i64, "2026-02-28"), (-1, "2025-12-31"), (3, "2026-04-30"), (12, "2027-01-31"), (-2, "2025-11-30")] {
+        assert "${std.time.civil_from_days(months_later(JAN_31, n))}" == there
+    }
+}
+
+test "the first day is below its weekday" {
+    assert blanks_before(0) == 3 // Thursday 1970-01-01
+    assert blanks_before(JAN_31 - 30) == 3 // Thursday 2026-01-01
+    assert blanks_before(-3) == 0 // Monday 1969-12-29
+}
+
+test "a time that doesn't exist is refused, and the reason goes away on a change" {
+    for bad in ["", "9", "24:00", "12:60", "1:2", "-1:30", "+1:30", "9:30:00", "ab:cd"] { assert seconds_of(bad) is .None }
+    assert seconds_of("9:05") == .Some(32_700)
+    let p = Picker.new(.Some(0), 0)
+    p.time.set("25:00")
+    assert p.apply(.Set) is .None
+    assert !p.problem.is_empty()
+    let _ = p.apply(.TimeChanged(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "1" }))
+    assert p.problem.is_empty()
+}
+
+test "the calendar stays within the years that can be shown" {
+    let p = Picker.new(.Some(0), 0)
+    let _ = p.apply(.Go(.Days(1_000_000)))
+    assert "${std.time.civil_from_days(p.day)}" == "2199-12-31"
+    let _ = p.apply(.Go(.Days(-1_000_000)))
+    assert "${std.time.civil_from_days(p.day)}" == "1700-01-01"
+}

@@ -1,0 +1,69 @@
+namespace youngblood_cli
+
+priv fn file_of(database: Database, path: str) -> str {
+    for file in deploy_files("book_shop", database) { if file.path == path { return file.text.clone() } }
+    ""
+}
+
+test "the files to deploy have no placeholder left" {
+    for database in [Database.Sqlite, .Postgres, .Mysql] {
+        for file in deploy_files("book_shop", database) { assert !file.text.contains("<<") && !file.text.contains(">>") }
+    }
+    // Only a file can have one writer at a time.
+    assert !file_of(.Sqlite, ".kamal/hooks/pre-app-boot").is_empty() && file_of(.Postgres, ".kamal/hooks/pre-app-boot").is_empty()
+    assert file_of(.Postgres, ".kamal/secrets").contains("BOOK_SHOP_DB=postgres://book_shop:$$POSTGRES_PASSWORD@book-shop-db:5432/book_shop?sslmode=disable")
+    assert file_of(.Mysql, ".kamal/secrets").contains("ssl-mode=DISABLED")
+}
+
+test "the first deploy fills in the server and the domain" {
+    let config = file_of(.Sqlite, DEPLOY_FILE)
+    assert needs_address(config, "book_shop")
+    let made = with_address(config, "book_shop", "203.0.113.7", "books.example")
+    assert !needs_address(made, "book_shop")
+    assert server_in(made) == .Some("203.0.113.7") && domain_in(made) == .Some("books.example")
+    assert value_of(made, "BOOK_SHOP_URL:") == .Some("https://books.example")
+    assert value_of(made, "BOOK_SHOP_ACCESS:") is .None
+    let open = with_open_access(made, "book_shop")
+    assert open.contains("    BOOK_SHOP_URL: https://books.example\n    BOOK_SHOP_ACCESS: everyone\n")
+}
+
+test "a server and a domain are checked before they get into the settings" {
+    for wrong in ["", "https://books.example", "books example", "-oProxyCommand=x", "a;b"] { assert !is_host(wrong) && !is_domain(wrong) }
+    for right in ["203.0.113.7", "2001:db8::1", "web.example"] { assert is_host(right) }
+    assert is_domain("books.example") && !is_domain("localhost") && !is_domain("books.example:443")
+}
+
+test "an update moves the Dockerfile to another version of Blood" {
+    let current = file_of(.Sqlite, "Dockerfile")
+    let old = current.replace("BLOOD_VERSION=$BLOOD_VERSION", "BLOOD_VERSION=0.0.1").replace(BLOOD_INSTALLER_SHA256, "abc")
+    assert old != current && with_blood_version(old) == current
+}
+
+test "the Dockerfile installs Blood like install.sh" {
+    provide { std.sys.Host } {
+        let script = std.sys.Fs.read_text("install.sh")?
+        assert script.contains("blood_installer_sha256=$BLOOD_INSTALLER_SHA256\n") && script.contains("blood_version=$BLOOD_VERSION\n")
+    }
+}
+
+/// A computer where every program fails, such as Kamal when the server doesn't answer.
+priv layer NothingWorks: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "if the old version does not start again, the advice names a version to go back to" {
+    provide { Screen.Plain, std.sys.Stdio.Capture, NothingWorks } {
+        start_old_version("book_shop")?
+        let advice = std.sys.Stdio.Capture.stderr_text()?
+        assert advice.contains("kamal app containers") && advice.contains("kamal rollback VERSION")
+        // Kamal would start the version of the newest commit, which is the one that failed.
+        assert !advice.contains("kamal app start")
+    }
+}

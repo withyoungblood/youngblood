@@ -1,0 +1,11 @@
+/// The library, the command-line tool and the native clients, which are released together. A package that an app fetches
+/// from here finds its neighbours by this file, so the clients have to be in it. The apps in `examples/` aren't members,
+/// because each is an app of its own.
+Workspace {
+    members: ["lib", "databases/mysql", "databases/postgres", "cli", "clients/screens", "clients/shared", "clients/desktop", "clients/android", "clients/ios"]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

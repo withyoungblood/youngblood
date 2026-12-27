@@ -1,0 +1,87 @@
+namespace youngblood.limits
+
+/// Fails to sign in `count` times.
+priv fn guess(email: str, client: str, count: i64) needs { sql.Db } fails { sql.Error } {
+    for _ in 0..count { record_failure(Attempt.new(.App, email, client))? }
+}
+
+priv fn is_refused(site: Site, email: str, client: str) -> bool needs { sql.Db } fails { sql.Error } {
+    try { check(Attempt.new(site, email, client))?; false } catch { TooManyAttempts { .. } => true, _ => ? }
+}
+
+test "an account is limited per client first, and then from everywhere" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        guess("ada@example.com", "192.0.2.1", PER_ACCOUNT_AND_CLIENT - 1)?
+        assert !is_refused(.App, "ada@example.com", "192.0.2.1")?
+        guess(" ADA@example.com ", "192.0.2.1", 1)?
+        assert is_refused(.App, "ada@example.com", "192.0.2.1")?
+        assert !is_refused(.App, "ada@example.com", "192.0.2.2")?
+        assert !is_refused(.App, "grace@example.com", "192.0.2.1")?
+        assert !is_refused(.Admin, "ada@example.com", "192.0.2.1")?
+
+        for i in 2..12 { guess("ada@example.com", "192.0.2.$i", 9)? }
+        assert is_refused(.App, "ada@example.com", "198.51.100.1")?
+        assert !is_refused(.App, "grace@example.com", "198.51.100.1")?
+    }
+}
+
+test "a client is limited across accounts" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        for i in 0..PER_CLIENT { guess("user$i@example.com", "192.0.2.1", 1)? }
+        assert is_refused(.App, "ada@example.com", "192.0.2.1")?
+        assert !is_refused(.App, "ada@example.com", "192.0.2.2")?
+    }
+}
+
+test "without a client only the account is limited" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        guess("ada@example.com", "", PER_ACCOUNT_AND_CLIENT)?
+        assert is_refused(.App, "ada@example.com", "")?
+        assert !is_refused(.App, "grace@example.com", "")?
+        // It counts apart from the clients that are known, in both directions.
+        assert !is_refused(.App, "ada@example.com", "192.0.2.1")?
+        guess("grace@example.com", "192.0.2.1", PER_ACCOUNT_AND_CLIENT)?
+        assert !is_refused(.App, "grace@example.com", "")?
+    }
+}
+
+test "signing in clears only that client's count, and unlocking clears the account" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        guess("ada@example.com", "192.0.2.1", PER_ACCOUNT_AND_CLIENT)?
+        guess("ada@example.com", "192.0.2.2", PER_ACCOUNT_AND_CLIENT)?
+        record_success(Attempt.new(.App, "ada@example.com", "192.0.2.2"))?
+        assert !is_refused(.App, "ada@example.com", "192.0.2.2")?
+        assert is_refused(.App, "ada@example.com", "192.0.2.1")?
+        unlock(.App, "ada@example.com")?
+        assert !is_refused(.App, "ada@example.com", "192.0.2.1")?
+    }
+}
+
+test "counts end after a while, and old ones are deleted" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        guess("ada@example.com", "", PER_ACCOUNT_AND_CLIENT)?
+        let _ = sql"UPDATE sign_in_failures SET expires_at = unixepoch()".exec()?
+        assert !is_refused(.App, "ada@example.com", "")?
+        guess("grace@example.com", "", 1)?
+        assert sql"SELECT count(*) FROM sign_in_failures WHERE email = 'ada@example.com'".scalar<i64>()? == 0
+    }
+}
+
+test "impossible addresses are recognised" {
+    assert Attempt.new(.App, "ada@example.com", "").is_possible()
+    assert !Attempt.new(.App, "ada", "").is_possible()
+    assert !Attempt.new(.App, "${std.text.repeat("a", MAX_EMAIL_BYTES)}@example.com", "").is_possible()
+}
+
+test "IPv6 addresses count per network, and anything else isn't an address" {
+    assert network("192.0.2.1") == "192.0.2.1"
+    assert network("2001:db8:1:2:3:4:5:6") == "2001:db8:1:2::/64"
+    assert network("2001:db8:1:2::9") == "2001:db8:1:2::/64"
+    assert network("::ffff:192.0.2.1") != network("::ffff:192.0.2.2")
+    for text in ["", "unknown", "192.0.2.1:80"] { assert network(text) == "" }
+}
+
+test "a wait is given in minutes" {
+    assert TooManyAttempts { retry_seconds: 61 }.message().contains("in 2 minutes.")
+    assert TooManyAttempts { retry_seconds: 1 }.message().contains("in 1 minute.")
+}

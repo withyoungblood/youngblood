@@ -1,0 +1,54 @@
+#!/bin/bash
+# Builds the Blood code for Xcode, which runs this before it compiles App/.
+#
+# Leaves libkitchen_sink.a and BloodApp.h in $DERIVED_FILE_DIR. Beside them, Blood's own Objective-C is in ui/ and in host/
+# is Youngblood's, with the SwiftUI code of native_screens.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org"; exit 1; }
+cd "$SRCROOT/.."
+out="$DERIVED_FILE_DIR"
+case "$PLATFORM_NAME $SERVER" in
+    "iphoneos http:"*) echo "warning: SERVER is $SERVER, which an iPhone can't reach. Set it to the server's https address in the project's build settings." ;;
+esac
+
+blood pkg fetch
+# Blood keeps each package in a folder named after its hash in package.lock.
+package() {
+    local hash
+    hash="$(awk -v name="name: \"$1\"" 'index($0, name) { found = 1 } found && /hash:/ { gsub(/.*blake3:|".*/, ""); print; exit }' package.lock)"
+    for cache in "$HOME/Library/Caches/blood/v1/pkgs" "$HOME/.cache/blood/v1/pkgs"; do
+        [ -z "$hash" ] || [ ! -d "$cache/$hash" ] || { echo "$cache/$hash"; return; }
+    done
+    echo "error: Can't find the package $1." >&2
+    exit 1
+}
+
+# Keeps the dates of the files that didn't change, so that Xcode compiles them once.
+ui="$(package ui)"
+desktop="$(package ui.desktop)"
+shell="$(package youngblood.ios)"
+screens="$(package native_screens)"
+mkdir -p "$out/ui/mac" "$out/host"
+cp -p "$shell"/host/* "$screens"/ios/* "$out/host/"
+cp -p "$ui"/*.h "$out/ui/"
+cp -p "$ui"/mac/*.h "$ui"/mac/*.inc "$ui/mac/metal_mac.m" "$out/ui/mac/"
+cp -p "$desktop"/darwin/keychain_darwin.* "$out/ui/"
+chmod -R u+w "$out/ui" "$out/host"
+
+target=ios-arm64
+swift_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET"
+if [ "$PLATFORM_NAME" = iphonesimulator ]; then target=ios-sim-arm64 swift_target="$swift_target-simulator"; fi
+# The SwiftUI code of native_screens, which shows the screens. With NATIVE_SCREENS=NO, Blood draws them.
+if [ "${NATIVE_SCREENS:-NO}" = YES ]; then
+    optimize=-O
+    if [ "$CONFIGURATION" = Debug ]; then optimize=-Onone; fi
+    env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" DEVELOPER_DIR="$DEVELOPER_DIR" \
+        xcrun --sdk "$PLATFORM_NAME" swiftc -swift-version 5 $optimize -wmo -parse-as-library -target "$swift_target" \
+        -module-name NativeScreens -emit-module -emit-module-path "$out/NativeScreens.swiftmodule" \
+        -emit-library -static -o "$out/libNativeScreens.a" "$out/host/Screens.swift"
+fi
+# Xcode's own settings would reach the compilers that Blood starts.
+env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" DEVELOPER_DIR="$DEVELOPER_DIR" \
+    ${BLOOD_PKG_ALLOW_LOCAL:+BLOOD_PKG_ALLOW_LOCAL="$BLOOD_PKG_ALLOW_LOCAL"} \
+    blood build kitchen_sink.ios --emit staticlib --release --target $target --emit-header "$out/BloodApp.h" -o "$out/libkitchen_sink.a"

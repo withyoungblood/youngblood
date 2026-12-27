@@ -1,0 +1,35 @@
+/// Limits how often one client can create accounts and ask for password resets, so that a script can't fill
+/// the database, keep the processor busy with hashing passwords, or queue mail without end.
+///
+/// Every request counts, for fifteen minutes from the first one. The counts are kept in `sign_in_failures`.
+/// Their `email` has no @, and `Attempt.is_possible` refuses those, so they never mix with an account's.
+namespace youngblood.limits
+
+pub const REQUESTS_PER_CLIENT: i64 = 20
+
+@derive(Copy, Eq, Show)
+pub enum Action { SignUp, PasswordReset }
+
+/// The client has to wait before it can do this again.
+@derive(Copy, Eq, Show)
+pub struct TooManyRequests { pub retry_seconds: i64 }
+
+pub fn TooManyRequests.message(e: TooManyRequests) -> str { "Too many requests from your network. Try again in ${minutes(e.retry_seconds)}." }
+
+/// Counts a request, and fails if the client made too many. Call this before doing any work for it.
+///
+/// `client` is the address that the request came from, or empty when that isn't known. Then there is no limit,
+/// because without a proxy only this computer can connect.
+pub fn count_request(action: Action, client: str) needs { sql.Db } fails { TooManyRequests, sql.Error } {
+    if client.is_empty() { return }
+    let name = match action { .SignUp => "sign-up", .PasswordReset => "password-reset" }
+    // Counting comes first, so that requests at the same moment can't all pass.
+    let wait = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"DELETE FROM sign_in_failures WHERE expires_at <= ${youngblood.db.now()}".exec()?
+            let _ = sql"INSERT INTO sign_in_failures(site, email, client, failures, expires_at) VALUES('app', $name, $client, 1, ${youngblood.db.now()} + $WINDOW_SECONDS) ${youngblood.db.or_update("site, email, client")} failures = sign_in_failures.failures + 1".exec()?
+            sql"SELECT expires_at - ${youngblood.db.now()} FROM sign_in_failures WHERE site = 'app' AND email = $name AND client = $client AND failures > $REQUESTS_PER_CLIENT".scalar_opt<i64>()? ?? 0
+        }
+    })?
+    if wait > 0 { fail TooManyRequests { retry_seconds: wait } }
+}

@@ -1,0 +1,284 @@
+/// What an app's exported functions do. Blood's `BloodView` calls those, through the C code in host/.
+///
+/// Everything runs on the view's own thread, except `carry_out` and `listen`, which wait for the server on others.
+namespace youngblood.android
+
+/// `ANSWERED` in Requests.java. The bytes are the handle of the app that asked, and the boxed `Msg` for it.
+priv const ANSWERED: i32 = 1
+/// `PICKED` in Times.java. The bytes are the handle of the app that asked, `CLOSED`, `CLEARED` or `CHOSEN`, and the seconds.
+priv const PICKED: i32 = 2
+priv const CLEARED: u8 = 1
+priv const CHOSEN: u8 = 2
+priv const ESCAPE: i32 = 27
+
+pub extern service Bridge {
+    /// Lets Java and the Blood code find each other. Returns the version of JNI, or less than 0 if they can't.
+    fn load(vm: u64) -> i32 = "youngblood_load"
+    /// Copies the address of the server to `out` and returns its length, or 0 if there is none or it doesn't fit.
+    fn server(mut out: [u8]) -> u64 = "youngblood_server"
+}
+
+pub extern service Phone {
+    /// Calls `carry_out(job)` on another thread, and then delivers what it returns.
+    fn send(handle: u64, job: u64) = "youngblood_send"
+    /// Calls `listen(token)` on another thread for as long as the app is on the screen, instead of with any token before.
+    /// An empty one stops that.
+    fn follow(handle: u64, token: [u8]) = "youngblood_live_follow"
+    /// Delivers a boxed `Msg` from inside `listen`. False means that it wasn't, and that no more are wanted.
+    fn deliver(msg: u64) -> bool = "youngblood_live_deliver"
+}
+
+/// What the C code offers the Blood code. An app provides it in each function that it exports.
+pub bundle Android = { Bridge, Phone, PhoneTimes, Vault, ui.WindowHost, youngblood.client.Web }
+
+priv struct App {
+    page: Page,
+    surface: ui.android.Surface<youngblood.client.Msg>,
+    /// Android's own text field, which covers the focused one, and the field it covers.
+    editor: ui.android.Editor,
+    editing: ui.Id = ui.Id.none(),
+    /// Whether the text field is on the screen.
+    is_typing: bool = false,
+    /// Whether Android's dialogs for a time are open.
+    is_picking: bool = false,
+    /// The token that `Phone.follow` got, or empty.
+    followed: str = "",
+}
+
+priv struct Page { state: youngblood.client.State }
+
+impl ui.App<youngblood.client.Msg> for Page {
+    fn draw(s: Page, mut v: ui.View<youngblood.client.Msg>) { youngblood.client.draw_phone(s.state, mut v) }
+    fn on(mut s: Page, msg: youngblood.client.Msg, mut cmds: ui.Cmds<youngblood.client.Msg>) { youngblood.client.on(mut s.state, msg.clone(), mut cmds) }
+}
+
+priv struct Job { server: str, ticket: youngblood.client.Ticket }
+
+/// What `listen` returns. Zero would mean that Blood had stopped.
+priv const ENOUGH: u64 = 1
+/// `AGAIN` in Live.java.
+priv const AGAIN: u64 = 2
+
+/// The longest address of a server, in bytes.
+priv const SERVER_BYTES: u64 = 2048
+
+priv fn server() -> str needs { Bridge } {
+    let bytes = std.Vec.filled<u8>(SERVER_BYTES, 0)
+    let length = Bridge.server(mut bytes)
+    let setting = std.text.from_utf8_lossy(bytes[0..length])
+    // A wrong address gets an error on the first request. It must not fall back to another server.
+    youngblood.client.server_address(setting) ?? "https://invalid.invalid"
+}
+
+/// Android calls this when it loads the library.
+pub fn load(vm: u64) -> i32 needs { Bridge } { Bridge.load(vm) }
+
+/// Starts the app, and returns its handle.
+pub fn open(client: youngblood.client.App) -> u64 needs { Bridge, std.sys.Stdio, Vault, PhoneTimes } {
+    let address = server()
+    provide { KeyStore, youngblood.client.SavedSession.Keychain(client.id.clone(), address.clone()) } {
+        let state = youngblood.client.State.resume(client, address)
+        state.controls = youngblood.client.Controls { edits_long_text: true, picks_times: true }
+        state.zone = phone_zone()
+        let app = App {
+            page: Page { state: move state }
+            surface: ui.android.Surface.new<youngblood.client.Msg>(2048, .Dark)
+            editor: ui.android.Editor { action: .Go, size: 14.0, line_height: 20.0, rgb: youngblood.client.TEXT }
+        }
+        std.hot.box_new(move app)
+    }
+}
+
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<App>(handle) }
+
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32
+    needs { Bridge, std.sys.Stdio, ui.WindowHost, Phone, PhoneTimes, Vault }
+{
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return 0 }
+    app.surface.inner.window.prefer(if reduce_motion { ui.MotionPref.Instant } else { ui.MotionPref.Full })
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    match kind {
+        ui.android.EV_EXTERNAL => {
+            if a == ANSWERED { answered(mut app, handle, text) }
+            if a == PICKED { picked(mut app, handle, text) }
+        }
+        ui.android.EV_EDIT => typed(mut app, ev, text),
+        ui.android.EV_SUBMIT => submitted(mut app, text),
+        ui.android.EV_ACCESS => { let _ = app.surface.reader_enabled(ev) }
+        ui.android.EV_ACCESS_ACTION => {
+            if mods == ui.android.SET_TEXT { spoken(mut app, ui.engine.a11y_event_id(ev), text) } else { let _ = app.surface.scroll_page(ev) }
+        }
+        _ => {
+            if kind == ui.engine.EV_KEY && a == ESCAPE && youngblood.client.back(app.page.state) is .Some(msg) {
+                ui.dispatch(mut app.surface.inner.window, mut app.page, msg)
+            } else if kind < ui.android.EV_EDGES {
+                ui.android.route(mut app.surface.inner.window, mut app.page, ev)
+            }
+        }
+    }
+    let address = server()
+    provide { KeyStore, youngblood.client.SavedSession.Keychain(app.page.state.app.id.clone(), address.clone()) } {
+        app.page.state.save_session()
+    }
+    let tickets = std.mem.take(mut app.page.state.outbox)
+    for ticket in move tickets { Phone.send(handle, std.hot.box_new_shared(Job { server: address.clone(), ticket: move ticket })) }
+    follow_session(mut app, handle)
+    // The user may have travelled since the last answer.
+    if kind == ui.android.EV_EXTERNAL { app.page.state.zone = phone_zone() }
+    follow_picker(mut app, handle)
+    if kind == ui.engine.EV_TICK { draw(mut app, handle) }
+    let requests = app.surface.requests(if app.is_typing { 1 } else { 0 }, false)
+    if youngblood.client.back(app.page.state) is .Some(_) { requests = requests | ui.android.REQ_BACK }
+    std.hot.box_put(handle, move app)
+    requests
+}
+
+priv fn draw(mut app: App, handle: u64) needs { ui.WindowHost } {
+    app.surface.step(app.page, handle)
+    // A form that can't be saved gives the focus to the field that is wrong. If that isn't drawn yet, the next frame looks again.
+    if app.page.state.seek is .Some(field) && youngblood.client.bring_into_view(mut app.surface.inner.window, field) is .Some(_) {
+        app.page.state.seek = .None
+        ui.dispatch(mut app.surface.inner.window, mut app.page, .Focus(field))
+    }
+    follow_focus(mut app)
+    app.is_typing = app.surface.overlay(app.editing)
+    app.surface.show(handle)
+}
+
+/// Moves the text field to the focused one, or gives it the new text if the app changed that.
+priv fn follow_focus(mut app: App) {
+    let w = app.surface.inner.window
+    let id = w.focused()
+    let .Some(words) = youngblood.client.focused_text(app.page.state, w) else {
+        app.editing = ui.Id.none()
+        app.editor.value = ""
+        return
+    }
+    if id == app.editing && words == app.editor.value { return }
+    app.editing = id
+    let (keyboard, action) = match youngblood.client.focused_input(app.page.state, w) {
+        .Some(.Password) => (ui.android.Keyboard.Password, ui.android.ReturnKey.Go),
+        .Some(.Email) => (ui.android.Keyboard.Plain, ui.android.ReturnKey.Go), // Android would correct an address like any other word
+        // Android's keyboard for numbers would drop the minus sign, and so change the number.
+        .Some(.Number) if !words.starts_with("-") => (ui.android.Keyboard.Number, ui.android.ReturnKey.Go),
+        .Some(.Number) => (ui.android.Keyboard.Plain, ui.android.ReturnKey.Go),
+        .Some(.LongText { .. }) => (ui.android.Keyboard.Message, ui.android.ReturnKey.Newline),
+        _ => (ui.android.Keyboard.Text, ui.android.ReturnKey.Go),
+    }
+    app.editor.keyboard = keyboard
+    app.editor.action = action
+    let end = words.len()
+    app.editor.set(words, end, end)
+}
+
+/// Gives the app what Android's text field holds now.
+priv fn typed(mut app: App, ev: ui.engine.HostEvent, data: [u8]) {
+    let before = app.editor.value.clone()
+    if !app.editor.receive(app.editing, ev, data) || app.editor.value == before { return }
+    if app.surface.inner.window.focused() != app.editing { return }
+    youngblood.client.type_whole(mut app.page.state, mut app.surface.inner.window, app.editor.value.clone())
+}
+
+/// Presses Enter in the field that the user was in. The focus may have moved since.
+priv fn submitted(mut app: App, data: [u8]) {
+    if data.len() < 16 || std.bytes.load_u64_le(data, 0) != app.editing.bits || std.bytes.load_u64_le(data, 8) != app.editor.revision { return }
+    if app.surface.inner.window.focused() != app.editing { return }
+    app.surface.inner.window.input(mut app.page, .Key { key: .Enter })
+}
+
+/// Fills in a field for a screen reader or a password manager.
+priv fn spoken(mut app: App, id: ui.Id, words: [u8]) {
+    let w = app.surface.inner.window
+    if ui.engine.current_field(w, id) is .None { return }
+    app.surface.inner.window.input(mut app.page, .Focus { id })
+    if app.surface.inner.window.focused() != id { return }
+    youngblood.client.type_whole(mut app.page.state, mut app.surface.inner.window, std.text.from_utf8_lossy(words))
+}
+
+/// The app has nothing to restore: the session is in the vault, and the rest is on the server.
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out.len()
+    0
+}
+
+/// Describes the text field to the view.
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return 0 }
+    let length = app.editor.write(app.surface, app.editing, mut out)
+    std.hot.box_put(handle, move app)
+    length
+}
+
+/// Describes the page to a screen reader.
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return 0 }
+    let bytes = app.surface.project_reader([])
+    std.hot.box_put(handle, move app)
+    if out.len() >= bytes.len() { for i in 0u64..bytes.len() { out[i] = bytes[i] } }
+    bytes.len()
+}
+
+/// Sends one request and waits for its answer. Returns 0 if `job` was already carried out.
+pub fn carry_out(job: u64) -> u64 needs { youngblood.client.Web } {
+    let .Some(Job { server, ticket }) = std.hot.try_box_into_inner<Job>(job) else { return 0 }
+    provide { youngblood.client.PhoneClient, youngblood.client.Core.Http(move server) } {
+        let answer = youngblood.client.carry_out(ticket.request)
+        std.hot.box_new_shared(youngblood.client.Msg.Answered { number: ticket.number, answer: move answer })
+    }
+}
+
+/// Hears about changes until the connection ends, and returns `AGAIN` if it is worth another try.
+pub fn listen(token: [u8]) -> u64 needs { Bridge, youngblood.client.Web, Phone } {
+    let session = std.text.from_utf8_lossy(token)
+    provide { youngblood.client.PhoneClient } {
+        let goes_on = youngblood.client.listen(server(), session, { news =>
+            let msg = std.hot.box_new_shared(youngblood.client.Msg.Heard { token: session.clone(), news: news.clone() })
+            let is_wanted = Phone.deliver(msg)
+            if !is_wanted { forget(msg) }
+            is_wanted
+        })
+        if goes_on { AGAIN } else { ENOUGH }
+    }
+}
+
+/// Drops an answer that came after its app had closed.
+pub fn forget(answer: u64) { let _ = std.hot.try_box_into_inner<youngblood.client.Msg>(answer) }
+
+/// Listens for the person who uses the app now.
+priv fn follow_session(mut app: App, handle: u64) needs { Phone } {
+    let token = app.page.state.token()
+    if token == app.followed { return }
+    Phone.follow(handle, std.bytes.of_str(token))
+    app.followed = token
+}
+
+priv fn answered(mut app: App, handle: u64, data: [u8]) {
+    if data.len() != 16 { return }
+    let .Some(msg) = std.hot.try_box_into_inner<youngblood.client.Msg>(std.bytes.load_u64_le(data, 8)) else { return }
+    // Android may have closed the app that asked and opened another, which counts its requests from 1 again.
+    if std.bytes.load_u64_le(data, 0) != handle { return }
+    ui.dispatch(mut app.surface.inner.window, mut app.page, msg)
+}
+
+/// Opens Android's dialogs when the user is about to choose a time.
+priv fn follow_picker(mut app: App, handle: u64) needs { PhoneTimes } {
+    let .Some(picking) = app.page.state.picking else {
+        app.is_picking = false
+        return
+    }
+    if app.is_picking { return }
+    app.is_picking = true
+    PhoneTimes.pick(handle, picking.seconds ?? 0, picking.seconds.is_none(), picking.is_optional && picking.seconds.is_some())
+}
+
+priv fn picked(mut app: App, handle: u64, data: [u8]) {
+    // An app that Android has closed since doesn't get the answer, and neither does the one that took its place.
+    if data.len() != 17 || std.bytes.load_u64_le(data, 0) != handle { return }
+    let msg = match data[8] {
+        CHOSEN => youngblood.client.Msg.Picked { seconds: .Some(std.bytes.load_i64_le(data, 9)) },
+        CLEARED => youngblood.client.Msg.Picked { seconds: .None },
+        _ => youngblood.client.Msg.ClosePicker,
+    }
+    ui.dispatch(mut app.surface.inner.window, mut app.page, msg)
+}

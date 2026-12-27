@@ -1,0 +1,67 @@
+#!/bin/sh
+# Tests that install.sh downloads the command and refuses a bad one, with a stand-in for curl.
+# Give it a built youngblood to use that, or nothing to use a stand-in for it too. It needs Blood.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fail() { echo "error: $1" >&2; cat "$work/log" >&2; exit 1; }
+
+sed -n 's/.*toolchain: "\(.*\)".*/blood_version=\1/p' "$root/workspace.blood" | grep -qxFf - "$root/install.sh" ||
+  { echo "error: install.sh and workspace.blood name different versions of Blood" >&2; exit 1; }
+
+mkdir "$work/release" "$work/bin" "$work/home"
+case $(uname -sm) in
+  "Darwin arm64") file=youngblood-macos-arm64 ;;
+  "Linux x86_64") file=youngblood-linux-x86_64 ;;
+  "Linux aarch64") file=youngblood-linux-arm64 ;;
+esac
+if [ $# -gt 0 ]; then cp "$1" "$work/release/$file"; else printf '#!/bin/sh\necho youngblood 0.0.0\n' > "$work/release/$file"; fi
+sum() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
+(cd "$work/release" && sum "$file" > SHA256SUMS)
+# curl -fsSL --retry 3 ADDRESS -o FILE. Blood's installer comes from the real one.
+cat > "$work/bin/curl" <<END
+#!/bin/sh
+for out in "\$@"; do :; done
+case "\$*" in
+  "-fsSL --retry 3 https://github.com/youngbloodkit/youngblood/releases/latest/download/"*) from=latest ;;
+  "-fsSL --retry 3 https://github.com/youngbloodkit/youngblood/releases/download/v1.2.3/"*) from=v1.2.3 ;;
+  *) exec "$(command -v curl)" "\$@" ;;
+esac
+echo "\$from" >> "$work/curl-log"
+if ! cp "$work/release/\$(basename "\$4")" "\$out" 2> /dev/null; then echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; fi
+END
+chmod +x "$work/bin/curl"
+
+# Blood is here already, so this doesn't download it again.
+ln -s "$HOME/.blood" "$work/home/.blood"
+# From another folder and through a pipe, as a person would.
+# The release is set here, because the release workflow has put its own in install.sh.
+script() { sed "s/^release=.*/release=$1/" "$root/install.sh" > "$work/install.sh"; : > "$work/curl-log"; }
+run() { (cd "$work" && HOME=$work/home SHELL=/bin/zsh PATH=$work/bin:$PATH sh < "$work/install.sh") > "$work/log" 2>&1; }
+installed=$work/home/.youngblood/bin/youngblood
+
+script v1.2.3
+run || fail "install.sh failed for one release"
+[ "$(sort -u "$work/curl-log")" = v1.2.3 ] || fail "it didn't download the release it names"
+rm "$installed"
+script ""
+run || fail "install.sh failed"
+[ "$(sort -u "$work/curl-log")" = latest ] || fail "it didn't download the latest release"
+cmp "$installed" "$work/release/$file" || fail "it installed something else"
+grep -q '\.zshrc$' "$work/log" || fail "it doesn't say how to add the command to the PATH"
+
+cp "$installed" "$work/before"
+echo changed >> "$work/release/$file"
+if run; then fail "it installed a download that doesn't match its checksum"; fi
+grep -q "checksum of the download is incorrect" "$work/log" || fail "it failed for another reason"
+cmp "$installed" "$work/before" || fail "it replaced the command that was there"
+
+: > "$work/release/SHA256SUMS"
+if run; then fail "it installed a download without a checksum"; fi
+mv "$work/release" "$work/away"
+if run; then fail "it succeeded without a release"; fi
+grep -q "error: cannot download youngblood" "$work/log" && grep -q "Check your internet connection" "$work/log" || fail "it doesn't say what to do without a release"
+cmp "$installed" "$work/before" || fail "it replaced the command that was there"
+[ "$(ls -A "$work/home/.youngblood/bin")" = youngblood ] || fail "it left files behind"
+echo "install.sh works."

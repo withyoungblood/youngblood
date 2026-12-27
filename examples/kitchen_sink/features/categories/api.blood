@@ -1,0 +1,100 @@
+/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace kitchen_sink.categories
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct CategoryJson {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the category since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+    @youngblood.api.Schema(example: "Ada Lovelace")
+    pub name: str,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct CategoryList { pub categories: Vec<CategoryJson> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewCategory {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Ada Lovelace")
+    pub name: str,
+}
+
+/// Leave a field out to keep its current value.
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct CategoryUpdate {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Ada Lovelace")
+    pub name: Option<str>,
+    /// What it was when you read the category. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/categories", summary: "List categories",
+            answer: youngblood.api.shape<CategoryList>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/categories", summary: "Create a category",
+            body: youngblood.api.shape<NewCategory>(mut parts),
+            status: 201, answer: youngblood.api.shape<CategoryJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/categories/{id}", summary: "Get a category",
+            answer: youngblood.api.shape<CategoryJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/categories/{id}", summary: "Update a category",
+            body: youngblood.api.shape<CategoryUpdate>(mut parts),
+            answer: youngblood.api.shape<CategoryJson>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/categories/{id}", summary: "Delete a category",
+            detail: "Records that need this category are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, category_list(list_categories(viewer)?)),
+        "create" => {
+            let sent = youngblood.api.body<NewCategory>(req)?
+            let input = CategoryInput { name: sent.name }
+            http.Response.json(201, category_json(create_category(viewer, input)?))
+        }
+        "get" => http.Response.json(200, category_json(get_category(viewer, youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<CategoryUpdate>(req)?
+            let old = get_category(viewer, youngblood.web.path_id(req)?)?
+            http.Response.json(200, category_json(update_category(viewer, old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_category(viewer, youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what a category already has for the fields that were left out.
+priv fn merged(move old: Category, move sent: CategoryUpdate) -> CategoryInput {
+    CategoryInput { name: sent.name ?? old.name }
+}
+
+priv fn category_list(categories: Vec<Category>) -> CategoryList {
+    CategoryList { categories: [category_json(c) for c in categories] }
+}
+
+priv fn category_json(c: Category) -> CategoryJson {
+    CategoryJson { id: c.id, updated_at: c.updated_at, name: c.name.clone() }
+}

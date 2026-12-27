@@ -1,0 +1,83 @@
+/// The app as Jetpack Compose uses it, with host/stand_ins.c in place of Java.
+namespace youngblood.android
+
+priv fn use_it(handle: u64, key: str, value: str) needs { Bridge, std.sys.Stdio, Phone, PhoneTimes, Vault } {
+    screens_event(handle, EV_USED, std.bytes.of_str("$key\n$value"))
+}
+
+/// Whether Back does something in the app, and the JSON.
+priv fn shown(handle: u64) -> (bool, str) {
+    let none: [u8; 0] = []
+    let bytes = std.Vec.filled<u8>(screens_read(handle, mut none), 0)
+    if bytes.is_empty() || screens_read(handle, mut bytes) != bytes.len() { return (false, "") }
+    (bytes[0] == 1, std.text.from_utf8_lossy(bytes[1..bytes.len()]))
+}
+
+/// The request that the app sent last.
+priv fn last_ticket() -> Option<youngblood.client.Ticket> needs { StandIns } {
+    let Job { ticket, .. } = std.hot.try_box_into_inner<Job>(StandIns.last_job())?
+    .Some(move ticket)
+}
+
+priv fn listed(ticket: youngblood.client.Ticket) -> Vec<u8> {
+    let records: Vec<youngblood.client.Record> = [youngblood.client.Record { id: 1, values: [.Text("Emma"), .Empty] }]
+    let done = std.hot.box_new_shared(youngblood.client.Msg.Answered { number: ticket.number, answer: .Listed { records, others: [] } })
+    little_endian([done.to_i64()])
+}
+
+test "a list and news reach the app that asked, and a closed app takes nothing" {
+    provide { Bridge, std.sys.Stdio.Null, Vault, PhoneTimes, Phone, StandIns, youngblood.client.Web } {
+        assert server() == "http://localhost:12080" // what the C code found
+        let handle = screens_open(shop())
+        let other = screens_open(shop())
+        screens_event(handle, EV_ZONE, []) // the first event sends what the app asks for at the start
+        let .Some(ticket) = last_ticket() else { assert false; return }
+        assert ticket.request is .List { .. }
+        screens_event(handle, EV_ANSWERED, listed(ticket))
+        assert shown(handle).1.contains("\"Emma\"")
+        assert !shown(other).1.contains("\"Emma\"")
+
+        let follows = StandIns.follows()
+        let before = StandIns.last_job()
+        assert listen(std.bytes.of_str("abc")) == AGAIN
+        screens_event(handle, EV_ANSWERED, little_endian([StandIns.last_news().to_i64()]))
+        assert StandIns.last_job() != before // the list again
+        assert StandIns.follows() == follows // once for the saved session, and not for each event
+
+        assert screens_close(handle) && !screens_close(handle)
+        screens_event(handle, EV_ZONE, [])
+        assert shown(handle).1 == ""
+        assert shown(other).1 != ""
+        assert screens_close(other)
+    }
+}
+
+test "a row opens its record, a form takes a text and a time, and Back closes one thing at a time" {
+    provide { Bridge, std.sys.Stdio.Null, Vault, PhoneTimes, Phone, StandIns, youngblood.client.Web } {
+        let handle = screens_open(shop())
+        screens_event(handle, EV_ZONE, [])
+        let .Some(asked) = last_ticket() else { assert false; return }
+        screens_event(handle, EV_ANSWERED, listed(asked))
+        assert !shown(handle).0 // Back leaves the app
+        use_it(handle, "record-1", "")
+        assert shown(handle).0
+        screens_event(handle, EV_BACK, [])
+        assert !shown(handle).0
+
+        use_it(handle, "new", "")
+        use_it(handle, "field-0", "Persuasion")
+        use_it(handle, "field-1", "1767225600")
+        assert shown(handle).1.contains("Persuasion") && shown(handle).1.contains("1767225600")
+        use_it(handle, "field-1", "")
+        assert !shown(handle).1.contains("1767225600")
+        screens_event(handle, EV_USED, std.bytes.of_str("field-0")) // no line break, so nothing was used
+        screens_event(handle, EV_BACK, []) // asks what to do with the changes
+        assert shown(handle).1.contains("\"drop\"")
+        use_it(handle, "keep", "")
+        assert !shown(handle).1.contains("\"drop\"") && shown(handle).1.contains("Persuasion")
+        use_it(handle, "save", "")
+        let .Some(saving) = last_ticket() else { assert false; return }
+        assert saving.request is .Save { changes, .. } && changes[0].value == .Text("Persuasion")
+        assert screens_close(handle)
+    }
+}

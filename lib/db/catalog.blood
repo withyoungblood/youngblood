@@ -1,0 +1,117 @@
+/// What the database says about its own tables.
+namespace youngblood.db
+
+@derive(Copy, Eq, Show)
+pub enum ColumnType { Integer, Binary, Other }
+
+@derive(Eq, Show)
+pub struct Column { pub name: str, pub kind: ColumnType, pub required: bool, pub has_default: bool, pub is_key: bool }
+
+/// `column` of `table` holds the id of a record in `target`. `on_delete` is what happens to it then, such as `CASCADE`.
+@derive(sql.Row, Eq, Show)
+pub struct Reference { pub table: str, pub column: str, pub target: str, pub on_delete: str }
+
+@derive(sql.Row)
+priv struct Name { name: str }
+
+/// The tables of the app and the framework, in alphabetical order.
+pub fn tables() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found = match sql.Db.dialect() {
+        .Sqlite => sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        .Mysql => sql"SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name",
+        _ => sql"SELECT CAST(tablename AS TEXT) AS name FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename",
+    }
+    [t.name.clone() for t in found.query_as<Name>()?]
+}
+
+pub fn views() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found = match sql.Db.dialect() {
+        .Sqlite => sql"SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name",
+        .Mysql => sql"SELECT table_name AS name FROM information_schema.views WHERE table_schema = DATABASE() ORDER BY table_name",
+        _ => sql"SELECT CAST(relname AS TEXT) AS name FROM pg_class WHERE relkind IN ('v', 'm') AND relnamespace = CAST(current_schema() AS regnamespace) ORDER BY relname",
+    }
+    [t.name.clone() for t in found.query_as<Name>()?]
+}
+
+/// One column, as `PRAGMA table_info` has it in SQLite. The other queries give the same.
+@derive(sql.Row)
+priv struct RawColumn {
+    name: str,
+    @sql.Row(column: "type") kind: str,
+    @sql.Row(column: "notnull") required: bool,
+    @sql.Row(column: "dflt_value") default: Option<str>,
+    @sql.Row(column: "pk") key: i64,
+}
+
+/// The columns of a table or view, in their order.
+pub fn columns(table: str) -> Vec<Column> needs { sql.Db } fails { sql.Error } {
+    let found = match sql.Db.dialect() {
+        .Sqlite => sql"PRAGMA table_info(${sql.ident(table)})",
+        .Mysql => sql"""
+            SELECT column_name AS "name", data_type AS "type", is_nullable = 'NO' AS "notnull",
+                CASE WHEN extra LIKE '%auto_increment%' THEN 'auto' ELSE CAST(column_default AS CHAR) END AS "dflt_value",
+                CASE WHEN column_key = 'PRI' THEN 1 ELSE 0 END AS "pk"
+            FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = $table ORDER BY ordinal_position
+            """,
+        _ => sql"""
+            SELECT CAST(a.attname AS TEXT) AS "name", format_type(a.atttypid, NULL) AS "type", a.attnotnull AS "notnull",
+                CASE WHEN a.attidentity <> '' THEN 'identity' ELSE pg_get_expr(d.adbin, d.adrelid) END AS "dflt_value",
+                CASE WHEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY (i.indkey)) THEN 1 ELSE 0 END AS "pk"
+            FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+            WHERE c.relnamespace = CAST(current_schema() AS regnamespace) AND c.relname = $table AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum
+            """,
+    }
+    [Column { name: c.name.clone(), kind: type_of(c.kind), required: c.required, has_default: c.default.is_some(), is_key: c.key > 0 } for c in found.query_as<RawColumn>()?]
+}
+
+priv fn type_of(name: str) -> ColumnType {
+    match std.text.lower(name) {
+        "integer" | "bigint" | "int" | "smallint" | "tinyint" | "mediumint" => .Integer,
+        "blob" | "bytea" | "binary" | "varbinary" | "tinyblob" | "mediumblob" | "longblob" => .Binary,
+        _ => .Other,
+    }
+}
+
+/// The records elsewhere that a table's columns point at.
+pub fn references_of(table: str) -> Vec<Reference> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Sqlite { return sqlite_references(table)? }
+    server_references(sql"f.source = $table")?
+}
+
+/// The columns of all tables that point at `table`. One query on a server, because each takes a trip over the network.
+pub fn references_to(table: str) -> Vec<Reference> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Sqlite { return server_references(sql"f.target = $table")? }
+    let found: Vec<Reference> = []
+    for t in tables()? { for r in sqlite_references(t)? { if r.target == table { found.push(r.clone()) } } }
+    found
+}
+
+@derive(sql.Row)
+priv struct Pointer { @sql.Row(column: "from") column: str, @sql.Row(column: "table") target: str, on_delete: str }
+
+priv fn sqlite_references(table: str) -> Vec<Reference> needs { sql.Db } fails { sql.Error } {
+    let found = sql"PRAGMA foreign_key_list(${sql.ident(table)})".query_as<Pointer>()?
+    [Reference { table: table.clone(), column: p.column.clone(), target: p.target.clone(), on_delete: p.on_delete.clone() } for p in found]
+}
+
+priv fn server_references(filter: sql.Query) -> Vec<Reference> needs { sql.Db } fails { sql.Error } {
+    let all = if sql.Db.dialect() == .Mysql {
+        sql"""
+            SELECT k.table_name AS source, k.column_name AS source_column, k.referenced_table_name AS target, r.delete_rule AS delete_rule
+            FROM information_schema.key_column_usage k
+            JOIN information_schema.referential_constraints r ON r.constraint_schema = k.constraint_schema AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name
+            WHERE k.table_schema = DATABASE() AND k.referenced_table_schema = DATABASE()
+            """
+    } else {
+        sql"""
+            SELECT CAST(s.relname AS TEXT) AS source, CAST(a.attname AS TEXT) AS source_column, CAST(t.relname AS TEXT) AS target,
+                CASE k.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END AS delete_rule
+            FROM pg_constraint k JOIN pg_class s ON s.oid = k.conrelid JOIN pg_class t ON t.oid = k.confrelid
+            JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+            WHERE k.contype = 'f' AND s.relnamespace = CAST(current_schema() AS regnamespace)
+            """
+    }
+    sql"""
+        SELECT f.source AS "table", f.source_column AS "column", f.target AS "target", f.delete_rule AS "on_delete" FROM ($all) f WHERE $filter ORDER BY f.source, f.source_column
+        """.query_as<Reference>()?
+}

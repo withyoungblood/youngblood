@@ -1,0 +1,32 @@
+namespace kitchen_sink.background
+
+/// Ada's category and three items: one that has ended, one that hasn't and one that isn't featured.
+priv fn add_items() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada')".exec()?
+    let _ = sql"INSERT INTO categories(owner_id, name) VALUES(1, 'Tools')".exec()?
+    let _ = sql"INSERT INTO items(owner_id, title, description, quantity, is_featured, starts_at, ends_at, category_id) VALUES(1, 'Ended', 'x', 2, 1, 1, 60, 1), (1, 'Open', 'x', 3, 1, 1, NULL, 1), (1, 'Plain', 'x', 4, 0, 1, NULL, 1)".exec()?
+}
+
+test "adding readings covers featured items, and does no harm twice" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()), kitchen_sink.KitchenSink } {
+        add_items()?
+        for _ in 0..2 {
+            youngblood.jobs.enqueue("add_readings", AddReadings { user_id: 1 })?
+            assert youngblood.jobs.run_due()? == 1
+        }
+        assert sql"SELECT count(*) FROM readings".scalar<i64>()? == 2
+        assert sql"SELECT sum(value) FROM readings".scalar<i64>()? == 5
+        assert sql"SELECT count(*) FROM background_jobs".scalar<i64>()? == 0
+    }
+}
+
+test "items that have ended stop being featured within the hour" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()), kitchen_sink.KitchenSink } {
+        add_items()?
+        let _ = youngblood.jobs.run_due()?
+        assert sql"SELECT count(*) FROM items WHERE is_featured = 1".scalar<i64>()? == 2
+        std.sys.Clock.Test.advance(std.time.seconds(3_600))
+        assert youngblood.jobs.run_due()? == 1
+        assert sql"SELECT title FROM items WHERE is_featured = 1".scalar<str>()? == "Open"
+    }
+}

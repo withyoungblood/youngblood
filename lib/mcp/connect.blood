@@ -1,0 +1,118 @@
+/// The page where people create and revoke the access tokens that assistants use.
+namespace youngblood.mcp
+
+pub fn show_connect(plan: youngblood.Plan, viewer: youngblood.User, url: str, status: u16, message: str) -> http.Response
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    http.Response.html(status, connect_page(plan, viewer, url, youngblood.accounts.list_access_tokens(viewer.id)?, .None, message))
+}
+
+/// Shows the new token in the answer itself, because it can't be shown again.
+pub fn handle_create_token(plan: youngblood.Plan, viewer: youngblood.User, url: str, name: str) -> http.Response
+    needs { sql.Db, std.sys.Random }
+    fails { youngblood.accounts.AuthUnavailable, sql.Error }
+{
+    try {
+        let secret = youngblood.accounts.create_access_token(plan.info.id, viewer.id, name)?
+        http.Response.html(200, connect_page(plan, viewer, url, youngblood.accounts.list_access_tokens(viewer.id)?, .Some(secret), ""))
+    } catch {
+        youngblood.accounts.AccessTokenError.InvalidName => show_connect(plan, viewer, url, 422, youngblood.accounts.AccessTokenError.InvalidName.message())?,
+        _ => ?,
+    }
+}
+
+priv fn connect_page(plan: youngblood.Plan, viewer: youngblood.User, url: str, tokens: Vec<youngblood.accounts.AccessToken>, created: Option<youngblood.accounts.AccessTokenSecret>, message: str) -> html.Html {
+    let rows = html.Html.concat([token_row(t) for t in tokens])
+    let list = if tokens.is_empty() {
+        html"""
+            <p class="muted">No assistants are connected yet.</p>
+            """
+    } else {
+        html"""
+            <ul class="rows">$rows</ul>
+            """
+    }
+    let secret = match created { .Some(token) => new_token_panel(plan.info, url, token.value), .None => html"" }
+    youngblood.web.page(plan, "Connect an assistant", .Some(viewer.clone()), html"""
+        <h1>Connect an assistant</h1>
+        <p class="lead">Claude Code, Codex, Grok Build and other MCP clients can use ${plan.info.name} for you. Each one needs an access token, which lets it read and change everything you can.</p>
+        $secret
+        ${youngblood.web.notice(message)}
+        <form class="inline pair" method="post" action="/connect/tokens">
+        <label>Name<input name="name" placeholder="Claude Code on my laptop" maxlength="${youngblood.accounts.MAX_NAME_CHARS}" required></label>
+        <button>Create token</button>
+        </form>
+        <h2>Access tokens</h2>
+        $list
+        <script src="$SCRIPT_PATH" defer></script>
+        """)
+}
+
+/// The same page for an app without accounts, where a client needs no token.
+pub fn open_connect_page(plan: youngblood.Plan, url: str) -> html.Html {
+    let app = plan.info.id
+    let samples = client_samples(app.clone(), url.clone(), .None)
+    youngblood.web.page(plan, "Connect an assistant", .Some(youngblood.everyone()), html"""
+        <h1>Connect an assistant</h1>
+        <p class="lead">Claude Code, Codex, Grok Build and other MCP clients on this computer can read and change everything in ${plan.info.name}. They do not need a token, because the app has no user accounts.</p>
+        <p>To add it to an assistant, run one of these commands:</p>
+        $samples
+        <p>In other clients that support HTTP, use the address <b>$url</b>. For clients that start a program instead, use the app's own program with the word <b>mcp</b>, as in <b>build/$app mcp</b>, with the full path of the database in ${std.text.upper(app)}_DB.</p>
+        <script src="$SCRIPT_PATH" defer></script>
+        """)
+}
+
+priv fn new_token_panel(app: youngblood.AppInfo, url: str, secret: str) -> html.Html {
+    let env = std.text.upper(app.id)
+    let samples = client_samples(app.id.clone(), url.clone(), .Some(secret.clone()))
+    html"""
+        <section class="panel">
+        <h2>Your new token</h2>
+        <p>Copy it now. It cannot be shown again.</p>
+        ${sample("Token", secret)}
+        <p>To add it to an assistant, run one of these commands:</p>
+        $samples
+        <p>In other clients that support HTTP, use the address <b>$url</b> and send the token as a bearer token. For clients that start a program instead, use the app's own program with the word <b>mcp</b>, as in <b>build/${app.id} mcp</b>, with the token in ${env}_TOKEN and the full path of the database in ${env}_DB.</p>
+        </section>
+        """
+}
+
+/// One command per client. The script adds a Copy button to each sample.
+priv fn client_samples(app: str, url: str, secret: Option<str>) -> html.Html {
+    let env = std.text.upper(app)
+    let token = match secret { .Some(t) => t, .None => "" }
+    let claude = if token.is_empty() {
+        "claude mcp add --transport http $app $url"
+    } else {
+        "claude mcp add --transport http $app $url --header \"Authorization: Bearer $token\""
+    }
+    let codex = if token.is_empty() {
+        "codex mcp add $app --url $url"
+    } else {
+        "export ${env}_TOKEN='$token'\ncodex mcp add $app --url $url --bearer-token-env-var ${env}_TOKEN"
+    }
+    let grok = if token.is_empty() {
+        "grok mcp add --transport http $app $url"
+    } else {
+        "grok mcp add --transport http $app $url --header \"Authorization: Bearer $token\""
+    }
+    html"""
+        ${sample("Claude Code", claude)}
+        ${sample("Codex", codex)}
+        ${sample("Grok Build", grok)}
+        """
+}
+
+priv fn sample(title: str, content: str) -> html.Html {
+    html"""
+        <figure class="sample"><figcaption>$title</figcaption><pre tabindex="0">$content</pre></figure>
+        """
+}
+
+priv fn token_row(token: youngblood.accounts.AccessToken) -> html.Html {
+    let used = match token.last_used_at { .Some(at) => "Last used ${youngblood.web.format_when(at)}", .None => "Not used yet" }
+    html"""
+        <li><div>${token.name}<div class="muted">$used, created ${youngblood.web.format_when(token.created_at)}</div></div><form method="post" action="/connect/tokens/${token.id}/revoke"><button class="quiet" aria-label="Revoke ${token.name}">Revoke</button></form></li>
+        """
+}

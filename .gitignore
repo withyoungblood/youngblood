@@ -1,0 +1,15 @@
+# Build output
+.blood/
+*.o
+/dist/
+/build/
+
+# Local databases
+*.db
+*.db-shm
+*.db-wal
+
+.env
+.venv/
+__pycache__/
+.DS_Store

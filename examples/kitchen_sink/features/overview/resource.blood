@@ -1,0 +1,12 @@
+/// What the overview adds to the app: a menu entry, a page, an endpoint and a tool.
+namespace kitchen_sink.overview
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "overview",
+        menu: .Some(("Overview", "/overview")),
+        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+    }
+}

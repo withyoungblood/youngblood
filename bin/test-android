@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Generates Bookshelf with the tool and library in this folder, starts its server and its Android app, and uses the app on the
+running emulator like a person does. Needs the Android SDK in ANDROID_HOME, a JDK, and port 12080.
+Leaves pictures, the server's log and the phone's log in the given folder."""
+import json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+import xml.etree.ElementTree as xml
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SERVER = "http://localhost:12080/api/v1/"
+APP = "com.example.bookshelf"
+NOWHERE = "[0,0][0,0]"
+EMAIL, PASSWORD = "ada@example.com", "longpassword"
+# Blood 0.0.23 asks the system at run time which processor it has, to choose the numbers of system calls. An emulator that translates
+# ARM code can answer with the computer's own processor, so there the app gets this in place of the system's function.
+# See https://github.com/anomalyco/blood/issues/3381
+UNAME = """#include <string.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+int uname(struct utsname *system) {
+    int result = (int)syscall(SYS_uname, system);
+    if (!result) strcpy(system->machine, "aarch64");
+    return result;
+}
+"""
+
+
+class Problem(Exception):
+    pass
+
+
+def adb(*args, check=True):
+    done = subprocess.run([Path(os.environ["ANDROID_HOME"], "platform-tools", "adb"), *args], capture_output=True, timeout=90)
+    if check and done.returncode:
+        raise Problem(f"adb {' '.join(args)} failed: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+def shell(command, check=True):
+    return adb("shell", command, check=check).decode(errors="replace").strip()
+
+
+def ask(path, body=None, token="", method=None):
+    headers = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {token}"} if token else {})
+    request = urllib.request.Request(SERVER + path, json.dumps(body).encode() if body else None, headers, method=method)
+    with urllib.request.urlopen(request, timeout=20) as answer:
+        return json.load(answer)
+
+
+def nodes():
+    """What a screen reader finds, or nothing while the screen moves."""
+    text = shell("rm -f /sdcard/screen.xml; uiautomator dump /sdcard/screen.xml > /dev/null 2>&1; cat /sdcard/screen.xml", check=False)
+    try:
+        screen = list(xml.fromstring(text).iter("node"))
+    except xml.ParseError:
+        return []
+    # Android 11 takes the screen as shorter than it is here, and gives what is below that, such as the words on a tab, no place.
+    # Those get the place of the button that they are on. The current tab only says that it's selected. Parents come first.
+    for node in screen:
+        for part in node:
+            if part.get("bounds") == NOWHERE and "true" in (node.get("clickable"), node.get("selected")):
+                part.attrib.update(bounds=node.get("bounds"), clickable="true")
+    return [node for node in screen if node.get("bounds") != NOWHERE]
+
+
+def words_of(node):
+    return [text for text in (node.get("text"), node.get("content-desc")) if text]
+
+
+def find(words, screen):
+    """The last part with these words, because a tab comes after a title. Else one that has them among others, such as a row."""
+    exact = [n for n in screen if words in words_of(n)]
+    among = [n for n in screen if any(words in re.split(r", |\n", text) for text in words_of(n))]
+    return (exact or among or [None])[-1]
+
+
+def wait(words, seconds=30, scrolls=False):
+    end, misses = time.monotonic() + seconds, 0
+    while True:
+        screen = nodes()
+        if (found := find(words, screen)) is not None:
+            return found
+        if (stuck := next((t for n in screen for t in words_of(n) if t.endswith("isn't responding")), None)):
+            if "Bookshelf" in stuck:
+                raise Problem(stuck)
+            print(f"note: {stuck}")
+            touch(find("Wait", screen))
+        elif time.monotonic() > end:
+            raise Problem(f"nothing on the screen is called: {words}")
+        elif scrolls and screen and (misses := misses + 1) > 2: # it may still have been on its way
+            hide_keyboard()
+            wide, high = map(int, re.findall(r"(\d+)x(\d+)", shell("wm size"))[-1])
+            ends = [high * 6 // 10, high * 3 // 10]
+            start, stop = ends if misses % 12 < 8 else reversed(ends) # back up after a while
+            shell(f"input swipe {wide // 2} {start} {wide // 2} {stop} 400")
+
+
+def wait_until_gone(words, seconds=15):
+    end = time.monotonic() + seconds
+    while not (screen := nodes()) or find(words, screen) is not None:
+        if time.monotonic() > end:
+            raise Problem(f"this is still on the screen: {words}")
+
+
+def touch(node):
+    if node is not None:
+        left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds")))
+        shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+
+
+def tap(words, scrolls=False):
+    print(f"tap {words}", flush=True)
+    found = wait(words, scrolls=scrolls)
+    for _ in range(5): # it can still be moving, for example while the keyboard goes away
+        place, found = found.get("bounds"), wait(words, scrolls=scrolls)
+        if found.get("bounds") == place:
+            break
+    touch(found)
+
+
+def write(field, words):
+    tap(field, scrolls=True)
+    shell("input text " + shlex.quote(words.replace(" ", "%s")))
+    if field != "Password":
+        wait(words)
+
+
+def hide_keyboard():
+    if "mInputShown=true" in shell("dumpsys input_method"):
+        shell("input keyevent BACK") # closes only the keyboard while there is one
+
+
+def picture(name):
+    (out / f"{name}.png").write_bytes(adb("exec-out", "screencap", "-p"))
+
+
+def make_app(work):
+    """Returns the app's folder and the youngblood command."""
+    tool = work / "youngblood"
+    subprocess.run(["blood", "pkg", "fetch"], cwd=ROOT, check=True)
+    subprocess.run(["blood", "build", "youngblood_cli.main", "-o", tool], cwd=ROOT, check=True)
+    # Apps get the library from a Git repository, so this puts the current code in one.
+    library = work / "library"
+    library.mkdir()
+    for name in ["lib", "cli", "clients"]:
+        shutil.copytree(ROOT / name, library / name)
+    for name in ["workspace.blood", "package.lock"]:
+        shutil.copy(ROOT / name, library)
+    git = ["git", "-c", "user.name=check", "-c", "user.email=check@example.com", "-c", "commit.gpgsign=false"]
+    for args in [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "library"]]:
+        subprocess.run([*git, *args], cwd=library, check=True)
+    subprocess.run([tool, "new", "bookshelf", "--library", f"file://{library}#main"], cwd=work, check=True)
+    app = work / "bookshelf"
+    book = "title:text pages:number author:reference:optional due:time:optional read:flag rating:number:optional about:longtext:optional cover:file:optional"
+    for what in ["authentication", "scaffold author name:text", f"scaffold book {book}"]:
+        subprocess.run([tool, "generate", *what.split()], cwd=app, check=True)
+    add_views(app)
+    return app, tool
+
+
+def replace(file, old, new):
+    text = file.read_text()
+    if text.count(old) != 1:
+        raise Problem(f"{file.name} has changed. It should have this once: {old}")
+    file.write_text(text.replace(old, new))
+
+
+def add_views(app):
+    """The README's view on a book's page, and one that isn't in the Kotlin code."""
+    title = 'title: "title",\n'
+    views = [("stars", "Stars", '"rating"'), ("nowhere", "Stand-in", '"pages", "is_read"')]
+    lines = [f'youngblood.client.NativeView {{ name: "{n}", label: "{label}", columns: [{columns}] }}' for n, label, columns in views]
+    replace(app / "apps/shared/books.blood", title, f"{title}        views: [{', '.join(lines)}],\n")
+    activity = app / "apps/android/app/src/main/java/com/example/bookshelf/MainActivity.kt"
+    replace(activity, '// "stars"', '"stars"')
+    code = next(c for c in re.findall(r"```kotlin\n(.*?)```", (app / "README.md").read_text(), re.S) if "fun Stars" in c)
+    activity.with_name("Stars.kt").write_text(f"package {APP}\n\n{code}")
+
+
+def answer_as_arm(app):
+    package = app / "apps/android/package.blood"
+    old, new = "common: Link { libs", 'common: Link { c_sources: ["uname.c"], libs'
+    if old not in package.read_text():
+        raise Problem("package.blood of the Android app has changed. Correct answer_as_arm in bin/test-android")
+    package.write_text(package.read_text().replace(old, new))
+    package.with_name("uname.c").write_text(UNAME)
+
+
+def sign_up():
+    tap("Create an account") # there are none yet
+    write("Name", "Ada")
+    write("Email", EMAIL)
+    write("Password", PASSWORD)
+    hide_keyboard()
+    picture("2-sign-up")
+    tap("Create account", scrolls=True)
+    wait("Authors")
+
+
+def read_books():
+    # What someone adds elsewhere shows up by itself.
+    token = ask("sessions", {"email": EMAIL, "password": PASSWORD})["token"]
+    tap("Books")
+    wait("Nothing here yet.")
+    for name in ["Jane Austen", "George Eliot", "Mary Shelley"]:
+        ask("authors", {"name": name}, token)
+    for n, title in enumerate(["Emma", "Persuasion", "Middlemarch", "Silas Marner", "Frankenstein", "The Last Man", "Romola", "Lodore"]):
+        book = {"title": title, "pages": n * 37 + 210, "author_id": n // 2 % 3 + 1, "is_read": n % 2 == 0, "rating": 4, "about": "A novel."}
+        ask("books", book, token)
+    wait("Persuasion")
+    picture("3-list")
+    tap("Persuasion")
+    wait("Edit")
+    picture("4-details")
+    wait("★★★★", scrolls=True)
+    wait("Stand-in", scrolls=True)
+    if not any("247, No" in text for node in nodes() for text in words_of(node)):
+        raise Problem("a view that the app doesn't have should show its values")
+    picture("4-own-view")
+    ask("books/2", {"rating": 2}, token, "PATCH") # the page and the view on it follow
+    wait("★★", scrolls=True)
+    shell("input keyevent BACK")
+    wait("New")
+
+
+def add_a_book():
+    tap("Books")
+    tap("New")
+    wait("New book")
+    picture("5-new-form")
+    tap("Save")
+    wait("Enter a title.")
+    picture("6-error")
+    write("Title", "Ivanhoe")
+    write("Pages", "512")
+    hide_keyboard()
+    tap("Read", scrolls=True)
+    write("About", "A knight comes home.")
+    hide_keyboard()
+    picture("7-filled-form")
+    tap("Save")
+    wait("Ivanhoe", scrolls=True)
+    time.sleep(1)
+    if "mInputShown=true" in shell("dumpsys input_method"):
+        raise Problem("the keyboard is still there after saving")
+
+
+def choose():
+    tap("Books")
+    tap("New")
+    wait("New book")
+    hide_keyboard()
+    tap("Author", scrolls=True)
+    wait("George Eliot")
+    picture("8-choice")
+    tap("George Eliot")
+    tap("Due", scrolls=True)
+    wait("Next")
+    picture("9-date-picker")
+    tap("Next")
+    wait("OK")
+    picture("10-time-picker")
+    tap("OK")
+    wait("George Eliot", scrolls=True)
+    picture("11-chosen")
+    tap("Cancel")
+    tap("Discard changes")
+    wait("New")
+
+
+def delete_a_book():
+    tap("Books")
+    tap("Emma", scrolls=True)
+    tap("Delete", scrolls=True)
+    wait("Delete this book? This can't be undone.")
+    picture("12-delete-question")
+    tap("Delete")
+    wait("New")
+    wait_until_gone("Emma")
+
+
+def sign_out():
+    tap("Account")
+    wait(EMAIL)
+    picture("13-account")
+    tap("Sign out")
+    wait("Create an account")
+
+
+def start():
+    shell(f"am force-stop {APP}")
+    shell(f"am start -n {APP}/{APP}.MainActivity")
+
+
+def use_app():
+    """Goes on after a problem, so that one run finds them all. Without an account there is nothing to go on with."""
+    wait("Create an account", 90)
+    picture("1-sign-in")
+    sign_up()
+    failed = []
+    for step in [read_books, add_a_book, choose, delete_a_book, sign_out]:
+        try:
+            step()
+        except Problem as problem:
+            failed.append(step.__name__)
+            report(f"{step.__name__}: {problem}", f"failed-{step.__name__}")
+            start()
+            wait("Account", 60)
+    if failed:
+        raise Problem("these failed: " + ", ".join(failed))
+
+
+def main():
+    subprocess.run(["blood", "--version"], check=True)
+    if adb("get-state", check=False).strip() != b"device":
+        raise Problem("start one emulator, or connect one phone with USB debugging")
+    try:
+        urllib.request.urlopen("http://localhost:12080", timeout=5)
+        raise Problem("port 12080 is in use. Stop the server that uses it")
+    except urllib.error.HTTPError:
+        raise Problem("port 12080 is in use. Stop the server that uses it")
+    except urllib.error.URLError:
+        pass
+    os.environ["BLOOD_PKG_ALLOW_LOCAL"] = "1"
+    server = None
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work, open(out / "server.log", "wb") as log:
+        try:
+            app, tool = make_app(Path(work))
+            if shell("getprop ro.product.cpu.abi") == "x86_64":
+                answer_as_arm(app)
+            shell("logcat -b all -c", check=False)
+            shell(f"pm uninstall {APP}", check=False) # and with it the last session
+            subprocess.run([app / "apps/android/run"], check=True)
+            # After the app, because building both beside an emulator takes more memory than a small computer has. It is in a group
+            # of its own, because the tool starts the app's server as another process.
+            server = subprocess.Popen([tool, "serve"], cwd=app, stdout=log, stderr=log, start_new_session=True)
+            for _ in range(300):
+                try:
+                    ask("app")
+                    break
+                except OSError:
+                    if server.poll() is not None:
+                        raise Problem("the server stopped. See server.log")
+                    time.sleep(1)
+            else:
+                raise Problem("the server didn't start in 5 minutes. See server.log")
+            start() # again, because it started before the server
+            use_app()
+        finally:
+            if server:
+                try:
+                    os.killpg(server.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+    if APP in shell("logcat -b crash -d", check=False):
+        raise Problem("the app crashed on the way")
+
+
+def report(problem, name="failed"):
+    print(f"error: {problem}", file=sys.stderr)
+    log = shell("logcat -d -v threadtime", check=False)
+    (out / f"{name}.txt").write_text(log)
+    picture(name)
+    print("\nOn the screen:", *(text for n in nodes() for text in words_of(n)), sep="\n  ", file=sys.stderr)
+    telling = [line for line in log.split("\n") if re.search(r"E AndroidRuntime|DEBUG  |Youngblood|bookshelf|CRASH", line)]
+    crash = shell("logcat -b crash -d", check=False).split("\n")[:60]
+    print("\nFrom the log:", *crash, "...", *telling[-20:], sep="\n  ", file=sys.stderr)
+
+
+if __name__ == "__main__": # bin/test-checklist-android uses the functions above
+    if len(sys.argv) != 2:
+        sys.exit("usage: bin/test-android OUTPUT-FOLDER")
+    if "ANDROID_HOME" not in os.environ:
+        sys.exit("error: ANDROID_HOME must be the folder of the Android SDK")
+    out = Path(sys.argv[1]).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        main()
+        print("The app works. The pictures are in", out)
+    except (Problem, subprocess.SubprocessError, OSError) as problem:
+        try:
+            report(problem)
+        except (Problem, subprocess.SubprocessError, OSError) as another:
+            print(f"error: the phone's state could not be saved: {another}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,55 @@
+/// What the server tells about changes, and what the app makes of it.
+namespace youngblood.client
+
+/// What is heard from this answer, and whether to listen again.
+priv fn heard(status: u16, body: str, most: u64) -> (Vec<News>, bool) {
+    let news: Vec<News> = []
+    let goes_on = false
+    // Reads three bytes at a time, because an event can arrive in parts.
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(3)) } {
+        http.ClientStubCtrl.on_get("/api/v1/changes", status, body)
+        goes_on = listen(SERVER, "abc", { n => news.push(n.clone()); news.len() < most })
+        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Bearer abc")
+    }
+    (news, goes_on)
+}
+
+test "news arrives in parts, and anything unknown is left out" {
+    let stream = "retry: 3000\n\nevent: ready\ndata: {}\n\n: still here\n\nevent: weather\ndata: {}\n\nevent: changed\ndata: {\"resource\":\"books\",\"new\":1}\n\nevent: changed\ndata: ?\n\n"
+    let everything: Vec<News> = [.Ready, .Changed { resource: "books" }]
+    assert heard(200, stream, 9) == (everything, true)
+    assert heard(200, stream, 1) == ([News.Ready], false)
+}
+
+test "listening stops when the session has ended, and goes on after any other failure" {
+    assert heard(200, "event: signed_out\ndata: {}\n\nevent: ready\ndata: {}\n\n", 9) == ([News.SignedOut], false)
+    assert heard(401, "{}", 9) == ([News.SignedOut], false)
+    let nothing: Vec<News> = []
+    assert heard(429, "{}", 9) == (nothing.clone(), true)
+    provide { http.Client.Stub(.empty()) } { assert listen(SERVER, "abc", { _ => true }) } // no answer at all
+}
+
+priv fn news(token: str, what: News) -> Msg { .Heard { token: token.clone(), news: what.clone() } }
+
+test "the page loads again when something on it changes, and keeps the selection and the form" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .Select(2))
+        send(mut s, .Edit)
+        send(mut s, .FieldChanged { field: 0, change: typed("Emma, again") })
+        for on_page in [News.Ready, .Changed { resource: "books" }, .Changed { resource: "authors" }] {
+            send(mut s, news("abc", on_page))
+            assert s.outbox.len() == 1 && s.outbox[0].request is .List { .. }
+            settle(mut s)
+        }
+        assert s.selected == .Some(2) && s.form is .Some(form) && form.is_changed(s.zone)
+
+        send(mut s, news("abc", .Changed { resource: "loans" }))
+        send(mut s, news("another session's", .Ready))
+        send(mut s, news("another session's", .SignedOut))
+        assert s.outbox.is_empty() && s.session is .Some(_)
+
+        send(mut s, news("abc", .SignedOut))
+        assert s.session is .None && s.notice == Failure.SignedOut.message() && s.form is .Some(_)
+    }
+}

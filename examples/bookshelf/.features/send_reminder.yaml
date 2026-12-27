@@ -1,0 +1,15 @@
+feature_name: send_reminder
+purpose: "The background job send reminder."
+
+entry_points:
+  - background/send_reminder.blood
+
+apps:
+  - bookshelf
+
+user_flow:
+  primary: "youngblood.jobs.enqueue → the server takes it from the queue → App.run_job in app.blood → send_reminder()"
+  error: "It fails → tried again with growing waits → marked as failed at /admin"
+
+related_features:
+  - bookshelf (lists the job and calls it from App.run_job in app.blood)

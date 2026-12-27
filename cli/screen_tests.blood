@@ -1,0 +1,26 @@
+namespace youngblood_cli
+
+priv layer Colorful: Screen {
+    fn columns(_to: Output) -> u64 { 80 }
+    fn has_colors() -> bool { true }
+}
+
+priv layer Colorless: Screen {
+    fn columns(_to: Output) -> u64 { 80 }
+    fn has_colors() -> bool { false }
+}
+
+test "a terminal gets symbols, with colors if the person wants them, and anything else only the words" {
+    provide { Colorful } { assert marked("✓", GREEN, "Done", .Out) == "\x1b[32m✓\x1b[0m Done" }
+    provide { Colorless } { assert marked("✓", GREEN, "Done", .Out) == "✓ Done" }
+    provide { Screen.Plain } {
+        assert marked("✓", GREEN, "Done", .Out) == "Done"
+        assert paint("create", GREEN, .Out) == "create"
+    }
+}
+
+test "the spinner's line fits the terminal, and says how long it takes" {
+    assert spinner_text("Checking the app", 1, 80) == "Checking the app"
+    assert spinner_text("Checking the app", 12, 80) == "Checking the app  12 s"
+    for columns in [0u64, 3, 10, 20] { assert spinner_text("Checking the app", 12, columns).len() <= std.num.max(columns, 6) }
+}

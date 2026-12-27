@@ -1,0 +1,25 @@
+/// The phone's time zone, and Android's dialogs for choosing a time. `Times.java` does the work.
+namespace youngblood.android
+
+/// `MAX_CHANGES` in Times.java, at 16 bytes each.
+priv const ZONE_BYTES: u64 = 8192
+
+pub extern service PhoneTimes {
+    /// Copies pairs of a moment and the offset from then on to `out`, and returns their length in bytes.
+    fn zone(mut out: [u8]) -> u64 = "youngblood_time_zone"
+    /// Shows the dialogs. The answer comes later, as the event `PICKED`.
+    fn pick(handle: u64, seconds: i64, is_empty: bool, can_clear: bool) = "youngblood_time_pick"
+}
+
+priv fn phone_zone() -> youngblood.client.Zone needs { PhoneTimes } {
+    let bytes = std.Vec.filled<u8>(ZONE_BYTES, 0)
+    let length = PhoneTimes.zone(mut bytes)
+    zone_of(bytes[0..length])
+}
+
+priv fn zone_of(bytes: [u8]) -> youngblood.client.Zone {
+    youngblood.client.Zone { changes: [
+        youngblood.client.ZoneChange { from_seconds: std.bytes.load_i64_le(bytes, i * 16), offset: std.bytes.load_i64_le(bytes, i * 16 + 8) }
+        for i in 0..bytes.len() / 16
+    ] }
+}

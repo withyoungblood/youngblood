@@ -1,0 +1,85 @@
+/// `youngblood doctor`, which looks at this computer and the app in the current folder, and says what is wrong.
+///
+/// It only looks. No check may write a file, start the app or change a setting. A text must never have a password in it, or an
+/// address of a database that can hold one.
+namespace youngblood_cli
+
+/// How long a program may take to answer. Docker can wait for minutes when it isn't well.
+priv const ANSWER_TIMEOUT_NS: u64 = 10_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Health {
+    Good,
+    /// Something that is needed here doesn't work.
+    Broken,
+    /// Something is missing that this app can do without.
+    Optional,
+}
+
+/// One line of the answer. `fix` is what to type, in one or more lines, or empty.
+@derive(Eq, Show)
+pub struct Finding { pub health: Health, pub text: str, pub fix: str = "" }
+
+priv fn good(text: str) -> Finding { Finding { health: .Good, text: text.clone() } }
+
+/// Something that doesn't work. It is only a failure if it `is_needed`.
+priv fn bad(is_needed: bool, text: str, fix: str) -> Finding {
+    Finding { health: if is_needed { .Broken } else { .Optional }, text: text.clone(), fix: fix.clone() }
+}
+
+priv fn doctor() -> u8
+    needs {
+        Screen, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks,
+    }
+    fails { Problem }
+{
+    let groups: Vec<(str, Vec<Finding>)> = [("Tools", check_tools())]
+    if is_app_folder() {
+        groups.push(("Database", check_database()))
+        groups.push(("App", check_app()))
+        groups.push(("Deploy", check_deploy()?))
+    }
+    let failed: u64 = 0
+    for (title, findings) in groups {
+        say(title)
+        for f in findings {
+            show_finding(f)
+            if f.health == .Broken { failed += 1 }
+        }
+        say("")
+    }
+    if !is_app_folder() { say("There is no app in this folder, so only the tools were checked.") }
+    if failed == 0 { say_done("Everything that is needed works."); return 0 }
+    say(marked("✗", RED, if failed == 1 { "1 problem to correct." } else { "$failed problems to correct." }, .Out))
+    1
+}
+
+priv fn is_app_folder() -> bool needs { std.sys.Fs } { (std.sys.Fs.exists(APP) ?? false) && (std.sys.Fs.exists("package.blood") ?? false) }
+
+/// A terminal gets a symbol, and a script or an agent gets a word.
+priv fn show_finding(f: Finding) needs { Screen, std.sys.Stdio } {
+    let (symbol, color, word) = match f.health {
+        .Good => ("✓", GREEN, "ok"), .Broken => ("✗", RED, "failed"), .Optional => ("○", BLUE, "optional"),
+    }
+    if is_live(.Out) {
+        say("  ${marked(symbol, color, f.text, .Out)}${if f.health == .Optional { " (optional)" } else { "" }}")
+    } else { say("  $word: ${f.text}") }
+    if !f.fix.is_empty() { for row in f.fix.split("\n") { say("      $row") } }
+}
+
+/// What a program prints, or `.None` if it fails, isn't installed or takes too long.
+priv fn quick_answer(program: str, args: Vec<str>) -> Option<str> needs { Screen, std.sys.Process, std.sys.Stdio } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.timeout_ns = ANSWER_TIMEOUT_NS
+    let done = watch(command, "Checking $program", .Out) ?? return .None
+    if status_of(done.status) == 0 { .Some(done.stdout.trim()) } else { .None }
+}
+
+/// For a command that goes on only if nothing is broken.
+pub fn require(findings: Vec<Finding>) fails { Problem } {
+    for f in findings {
+        if f.health == .Broken { fail problem(if f.fix.is_empty() { f.text.clone() } else { "${f.text} To correct this:\n\n  ${f.fix.replace("\n", "\n  ")}" }) }
+    }
+}

@@ -1,0 +1,46 @@
+/// Email. `send` puts a message in the job queue, so that nobody waits for a mail server, and a message that couldn't
+/// be delivered is tried again. A job then hands it to the `Mailer`.
+///
+/// To deliver in another way, such as through a mail provider's API, write another layer for `Mailer` and provide it
+/// in the app's main.blood instead of `FromSettings`.
+namespace youngblood.mail
+
+pub service Mailer {
+    fn deliver(email: Email) fails { Undelivered }
+}
+
+/// A message in plain text.
+@derive(std.Json)
+pub struct Email { pub to: str, pub subject: str, pub text: str }
+
+/// `is_final` means that trying again wouldn't help.
+@derive(Eq, Show)
+pub struct Undelivered { pub reason: str, pub is_final: bool }
+
+/// The name of the job that delivers a message.
+pub const JOB: str = "youngblood.email"
+priv const MAX_SUBJECT_CHARS: u64 = 200
+
+/// Sends a message soon. In a transaction, it is only sent if that is committed.
+pub fn send(email: Email) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if !is_address(email.to) { fail youngblood.invalid("Mail can't be sent to that address.") }
+    if email.subject.trim().is_empty() || std.text.char_count(email.subject) > MAX_SUBJECT_CHARS || has_control(email.subject) {
+        fail youngblood.invalid("A message needs a subject on one line, with up to $MAX_SUBJECT_CHARS characters.")
+    }
+    youngblood.jobs.enqueue(JOB, email)?
+}
+
+/// Whether mail servers accept this address. It goes into their commands, so anything unusual is refused.
+pub fn is_address(address: str) -> bool {
+    let parts = address.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || address.len() > youngblood.limits.MAX_EMAIL_BYTES { return false }
+    for b in std.bytes.of_str(address) {
+        if b <= 32 || b >= 127 { return false }
+    }
+    !["<", ">", "(", ")", "[", "]", ",", ";", ":", "\\", "\""].any({ c => address.contains(c) })
+}
+
+priv fn has_control(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 32 || b == 127 { return true } }
+    false
+}

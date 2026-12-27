@@ -1,0 +1,22 @@
+/// What categories add to the app: a menu entry, pages, JSON endpoints, MCP tools and an admin table.
+namespace kitchen_sink.categories
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "categories",
+        menu: .Some(("Categories", "/categories")),
+        visitors_can_read: ANYONE_CAN_READ,
+        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+        // Open pages and apps hear when a person's categories change.
+        live: [youngblood.live.Watched { table: "categories", everyone: ANYONE_CAN_READ }],
+        // The admin finds the other columns by itself.
+        admin: [youngblood.admin.Table {
+            table: "categories", singular: "category", plural: "categories", title: "name",
+            fields: [
+                youngblood.admin.Field { column: "name", max_chars: MAX_CHARS },
+            ],
+        }],
+    }
+}

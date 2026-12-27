@@ -1,0 +1,43 @@
+/// The stdio transport, with captured input and output.
+namespace youngblood.mcp
+
+priv const HELLO: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+priv const READY: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+priv const CREATE: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_note","arguments":{"title":"Engine"}}}"#
+
+test "a stdio client's calls run as the token's user" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let plan = youngblood.Plan.load()?
+        let ada = youngblood.accounts.create_user("ada@example.com", "Ada")?.id
+        let token = youngblood.accounts.create_access_token("notes", ada, "Laptop")?.value
+        std.sys.Stdio.Capture.feed_text("$HELLO\n$READY\n$CREATE\n")
+        serve_stdio(plan, token)?
+        assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.lines().len() == 2
+    }
+}
+
+test "a stdio client gets an answer when its token is revoked or the database fails" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let plan = youngblood.Plan.load()?
+        std.sys.Stdio.Capture.feed_text("$HELLO\n$READY\n$CREATE\n")
+        serve_stdio(plan, "revoked")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("was revoked")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("account is disabled")
+
+        sql.exec_script("ALTER TABLE access_tokens RENAME TO gone")?
+        std.sys.Stdio.Capture.feed_text("$HELLO\n$READY\n$CREATE\n")
+        serve_stdio(plan, "revoked")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("couldn't use its database")
+        assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 0
+    }
+}
+
+test "a stdio client needs no token in an app without accounts" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.MemoryWith(migrations: youngblood.web.open_migrations()), youngblood.web.OpenNotes(false) } {
+        let _ = sql"INSERT INTO open_notes(title) VALUES('Engine')".exec()?
+        std.sys.Stdio.Capture.feed_text("$HELLO\n$READY\n${CREATE.replace("create_note", "list_notes")}\n")
+        serve_stdio(youngblood.Plan.load()?, "")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Engine")
+    }
+}

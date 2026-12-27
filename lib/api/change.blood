@@ -1,0 +1,47 @@
+/// A field in an update that can be left out, emptied or given a new value.
+namespace youngblood.api
+
+/// Use it for a field that may have no value, as in `pub due_at: youngblood.api.Change<i64> = .Keep`. With an
+/// `Option`, leaving the field out and sending null would look the same.
+@derive(Eq, Show)
+pub enum Change<T> {
+    /// The field was left out.
+    Keep,
+    /// The field was null.
+    Clear,
+    Set { value: T },
+}
+
+/// The value to store, where `old` is what the record has now.
+pub fn Change.applied_to<T>(move change: Change<T>, move old: Option<T>) -> Option<T> {
+    match move change {
+        .Keep => old,
+        .Clear => .None,
+        .Set { value } => .Some(value),
+    }
+}
+
+impl<T: std.Json> std.Json for Change<T> {
+    fn to_json(x: Change<T>, mut out: [u8], mut at: u64) {
+        match x {
+            .Set { value } => std.Json.to_json(value, mut out, mut at),
+            _ => std.json.put(mut out, mut at, "null"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Change<T> fails { std.json.Bad } { change_of(std.Json.from_json<Option<T>>(bytes, mut at)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Change<T> fails { std.json.Bad } {
+        change_of(std.Json.from_json_at<Option<T>>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Change<T> fails { std.json.Bad } { .Keep }
+}
+
+priv fn change_of<T>(move sent: Option<T>) -> Change<T> {
+    match move sent {
+        .Some(value) => .Set { value },
+        .None => .Clear,
+    }
+}
+
+impl<T: Schema> Schema for Change<T> {
+    fn describe(mut parts: Components) -> std.json.Value { Schema.describe<Option<T>>(mut parts) }
+}

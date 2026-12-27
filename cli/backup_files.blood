@@ -1,0 +1,141 @@
+/// The part of the backup about uploaded files. Litestream only copies the database, so rclone copies the folder with the files.
+///
+/// A file never changes, because its name is a new random key. So a file is only copied once, and its size says if it is whole.
+namespace youngblood_cli
+
+priv const RCLONE_VERSION: str = "1.76.1"
+/// From SHA256SUMS of that release.
+priv const RCLONE_SHA256_AMD64: str = "4518e2fe43af85d241153f03e85e0fc16f52d89c07425fc500cfa23b8b59d108"
+priv const RCLONE_SHA256_ARM64: str = "9265560cfed1f2aad3f1db645cc807df1d635e7d0db276343f1f5d3dd94b9163"
+
+pub fn has_rclone(dockerfile: str) -> bool { dockerfile.contains("ARG RCLONE_VERSION=") }
+
+/// A Dockerfile that has Litestream, with rclone and the script that starts the app and copies its files. `.None` if someone changed
+/// the lines that this goes next to.
+pub fn with_rclone(dockerfile: str, app: str) -> Option<str> {
+    if has_rclone(dockerfile) { return .Some(dockerfile.clone()) }
+    let folder = "WORKDIR /app\n"
+    let program = "COPY --from=build /out/litestream /usr/local/bin/\n"
+    let start = "\"-exec\", \"$app\"]"
+    for part in [folder.clone(), program.clone(), start.clone()] { if dockerfile.split(part).len() != 2 { return .None } }
+    let values: Vec<(str, str)> = [
+        ("app", app.clone()), ("APP", std.text.upper(app)), ("version", RCLONE_VERSION.clone()),
+        ("amd64", RCLONE_SHA256_AMD64.clone()), ("arm64", RCLONE_SHA256_ARM64.clone()),
+    ]
+    .Some(dockerfile
+        .replace(folder, "${fill(GET_RCLONE, values)}$folder")
+        .replace(program, "$program${fill(COPY_RCLONE, values)}")
+        .replace(start, "\"-exec\", \"with-files $app\"]"))
+}
+
+/// A Dockerfile from an older version of this tool, with the rclone version that this one was tested with.
+pub fn with_rclone_version(dockerfile: str) -> str {
+    let made: Vec<str> = []
+    for row in dockerfile.split("\n") {
+        made.push(
+            if row.starts_with("ARG RCLONE_VERSION=") { "ARG RCLONE_VERSION=$RCLONE_VERSION" } else
+            if row.starts_with("ARG RCLONE_SHA256_AMD64=") { "ARG RCLONE_SHA256_AMD64=$RCLONE_SHA256_AMD64" } else
+            if row.starts_with("ARG RCLONE_SHA256_ARM64=") { "ARG RCLONE_SHA256_ARM64=$RCLONE_SHA256_ARM64" } else { row.clone() }
+        )
+    }
+    std.text.join(made, "\n")
+}
+
+priv const GET_RCLONE: str = r#"# rclone copies the uploaded files to the backup.
+ARG RCLONE_VERSION=<<version>>
+ARG RCLONE_SHA256_AMD64=<<amd64>>
+ARG RCLONE_SHA256_ARM64=<<arm64>>
+RUN case "$TARGETARCH" in amd64) sum=$RCLONE_SHA256_AMD64 ;; arm64) sum=$RCLONE_SHA256_ARM64 ;; esac; \
+    curl -fsSL --retry 3 "https://github.com/rclone/rclone/releases/download/v$RCLONE_VERSION/rclone-v$RCLONE_VERSION-linux-$TARGETARCH.deb" -o /tmp/rclone.deb && \
+    echo "$sum  /tmp/rclone.deb" | sha256sum -c - && \
+    dpkg-deb -x /tmp/rclone.deb /tmp/rclone && mkdir -p /out && cp /tmp/rclone/usr/bin/rclone /out/
+
+"#
+
+// Litestream stops when this script does, and then copies the last changes of the database.
+priv const COPY_RCLONE: str = r#"COPY --from=build /out/rclone /usr/local/bin/
+COPY --chmod=755 <<"END" /usr/local/bin/with-files
+#!/bin/sh
+# with-files APP: starts the app, and copies its uploaded files to the backup.
+# with-files --get-deleted: gets the files back that the app deleted in the last 30 days. The app deletes those without a record again.
+files=${<<APP>>_FILES:-$<<APP>>_DB-files}
+backup=backup:$<<APP>>_BACKUP_BUCKET/$<<APP>>_BACKUP_PATH
+export RCLONE_CONFIG=/dev/null RCLONE_CONFIG_BACKUP_TYPE=s3 RCLONE_CONFIG_BACKUP_NO_CHECK_BUCKET=true
+export RCLONE_CONFIG_BACKUP_ACCESS_KEY_ID=$LITESTREAM_ACCESS_KEY_ID RCLONE_CONFIG_BACKUP_SECRET_ACCESS_KEY=$LITESTREAM_SECRET_ACCESS_KEY
+export RCLONE_CONFIG_BACKUP_REGION=$<<APP>>_BACKUP_REGION RCLONE_CONFIG_BACKUP_ENDPOINT=$<<APP>>_BACKUP_ENDPOINT
+case $<<APP>>_BACKUP_ENDPOINT in
+  "") RCLONE_CONFIG_BACKUP_PROVIDER=AWS ;;
+  *.r2.cloudflarestorage.com) RCLONE_CONFIG_BACKUP_PROVIDER=Cloudflare ;;
+  *) RCLONE_CONFIG_BACKUP_PROVIDER=Other ;;
+esac
+export RCLONE_CONFIG_BACKUP_PROVIDER
+umask 077
+
+# Gets a folder of the backup. Exit status 3 says that the backup has no such folder.
+get() {
+  rclone copy "$backup/$1/" "$2" --size-only --contimeout 10s --retries 2 --low-level-retries 3
+  got=$?
+  [ $got = 0 ] || [ $got = 3 ]
+}
+
+# The files come into another folder first. If this stops halfway, the next start goes on with it, and never takes it for all files.
+if [ ! -d "$files" ]; then
+  if ! get files "$files.new"; then
+    echo "error: cannot get the uploaded files from the backup, so the app does not start. The backup did not change." >&2
+    exit 1
+  fi
+  mkdir -p "$files.new" && mv "$files.new" "$files" || exit 1
+fi
+
+if [ "$1" = --get-deleted ]; then get files-deleted "$files"; exit; fi
+
+copied=
+state() { ls -lnA "$files" | cksum; }
+
+# Only asks the bucket if a file was added or deleted. A deleted file is kept in another folder of the backup. Without any files,
+# it does nothing, so that a folder that got lost cannot empty the backup.
+copy() {
+  now=$(state)
+  if [ "$now" = "$copied" ] || [ -z "$(ls -A "$files")" ]; then return; fi
+  "$@" rclone sync "$files" "$backup/files/" --backup-dir "$backup/files-deleted/" --size-only --contimeout 5s --retries 1 --low-level-retries 3 --log-file /tmp/with-files.log &
+  job=$!
+  if wait $job; then
+    copied=$now
+    echo "$now" > /tmp/with-files.copied
+  else
+    why=$(tail -n 1 /tmp/with-files.log)
+    echo "warning: cannot copy the uploaded files to the backup. ${why:-The bucket did not answer in time.}" >&2
+  fi
+  : > /tmp/with-files.log
+}
+
+# The time of a file in files-deleted is the time that it was deleted.
+clean() { rclone delete "$backup/files-deleted/" --min-age 30d --use-server-modtime > /dev/null 2>&1 & job=$!; wait $job; }
+
+keep_copying() {
+  trap 'kill $job 2> /dev/null; exit' TERM
+  rounds=0
+  while true; do
+    copy
+    if [ $((rounds % 1440)) = 0 ]; then clean; fi
+    rounds=$((rounds + 1))
+    sleep 60 & job=$!
+    wait $job
+  done
+}
+
+"$1" & app=$!
+trap 'kill -TERM $app 2> /dev/null' TERM INT
+rm -f /tmp/with-files.copied
+keep_copying & copying=$!
+wait $app; status=$?
+# A signal ends the first wait before the app has stopped.
+while kill -0 $app 2> /dev/null; do wait $app; status=$?; done
+trap '' TERM INT
+kill $copying 2> /dev/null; wait $copying 2> /dev/null
+copied=$(cat /tmp/with-files.copied 2> /dev/null)
+# The container has 30 seconds to stop, and Litestream needs some of them.
+copy timeout 8
+exit $status
+END
+"#

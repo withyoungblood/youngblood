@@ -1,0 +1,168 @@
+/// Notes which people's records changed, so that their open clients can be told.
+///
+/// Triggers write the notes, so every change counts: from a page, the API, an assistant, the admin, or another
+/// process that uses the same database. A note says what kind of record changed and who can read it, never what
+/// is in it.
+namespace youngblood.live
+
+/// A table to watch. `owner` is the column with the id of the user who can read a record. With `everyone`, all who use the
+/// app can read every record, and the column doesn't matter.
+pub struct Watched { pub table: str, pub owner: str = "owner_id", pub everyone: bool = false }
+
+/// A kind of record that changed, for one of the people who can read it, or for all with `youngblood.EVERYONE`.
+@derive(sql.Row, Eq, Show)
+pub struct Change { pub user_id: i64, pub resource: str }
+
+@derive(sql.Row, Eq)
+priv struct Trigger { name: str, sql: str }
+
+priv const TRIGGER_PREFIX: str = "youngblood_live_"
+/// Between the two statements that make a trigger in Postgres.
+priv const NEXT_STATEMENT: str = ";\n"
+/// How long a note is kept after it was sent, for any other server that uses the same database.
+priv const KEEP_SECONDS: i64 = 60
+
+/// A migration that stopped the app from starting. What it had done is undone, and the ones before it stay.
+pub struct BadMigration { pub message: str }
+
+/// Applies the app's migrations. Returns how many were new. SQLite refuses to rename or drop a column while the
+/// database has a trigger, so ours are removed first if there is something to apply. `watch` puts them back.
+///
+/// If one fails, SQLite and Postgres undo all of it. MySQL can't, so there its first statements may stay.
+pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error, BadMigration } {
+    if youngblood.db.pending(migrations)? > 0 { for t in current_triggers()? { drop_trigger(t)? } }
+    let applied: u64 = 0
+    // One more each time, because the error doesn't say which one it is about.
+    for i in 0..migrations.len() {
+        if i + 1 < migrations.len() && youngblood.db.pending(migrations.slice(0, i + 1))? == 0 { continue }
+        try { applied += youngblood.db.migrate(migrations.slice(0, i + 1))? } catch { e => fail about(migrations, migrations[i].name, e, sql.Db.dialect() == .Mysql)? }
+    }
+    applied
+}
+
+/// What to tell the developer about a migration that failed. Other errors, such as a database in use, are not about the migration.
+priv fn about(migrations: Vec<sql.Migration>, name: str, error: sql.Error, can_be_partial: bool) -> BadMigration fails { sql.Error } {
+    let so = if can_be_partial { ". MySQL cannot undo changes to tables, so statements before the mistake can still have an effect" } else { " and changed nothing" }
+    match error {
+        .MigrationMismatch { version } => {
+            let changed = name.clone()
+            for m in migrations { if m.version == version { changed = m.name.clone() } }
+            BadMigration { message: "the migration $changed already ran, but its SQL is different now. Put back the old SQL. For the new SQL, run youngblood generate migration NAME." }
+        }
+        .Syntax { .. } | .NotFound => BadMigration { message: "the migration $name did not run$so. Its SQL has a mistake, or uses a table or column that does not exist." },
+        .UniqueViolation | .ForeignKeyViolation | .Constraint => BadMigration { message: "the migration $name did not run$so. Records in the database break one of its rules, such as NOT NULL or UNIQUE." },
+        .Usage => BadMigration { message: "the migration $name cannot run. Its version must be higher than all versions before it. Its SQL must not be empty, or have BEGIN or COMMIT." },
+        e => fail e,
+    }
+}
+
+/// `sql` is empty on a server. The name says enough there, because it has a hash of what the trigger does.
+priv fn current_triggers() -> Vec<Trigger> needs { sql.Db } fails { sql.Error } {
+    let pattern = "$TRIGGER_PREFIX%"
+    match sql.Db.dialect() {
+        .Sqlite => sql"SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE $pattern ORDER BY name",
+        .Mysql => sql"SELECT trigger_name AS \"name\", '' AS \"sql\" FROM information_schema.triggers WHERE trigger_schema = DATABASE() AND trigger_name LIKE $pattern ORDER BY trigger_name",
+        _ => sql"SELECT CAST(t.tgname AS TEXT) AS name, '' AS sql FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = CAST(current_schema() AS regnamespace) AND CAST(t.tgname AS TEXT) LIKE $pattern ORDER BY 1",
+    }.query_as<Trigger>()?
+}
+
+priv fn drop_trigger(t: Trigger) needs { sql.Db } fails { sql.Error } {
+    // In Postgres each trigger has a function of the same name, and goes with it.
+    let _ = (if sql.Db.dialect() == .Postgres { sql"DROP FUNCTION ${sql.ident(t.name)}() CASCADE" } else { sql"DROP TRIGGER ${sql.ident(t.name)}" }).exec()?
+}
+
+priv fn create_trigger(t: Trigger) needs { sql.Db } fails { sql.Error } {
+    // One at a time, because a script can't run inside a transaction.
+    for statement in t.sql.split(NEXT_STATEMENT) { let _ = sql.exec(statement, [])? }
+}
+
+/// Makes the database's triggers match the resources. They follow from the code, so they aren't migrations, and
+/// a table that a migration rebuilt gets its triggers back here.
+pub fn watch(resources: Vec<youngblood.Resource>) needs { sql.Db } fails { sql.Error } {
+    // A trigger that writes to a missing table would make every save fail, so stop here if there is none.
+    let _ = last_change()?
+    let wanted: Vec<Trigger> = []
+    for r in resources {
+        for w in r.live { for t in triggers(r.name, w, sql.Db.dialect())? { wanted.push(t.clone()) } }
+    }
+    wanted.sort_by({ (a: Trigger, b: Trigger) -> Ordering => a.name.cmp(b.name) })
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let current = current_triggers()?
+            let is_same = if sql.Db.dialect() == .Sqlite { current == wanted } else { [t.name.clone() for t in current] == [t.name.clone() for t in wanted] }
+            if !is_same {
+                for t in current { drop_trigger(t)? }
+                for t in wanted { create_trigger(t)? }
+            }
+        }
+    })?
+}
+
+/// The names come from the app's code, never from a request, and have to be plain ones.
+priv fn triggers(resource: str, w: Watched, dialect: sql.Dialect) -> Vec<Trigger> fails { sql.Error } {
+    sql.validate_ident(resource)?
+    sql.validate_ident(w.table)?
+    sql.validate_ident(w.owner)?
+    // An update can move the record to someone else, and then both have to hear about it.
+    let events = [
+        ("insert", notes(resource, w, "NEW")),
+        ("update", "${notes(resource, w, "OLD")}${notes(resource, w, "NEW")}"),
+        ("delete", notes(resource, w, "OLD")),
+    ]
+    [trigger(w.table, e.0, e.1, dialect) for e in events]
+}
+
+priv fn trigger(table: str, event: str, body: str, dialect: sql.Dialect) -> Trigger {
+    let when = "AFTER ${std.text.upper(event)} ON $table"
+    if dialect == .Sqlite {
+        let name = "$TRIGGER_PREFIX${table}_$event"
+        return Trigger { name, sql: "CREATE TRIGGER $name $when BEGIN$body END" }
+    }
+    // Short, because a server only takes names of up to 63 characters.
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$when $body")))
+    let name = "$TRIGGER_PREFIX${hash[0..16]}"
+    if dialect == .Mysql { return Trigger { name, sql: "CREATE TRIGGER $name $when FOR EACH ROW BEGIN$body END" } }
+    let function = "CREATE FUNCTION $name() RETURNS trigger LANGUAGE plpgsql AS '${"BEGIN$body RETURN NULL; END".replace("'", "''")}'"
+    Trigger { name, sql: "$function${NEXT_STATEMENT}CREATE TRIGGER $name $when FOR EACH ROW EXECUTE FUNCTION $name()" }
+}
+
+/// The statements that note a change for everyone who can read `row`, which is `OLD` or `NEW`. Someone may get two
+/// notes, which count once when they are sent.
+priv fn notes(resource: str, w: Watched, row: str) -> str {
+    if w.everyone { return " INSERT INTO record_changes(user_id, resource) VALUES(${youngblood.EVERYONE}, '$resource');" }
+    " INSERT INTO record_changes(user_id, resource) SELECT $row.${w.owner}, '$resource' WHERE $row.${w.owner} IS NOT NULL;"
+}
+
+/// The newest note's number, or 0 if there are none.
+pub fn last_change() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(id), 0) FROM record_changes".scalar<i64>()?
+}
+
+/// What changed after note `from`, up to and including `to`, and in the notes `late`. Many changes of one kind count once.
+pub fn changes_between(from: i64, to: i64, late: Vec<i64> = []) -> Vec<Change> needs { sql.Db } fails { sql.Error } {
+    let also = if late.is_empty() { sql"" } else { sql" OR id IN ${sql.list(late)}" }
+    sql"SELECT DISTINCT user_id, resource FROM record_changes WHERE (id > $from AND id <= $to)$also ORDER BY user_id, resource".query_as<Change>()?
+}
+
+@derive(sql.Row)
+priv struct NoteId { id: i64 }
+
+/// The numbers after `from`, up to and including `to`, that no note has. On a server, several people save at the same time, and
+/// a note with a lower number can appear later than one with a higher number.
+priv fn missing_between(from: i64, to: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    // More than this is no gap between two saves, but notes that another server has already removed.
+    if sql"SELECT count(*) FROM record_changes WHERE id > $from AND id <= $to".scalar<i64>()? == to - from || to - from > 10_000 { return [] }
+    let known = Set.new<i64>()
+    for n in sql"SELECT id FROM record_changes WHERE id > $from AND id <= $to".query_as<NoteId>()? { let _ = known.insert(n.id) }
+    [i for i in from + 1..to + 1 if !known.contains(i)]
+}
+
+/// Which of these notes are there by now.
+priv fn arrived(missing: Vec<i64>) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if missing.is_empty() { return [] }
+    [n.id for n in sql"SELECT id FROM record_changes WHERE id IN ${sql.list(missing)}".query_as<NoteId>()?]
+}
+
+pub fn forget_old_changes() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM record_changes WHERE created_at < ${youngblood.db.now()} - $KEEP_SECONDS".exec()?
+}

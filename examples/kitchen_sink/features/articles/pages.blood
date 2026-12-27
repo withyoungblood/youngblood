@@ -1,0 +1,129 @@
+/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace kitchen_sink.articles
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/articles" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/articles", takes_files: true },
+        youngblood.web.Page { action: "show", method: .Get, path: "/articles/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/articles/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/articles/{id}", takes_files: true },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/articles/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked who is signed in and where a form came from.
+pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, viewer, list_articles(viewer)?, ArticleInput { title: "", body: "" }, ""),
+        "create" => {
+            let input = read_form(req)?
+            try {
+                let _ = create_article(viewer, input)?
+                .Redirect { path: "/articles" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, viewer, list_articles(viewer)?, input, message),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let article = get_article(viewer, youngblood.web.path_id(req)?)?
+            show_page(article, is_owner(viewer, article.id)?)
+        }
+        "edit" => {
+            let article = get_article(viewer, youngblood.web.path_id(req)?)?
+            require_owner(viewer, article.id)?
+            let input = ArticleInput { title: article.title, body: article.body, picture_id: article.picture_id }
+            edit_page(viewer, 200, article.id, .Some(article.updated_at), input, "")?
+        }
+        "update" => {
+            let id = get_article(viewer, youngblood.web.path_id(req)?)?.id
+            require_owner(viewer, id)?
+            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)?
+            try {
+                let _ = update_article(viewer, id, seen, input)?
+                .Redirect { path: "/articles" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(viewer, 422, id, seen, input, message)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_article(viewer, youngblood.web.path_id(req)?)?
+            .Redirect { path: "/articles" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> ArticleInput fails { youngblood.Refusal } {
+    ArticleInput {
+        title: youngblood.web.field(req, "title"),
+        body: youngblood.web.field(req, "body"),
+        picture_id: youngblood.web.file_field(req, "picture_id", "Picture")?,
+    }
+}
+
+priv fn list_page(status: u16, viewer: youngblood.User, articles: Vec<Article>, input: ArticleInput, message: str) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/articles/${a.id}">${a.title}</a><span class="muted">${youngblood.web.file_link("Picture", a.picture_id)}</span></li>
+        """ for a in articles])
+    let add = if viewer.is_visitor() { html"" } else {
+        html"""
+            <h2>Add an article</h2>
+            ${form("/articles", .None, input, message)}
+            """
+    }
+    .Page { status, title: "Articles", content: html"""
+        <h1>Articles</h1>
+        <ul class="rows" data-live>$rows</ul>
+        $add
+        """ }
+}
+
+priv fn show_page(a: Article, can_change: bool) -> youngblood.web.Answer {
+    let edit = if !can_change { html"" } else {
+        html"""
+            <p><a class="button" href="/articles/${a.id}/edit">Edit</a></p>
+            """
+    }
+    .Page { status: 200, title: "Article", content: html"""
+        <h1 data-live>${a.title}</h1>
+        <dl class="record" data-live>
+            <dt>Body</dt><dd>${a.body}</dd>
+            <dt>Picture</dt><dd>${youngblood.web.file_link("Picture", a.picture_id)}</dd>
+        </dl>
+        $edit
+        """ }
+}
+
+priv fn edit_page(viewer: youngblood.User, status: u16, id: i64, seen: Option<i64>, input: ArticleInput, message: str) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(viewer, "articles", id, "/articles/$id/delete")?
+    .Page { status, title: "Edit article", content: html"""
+        <h1>Edit article</h1>
+        ${form("/articles/$id", seen, input, message)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: ArticleInput, message: str) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path" enctype="multipart/form-data">
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <label>Title<input name="title" value="${input.title}" maxlength="$MAX_CHARS" required></label>
+            <label>Body${youngblood.web.long_text("body", input.body, MAX_LONG_CHARS, true)}</label>
+            ${youngblood.web.file_input("Picture", "picture_id", input.picture_id, false)}
+            <button>Save</button>
+        </form>
+        """
+}

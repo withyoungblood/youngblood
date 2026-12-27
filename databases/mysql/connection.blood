@@ -1,0 +1,425 @@
+/// One connection: signing in, statements and their rows.
+namespace youngblood.mysql
+
+priv const CONNECT_NS: u64 = 5_000_000_000
+priv const STATEMENT_NS: u64 = 35_000_000_000
+/// `exec_script` runs migrations, and one that changes a large table takes a while.
+priv const SCRIPT_NS: u64 = 600_000_000_000
+priv const QUIT_NS: u64 = 100_000_000
+
+/// How much the rows of one statement may take, so that a forgotten LIMIT doesn't use up the computer's memory.
+priv const MAX_ROWS_BYTES: u64 = 64 * 1024 * 1024
+/// What a value takes besides its text.
+priv const VALUE_BYTES: u64 = 32
+
+/// The server stops a SELECT after 30 seconds, and this side gives up on anything a little later. A statement waits for a
+/// lock for 10. The collation tells `a` from `A` and `á`, as SQLite and PostgreSQL do.
+priv const SETTINGS: str = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_as_cs, SESSION sql_mode = 'ANSI_QUOTES,PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION', SESSION time_zone = '+00:00', SESSION transaction_isolation = 'READ-COMMITTED', SESSION autocommit = 1, SESSION max_execution_time = 30000, SESSION innodb_lock_wait_timeout = 10, SESSION lock_wait_timeout = 10"
+
+priv const QUIT: u8 = 0x01
+priv const QUERY: u8 = 0x03
+priv const PING: u8 = 0x0e
+priv const PREPARE: u8 = 0x16
+priv const EXECUTE: u8 = 0x17
+priv const CLOSE_STATEMENT: u8 = 0x19
+priv const SET_OPTION: u8 = 0x1b
+
+/// A statement that the server has prepared.
+priv struct Prepared { id: u32, params: u64 }
+
+priv linear struct Connection {
+    socket: Socket,
+    /// What has arrived. It was read up to `read_to`.
+    inbox: std.bytes.Bytes,
+    read_to: u64,
+    sequence: u8,
+    capabilities: u32,
+    status: u16,
+    /// The number of the one it is in, or 0.
+    transaction: u64,
+    /// An error made the server undo the whole transaction.
+    lost_transaction: bool,
+    /// See `Failure`.
+    is_broken: bool,
+    idle_since: u64,
+}
+
+/// What a statement gave.
+priv struct Answer { changes: i64, rows: sql.Rows }
+
+// Signing in
+
+priv fn connect(to: Address) -> Connection
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { Failure }
+{
+    let deadline = std.sys.Clock.now() + CONNECT_NS
+    let c = connection_on(dial(to.host, to.port, deadline)?)
+    match move (try agree(mut c, to, deadline)) {
+        .Err(e) => { drop(move c); fail e }
+        .Ok(greeting) => {
+            if c.capabilities & SSL != 0 { c = encrypted(move c, to.host, deadline)? }
+            match (try sign_in(mut c, to, greeting, deadline)) {
+                .Err(e) => { drop(move c); fail e }
+                .Ok(_) => move c,
+            }
+        }
+    }
+}
+
+priv fn connection_on(move socket: Socket) -> Connection {
+    Connection {
+        socket: move socket, inbox: std.bytes.Bytes.new(), read_to: 0, sequence: 0, capabilities: 0, status: AUTOCOMMIT,
+        transaction: 0, lost_transaction: false, is_broken: false, idle_since: 0,
+    }
+}
+
+/// Reads the greeting, and asks for TLS if it has to be there. Then nothing else is said before it is.
+priv fn agree(mut c: Connection, to: Address, deadline: u64) -> Greeting needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let packet = read_packet(mut c, deadline)?
+    if packet.len() > 0 && packet.byte(0) == 0xff { fail parse_error(packet) }
+    let greeting = parse_greeting(packet)?
+    let offers_tls = greeting.capabilities & SSL != 0
+    let use_tls = match to.encryption {
+        .Automatic => !c.socket.is_local,
+        .Disabled => false,
+        .Preferred => offers_tls,
+        .Required => true,
+    }
+    if use_tls && !offers_tls { fail lost() }
+    c.capabilities = (WANTED & greeting.capabilities) | (if use_tls { SSL } else { 0 })
+    if !to.database.is_empty() { c.capabilities = c.capabilities | CONNECT_WITH_DB }
+    if use_tls {
+        // What came before TLS could be from anyone.
+        if c.read_to != c.inbox.len() { fail garbled() }
+        let request = std.bytes.Bytes.new()
+        push_client(mut request, c.capabilities)
+        write_packet(mut c, request, deadline)?
+    }
+    greeting
+}
+
+priv fn encrypted(move c: Connection, host: str, deadline: u64) -> Connection
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { Failure }
+{
+    let Connection { socket, sequence, capabilities, .. } = move c
+    let next = connection_on(encrypt(move socket, host, deadline)?)
+    next.sequence = sequence
+    next.capabilities = capabilities
+    move next
+}
+
+/// The start of what the client says about itself.
+priv fn push_client(mut out: std.bytes.Bytes, capabilities: u32) {
+    out.push_u32_le(capabilities)
+    out.push_u32_le(PACKET_MAX.to_u32())
+    // utf8mb4_general_ci, until `SETTINGS`.
+    out.push_byte(45)
+    out.resize(out.len() + 23, 0)
+}
+
+priv fn sign_in(mut c: Connection, to: Address, greeting: Greeting, deadline: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Failure }
+{
+    let plugin: str = if greeting.plugin == NATIVE { NATIVE } else { SHA2 }
+    let nonce = greeting.nonce.clone()
+    let hello = std.bytes.Bytes.new()
+    push_client(mut hello, c.capabilities)
+    hello.push_str(to.user)
+    hello.push_byte(0)
+    // At most 32 bytes, so the length is one byte with and without PLUGIN_AUTH_LENENC.
+    push_counted(mut hello, scramble(plugin, to.password, nonce)?)
+    if !to.database.is_empty() { hello.push_str(to.database); hello.push_byte(0) }
+    hello.push_str(plugin)
+    hello.push_byte(0)
+    write_packet(mut c, hello, deadline)?
+    loop {
+        let packet = read_packet(mut c, deadline)?
+        if packet.len() == 0 { fail garbled() }
+        match packet.byte(0) {
+            0x00 => break,
+            0xff => fail parse_error(packet),
+            0xfe => {
+                // The account has another way to sign in than the server's default. One that would show the password is refused.
+                let at: u64 = 1
+                plugin = take_name(packet, mut at)?
+                nonce = std.slice.to_vec(take(packet, mut at, 20)?)
+                let answer = std.bytes.Bytes.from_vec(scramble(plugin, to.password, nonce)?)
+                write_packet(mut c, answer, deadline)?
+            }
+            0x01 => {
+                if plugin != SHA2 || packet.len() != 2 { fail garbled() }
+                match packet.byte(1) {
+                    // The server remembers the password, and now sends OK.
+                    3 => (),
+                    4 => send_password(mut c, to, nonce, deadline)?,
+                    _ => fail garbled(),
+                }
+            }
+            _ => fail garbled(),
+        }
+    }
+    let _ = query(mut c, SETTINGS, deadline)?
+}
+
+/// The server hasn't seen this password since it started, and asks for the whole of it.
+///
+/// Without TLS it goes out sealed with the key that the server sends. That could be anyone's key, so it isn't done with
+/// another computer unless the address says DISABLED.
+priv fn send_password(mut c: Connection, to: Address, nonce: [u8], deadline: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Failure }
+{
+    if c.capabilities & SSL != 0 {
+        let plain = std.bytes.Bytes.new()
+        defer plain.zeroize()
+        plain.push_str(to.password)
+        plain.push_byte(0)
+        write_packet(mut c, plain, deadline)?
+        return
+    }
+    if !c.socket.is_local && !(to.encryption is .Disabled) { fail lost() }
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(2)
+    write_packet(mut c, ask, deadline)?
+    let packet = read_packet(mut c, deadline)?
+    if packet.len() > 0 && packet.byte(0) == 0xff { fail parse_error(packet) }
+    if packet.len() == 0 || packet.byte(0) != 1 { fail garbled() }
+    let seed: [u8; 20] = [0; 20]
+    fill_random(mut seed)?
+    let sealed = sealed_password(to.password, nonce, packet.view_range(1, packet.len()), seed)?
+    write_packet(mut c, sealed, deadline)?
+}
+
+// Packets
+
+/// The next one, also if it took several to send it.
+priv fn read_packet(mut c: Connection, deadline: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let packet = std.bytes.Bytes.new()
+    read_packet_into(mut c, mut packet, deadline)?
+    packet
+}
+
+priv fn read_packet_into(mut c: Connection, mut packet: std.bytes.Bytes, deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    packet.clear()
+    loop {
+        fill(mut c, 4, deadline)?
+        let count = std.bytes.load_u24_le(c.inbox, c.read_to).to_u64()
+        if c.inbox.byte(c.read_to + 3) != c.sequence { fail garbled() }
+        c.sequence = c.sequence.wrapping_add(1)
+        c.read_to += 4
+        if packet.len() + count > MAX_ROWS_BYTES { fail Failure { error: .Usage } }
+        fill(mut c, count, deadline)?
+        packet.push_bytes(c.inbox.view_range(c.read_to, c.read_to + count))
+        c.read_to += count
+        if count < PACKET_MAX { return }
+    }
+}
+
+/// Waits until `count` bytes can be read.
+priv fn fill(mut c: Connection, count: u64, deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    if c.inbox.len() - c.read_to >= count { return }
+    c.inbox.consume(c.read_to)
+    c.read_to = 0
+    while c.inbox.len() < count { receive(mut c.socket, mut c.inbox, deadline)? }
+}
+
+priv fn write_packet(mut c: Connection, payload: [u8], deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    // It can hold a password.
+    defer out.zeroize()
+    push_packets(mut out, payload, mut c.sequence)
+    send(mut c.socket, out, deadline)?
+}
+
+/// Starts a new exchange, in which the numbers of the packets begin at 0.
+priv fn command(mut c: Connection, code: u8, body: [u8], deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    c.sequence = 0
+    let payload = std.bytes.Bytes.with_capacity(body.len() + 1)
+    payload.push_byte(code)
+    payload.push_bytes(body)
+    write_packet(mut c, payload, deadline)?
+}
+
+/// The packet that answers a command without rows.
+priv fn read_done(mut c: Connection, deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let packet = read_packet(mut c, deadline)?
+    if packet.len() == 0 { fail garbled() }
+    let done = match packet.byte(0) {
+        0x00 => parse_done(packet)?,
+        0xfe => end_of_rows(c, packet)?,
+        0xff => fail parse_error(packet),
+        _ => fail garbled(),
+    }
+    c.status = done.status
+}
+
+priv fn end_of_rows(c: Connection, packet: [u8]) -> Done fails { Failure } {
+    if c.capabilities & DEPRECATE_EOF != 0 { parse_done(packet)? } else { parse_eof(packet)? }
+}
+
+priv fn skip_packets(mut c: Connection, count: u64, deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    if count == 0 { return }
+    for _ in 0..count { let _ = read_packet(mut c, deadline)? }
+    if c.capabilities & DEPRECATE_EOF == 0 { let _ = read_packet(mut c, deadline)? }
+}
+
+// Statements
+
+/// Runs one statement, prepared if it has parameters.
+priv fn execute(mut c: Connection, statement: str, params: [sql.Val]) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let deadline = std.sys.Clock.now() + STATEMENT_NS
+    noting_breakage(mut c, try { if params.len() == 0 { query(mut c, statement, deadline)? } else { execute_prepared(mut c, statement, params, deadline)? } })?
+}
+
+priv fn noting_breakage<T>(mut c: Connection, move done: Result<T, Failure>) -> T fails { Failure } {
+    match move done {
+        .Ok(value) => move value,
+        .Err(e) => {
+            if e.broken { c.is_broken = true }
+            fail e
+        }
+    }
+}
+
+priv fn query(mut c: Connection, statement: str, deadline: u64) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    command(mut c, QUERY, statement, deadline)?
+    read_answer(mut c, false, deadline)?
+}
+
+/// Prepares each statement again instead of keeping it, which costs a trip to the server. MySQL works some things out when
+/// it prepares a statement, and never again: with `expires_at > UNIX_TIMESTAMP()` in it, a session would never expire.
+priv fn execute_prepared(mut c: Connection, statement: str, params: [sql.Val], deadline: u64) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    if params.len() > sql.Dialect.Mysql.caps().max_bind_params { fail unusable() }
+    let prepared = prepare(mut c, statement, deadline)?
+    let answer: Result<Answer, Failure> = try {
+        if prepared.params != params.len() { fail unusable() }
+        let body = std.bytes.Bytes.new()
+        push_execute(mut body, prepared.id, params)?
+        command(mut c, EXECUTE, body, deadline)?
+        read_answer(mut c, true, deadline)?
+    }
+    if answer is .Err(e) && e.broken { fail e }
+    close_prepared(mut c, prepared, deadline)?
+    match move answer { .Ok(a) => move a, .Err(e) => fail e }
+}
+
+priv fn prepare(mut c: Connection, statement: str, deadline: u64) -> Prepared needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    command(mut c, PREPARE, statement, deadline)?
+    let packet = read_packet(mut c, deadline)?
+    if packet.len() > 0 && packet.byte(0) == 0xff { fail parse_error(packet) }
+    let at: u64 = 1
+    let id = take_u32(packet, mut at)?
+    let columns = take_u16(packet, mut at)?.to_u64()
+    let params = take_u16(packet, mut at)?.to_u64()
+    skip_packets(mut c, params, deadline)?
+    skip_packets(mut c, columns, deadline)?
+    Prepared { id, params }
+}
+
+/// The server doesn't answer this.
+priv fn close_prepared(mut c: Connection, prepared: Prepared, deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(prepared.id)
+    command(mut c, CLOSE_STATEMENT, body, deadline)?
+}
+
+/// Reads all that the server answers, also after an error in one row, so that the connection can be used again.
+/// A procedure or a script can give several results. The first one with columns counts.
+priv fn read_answer(mut c: Connection, is_binary: bool, deadline: u64) -> Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let answer = Answer { changes: 0, rows: sql.Rows { columns: [], items: [] } }
+    let bad: Option<Failure> = .None
+    let packet = std.bytes.Bytes.new()
+    loop {
+        read_packet_into(mut c, mut packet, deadline)?
+        if packet.len() == 0 { fail garbled() }
+        match packet.byte(0) {
+            0x00 => {
+                let done = parse_done(packet)?
+                c.status = done.status
+                answer.changes = done.changes.to_i64()
+            }
+            0xff => fail parse_error(packet),
+            // It asks for a file of this computer, which this client never offered.
+            0xfb => fail garbled(),
+            _ => {
+                let at: u64 = 0
+                let count = take_length(packet, mut at)?
+                match move (try read_rows(mut c, count, is_binary, deadline)) {
+                    .Ok(rows) => if answer.rows.columns.is_empty() { answer.rows = move rows },
+                    .Err(e) => if e.broken || e.code != 0 { fail e } else { bad = .Some(e) },
+                }
+            }
+        }
+        if c.status & MORE_RESULTS == 0 { break }
+    }
+    if bad is .Some(e) { fail e }
+    move answer
+}
+
+priv fn read_rows(mut c: Connection, count: u64, is_binary: bool, deadline: u64) -> sql.Rows needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let columns: Vec<Column> = []
+    let packet = std.bytes.Bytes.new()
+    for _ in 0..count {
+        read_packet_into(mut c, mut packet, deadline)?
+        columns.push(parse_column(packet) catch { _ => fail garbled() })
+    }
+    if c.capabilities & DEPRECATE_EOF == 0 { read_packet_into(mut c, mut packet, deadline)? }
+    let items: Vec<sql.Record> = []
+    let size: u64 = 0
+    let bad: Option<Failure> = .None
+    loop {
+        read_packet_into(mut c, mut packet, deadline)?
+        if ends_rows(packet) { break }
+        if packet.len() > 0 && packet.byte(0) == 0xff { fail parse_error(packet) }
+        if bad is .Some(_) { continue }
+        size += packet.len() + count * VALUE_BYTES
+        if size > MAX_ROWS_BYTES { fail Failure { error: .Usage } }
+        match move (try { if is_binary { binary_row(packet, columns)? } else { text_row(packet, columns)? } }) {
+            .Ok(row) => items.push(move row),
+            .Err(e) => { if e.broken { fail e }; bad = .Some(e) }
+        }
+    }
+    c.status = end_of_rows(c, packet)?.status
+    if bad is .Some(e) { fail e }
+    sql.Rows { columns: [column.name.clone() for column in columns], items }
+}
+
+/// Several statements at once, which `execute` doesn't allow, so that text in one can't add another.
+priv fn run_script(mut c: Connection, script: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let deadline = std.sys.Clock.now() + SCRIPT_NS
+    allow_several(mut c, true, deadline)?
+    let done = try query(mut c, script, deadline)
+    if done is .Err(e) && e.broken { fail e }
+    allow_several(mut c, false, deadline)?
+    // Nothing but a comment came after the last semicolon, or in all of it.
+    if done is .Err(e) && e.code != 1065 { fail e }
+}
+
+priv fn allow_several(mut c: Connection, on: bool, deadline: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_le(if on { 0 } else { 1 })
+    command(mut c, SET_OPTION, body, deadline)?
+    read_done(mut c, deadline)?
+}
+
+/// Also brings `status` up to date, which an error doesn't.
+priv fn ping(mut c: Connection) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let deadline = std.sys.Clock.now() + CONNECT_NS
+    noting_breakage(mut c, try { command(mut c, PING, [], deadline)?; read_done(mut c, deadline)? })?
+}
+
+priv fn is_in_transaction(c: Connection) -> bool { c.status & IN_TRANSACTION != 0 }
+
+/// Says goodbye first, or the server's log complains.
+priv fn close(move c: Connection) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if !c.is_broken { command(mut c, QUIT, [], std.sys.Clock.now() + QUIT_NS) ?? () }
+    drop(move c)
+}
+
+priv fn drop(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let Connection { socket, .. } = move c
+    close_socket(move socket)
+}

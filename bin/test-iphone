@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Generates Bookshelf with the tool and library in this folder, starts its server and its iPhone app, and uses the app
+# in the simulator like a person does. Needs a Mac with Xcode, and port 12080. Leaves pictures and logs in the given folder.
+set -euo pipefail
+[ $# = 1 ] || { echo "usage: bin/test-iphone OUTPUT-FOLDER" >&2; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+rm -f "$out"/failed-*.txt "$out"/failed-*.jpg # of an earlier run
+work=$(mktemp -d)
+server=
+trap '[ -z "$server" ] || kill "$server" 2> /dev/null || true; pkill -f "$work" || true; rm -rf "$work"' EXIT
+! curl -s http://localhost:12080 > /dev/null || { echo "error: port 12080 is in use. Stop the server that uses it" >&2; exit 1; }
+
+(cd "$root" && blood pkg fetch && blood build youngblood_cli.main -o "$work/youngblood")
+
+# Apps get the library from a Git repository, so this puts the current code in one.
+export BLOOD_PKG_ALLOW_LOCAL=1
+mkdir "$work/library"
+cp -r "$root/workspace.blood" "$root/package.lock" "$root/lib" "$root/cli" "$root/clients" "$work/library/"
+git -C "$work/library" init -q -b main
+git -C "$work/library" add -A
+git -C "$work/library" -c user.name=check -c user.email=check@example.com -c commit.gpgsign=false commit -qm library
+
+cd "$work"
+./youngblood new bookshelf --library "file://$work/library#main"
+cd bookshelf
+../youngblood generate authentication # what is made after this belongs to who signed in
+../youngblood generate scaffold author name:text
+../youngblood generate scaffold book title:text pages:number author:reference:optional due:time:optional read:flag about:longtext:optional
+
+# Two views of the app's own on a book's page, of which only one is in the Swift code, and the map from the README, to compile it.
+books=apps/shared/books.blood views=apps/ios/App/Views.swift
+awk '{ print } /title: "title",$/ {
+  print "        views: ["
+  print "            youngblood.client.NativeView { name: \"progress\", label: \"Progress\", columns: [\"pages\", \"is_read\", \"due_at\"] },"
+  print "            youngblood.client.NativeView { name: \"nowhere\", label: \"Stand-in\", columns: [\"pages\", \"is_read\"] },"
+  print "        ],"
+}' "$books" > "$work/books" && mv "$work/books" "$books"
+grep -q '"nowhere"' "$books"
+sed -n '/^import MapKit$/,/^```$/p' README.md | sed '$d' > apps/ios/App/PlaceMap.swift
+awk -v map="$(grep '"map": {' README.md)" '/^ *\[:\]/ {
+  print "        ["
+  print map
+  print "            \"progress\": { AnyView(BookProgress(pages: $0.number(\"pages\"), isRead: $0.flag(\"is_read\"), due: $0.number(\"due_at\"))) },"
+  print "        ]"
+  next
+} { print }' "$views" > "$work/views" && mv "$work/views" "$views"
+grep -q PlaceMap "$views" && grep -q '"progress"' "$views"
+cat > apps/ios/App/BookProgress.swift <<'SWIFT'
+import SwiftUI
+
+struct BookProgress: View {
+    let pages: Int?
+    let isRead: Bool?
+    let due: Int?
+
+    var body: some View {
+        let read = isRead.map { $0 ? "read" : "unread" } ?? "unknown"
+        Label("\(pages ?? 0) pages, \(read), \(due == nil ? "whenever" : "with a date")", systemImage: "book")
+    }
+}
+SWIFT
+../youngblood serve > "$out/server.log" 2>&1 &
+server=$!
+
+# The test presses the keys on the screen, which the simulator hides while the Mac's keyboard is connected.
+defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+apps/ios/run
+for _ in $(seq 60); do ! curl -fs http://localhost:12080/api/v1/app > /dev/null || break; sleep 2; done
+
+id=$(xcrun simctl list devices booted | grep iPhone | grep -oE '[0-9A-F-]{36}' | head -n 1)
+failed=0
+# -quiet would hide why a test failed. The rest of what xcodebuild says is only in the log.
+TEST_RUNNER_PICTURES="$out" xcodebuild test -project "$root/clients/ios/uitests/Phone.xcodeproj" -scheme Phone \
+  -destination "id=$id" -derivedDataPath "$work/uitests" 2>&1 | tee "$out/uitest.log" \
+  | { grep --line-buffered -E 'error:|^Test Case|^\*\* TEST' || true; } || failed=1
+if [ $failed = 1 ]; then
+  # What was on the screen at each failure, as the test wrote it down.
+  for tree in "$out"/failed-*.txt; do
+    [ ! -f "$tree" ] || { echo "--- $(basename "$tree")"; cat "$tree"; }
+  done
+fi
+
+# The same folder, so that what the first build left there is in the way if anything is.
+echo "Building it with the screens that Blood draws"
+apps/ios/run NATIVE_SCREENS=NO || failed=1
+sleep 5
+xcrun simctl io "$id" screenshot "$out/27-drawn.png" || failed=1
+xcrun simctl spawn "$id" launchctl list | grep com.example.bookshelf || { echo "error: it stopped" >&2; failed=1; }
+exit $failed

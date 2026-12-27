@@ -1,0 +1,35 @@
+feature_name: ios
+purpose: "Using a generated app on an iPhone, through its server's JSON API."
+
+entry_points:
+  - clients/ios/shell.blood
+  - clients/ios/over.blood
+  - clients/ios/host/App.m
+  - clients/ios/host/BloodViewController.m
+  - clients/ios/host/BloodOver.m
+  - clients/screens/ios/Screens.swift
+  - clients/ios/host/Web.m
+  - clients/ios/host/WebLine.m
+  - cli/ios/ios.blood
+  - cli/ios/templates.blood
+  - cli/ios/older.blood
+  - cli/ios/project.blood
+  - bin/test-iphone
+
+apps:
+  - library
+  - cli
+
+user_flow:
+  primary: "apps/ios/run → Xcode runs build-blood → the exports in the app's main.blood call shell.blood → State.screens describes every screen → over.blood sends that as JSON → Screens.swift shows it with SwiftUI → what the person used comes back as a key and a value → State.message finds its Msg → requests through NSURLSession on other threads"
+  own_views: "A Resource in apps/shared lists views → a value in the JSON with the view's name and its columns → Screens.swift looks for the name in the class AppViews, which is apps/ios/App/Views.swift → the SwiftUI view, or the value's text if there is none"
+  drawn: "With NATIVE_SCREENS=NO, BloodViewController shows Blood's view, and Blood draws the pages from youngblood.client. A long text gets UIKit's text view and a time gets its date picker: over.blood describes them, BloodOver.m shows them"
+  live: "Someone signs in → youngblood_follow → WebLine runs listen on a thread of its own → each change arrives as an event; it stops in the background and starts again on return"
+  error: "No answer from the server, or a refusal → message on the page; an error in the Blood code → the app closes, and opens signed in"
+
+related_features:
+  - live_updates (the news that it listens to)
+  - api (every request goes to /api/v1)
+  - command_line_tool (cli/ios writes apps/ios)
+
+notes: "BloodViewController.m started as Blood's own, and its header lists the changes, so compare them when Blood is updated. The numbers of events and keyboards are in both shell.blood and BloodViewController.m, and the layout that over.blood writes is OverHead in BloodOver.m. Larger text in Settings makes the whole page larger. SERVER in the Xcode project is the server's address, which has to be https outside the simulator. NATIVE_SCREENS in the Xcode project is YES in new apps. build-blood takes a project without it as NO. youngblood update calls cli/ios/older.blood, which replaces build-blood and the project of an older app if they are what an earlier version wrote, apart from the settings that people change in Xcode. After a change to BUILD_BLOOD or PROJECT, add it to build_edits or project_edits there, which a test asks for. Screens.swift and Screens.h are in native_screens, which knows nothing about Youngblood: build-blood copies them into host/ and compiles them as the module NativeScreens. The code in host/ uses Screens.h only with NATIVE_SCREENS=YES, because an older build-blood doesn't copy it. build-blood also leaves NativeScreens.swiftmodule for the app's own Swift, which NATIVE_SCREENS=NO leaves out by a compilation condition, so a module of an earlier build doesn't matter. bin/test-iphone builds both ways in one folder, and compiles the README's map."

@@ -1,0 +1,27 @@
+Package {
+    name: "bookshelf"
+    version: "0.1.0"
+    entry: "bookshelf.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep {
+            name: "youngblood"
+            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "lib" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+    ]
+    // What the packages behind those may access. Blood refuses to build the app without these lines.
+    grants: [
+        Grant { via: ["youngblood", "mcp.stdio"], caps: [.Stdio] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.23"
+}

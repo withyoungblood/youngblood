@@ -1,0 +1,40 @@
+/// The people who use the app.
+namespace youngblood.accounts
+
+@derive(Copy, Eq, Show)
+pub enum UserError { InvalidEmail, InvalidName, EmailTaken }
+
+pub const MAX_NAME_CHARS: u64 = 200
+
+/// Creates a user. Emails are trimmed and lowercased, so they are unique regardless of case.
+pub fn create_user(email: str, name: str) -> youngblood.User needs { sql.Db } fails { UserError, sql.Error } {
+    let address = normalize_email(email)?
+    let display_name = name.trim()
+    if display_name.is_empty() || std.text.char_count(display_name) > MAX_NAME_CHARS { fail UserError.InvalidName }
+    try {
+        let id = youngblood.db.insert(sql"INSERT INTO users(email, name) VALUES($address, $display_name)")?
+        youngblood.User { id, email: address, name: display_name }
+    } catch {
+        sql.Error.UniqueViolation => fail UserError.EmailTaken,
+        _ => ?,
+    }
+}
+
+/// The user with this id, or `.None` if the account is disabled or doesn't exist.
+/// Anything that signs a user in, such as an access token, has to look them up here.
+pub fn find_active_user(id: i64) -> Option<youngblood.User> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, email, name FROM users WHERE id = $id AND is_active = 1".query_opt<youngblood.User>()?
+}
+
+/// Catches obvious typing mistakes only. Whether an address works is known once mail reaches it.
+priv fn normalize_email(raw: str) -> str fails { UserError } {
+    let email = std.text.lower(raw.trim())
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || email.len() > youngblood.limits.MAX_EMAIL_BYTES {
+        fail UserError.InvalidEmail
+    }
+    for b in std.bytes.of_str(email) {
+        if b <= 32 || b == 127 { fail UserError.InvalidEmail }
+    }
+    email
+}

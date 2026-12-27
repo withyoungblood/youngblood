@@ -1,0 +1,32 @@
+namespace youngblood_cli
+
+priv const APP_COMMIT: str = "f4f91288ddc81264002cfedd929670a42298da07"
+priv const OTHER_COMMIT: str = "a4f91288ddc81264002cfedd929670a42298da07"
+priv const HERE: str = "https://example.com/youngblood.git"
+
+priv fn compared(app: str, tool: str, installed: str) -> Finding {
+    library_finding(try Library.parse(app), try Library.parse(tool), "name: \"youngblood\"\n commit: \"$APP_COMMIT\"", installed)
+}
+
+test "doctor compares the app's library with the command" {
+    assert compared("$HERE#v0.2.0", "$HERE#v0.2.0", "release").health == .Good
+    for (app, tool) in [("v0.1.0", "v0.2.0"), ("v0.3.0", "v0.2.0")] {
+        let found = compared("$HERE#$app", "$HERE#$tool", "release")
+        assert found.health == .Broken && found.fix == "youngblood update"
+    }
+    assert compared("$HERE#main", "$HERE#main", APP_COMMIT).health == .Good
+    assert compared("$HERE#main", "$HERE#main", OTHER_COMMIT) == bad(false, "The app uses Youngblood f4f9128, and the youngblood command is from a4f9128.", "youngblood update")
+    for installed in ["", "changed", "unknown"] { assert compared("$HERE#main", "$HERE#main", installed).text.contains("cannot be compared") }
+    assert compared("$HERE#v0.1.0", "$HERE#main", OTHER_COMMIT).health == .Optional && compared("$HERE#main", "$HERE#v0.2.0", "release").health == .Optional
+    let fork = compared("https://me:secret@example.com/fork.git#v0.1.0", "$HERE#v0.2.0", "release")
+    assert fork.health == .Optional && !fork.text.contains("secret")
+}
+
+test "doctor says what uses the port" {
+    assert port_from(.None) == .Some(12_080) && port_from(.Some("80")) == .Some(80)
+    for wrong in ["", "0", "65536", "web"] { assert port_from(.Some(wrong.clone())).is_none() }
+    assert answer_from("OK\n", "<title>Books · Books</title>", "Books") == .ThisApp
+    assert answer_from("OK\n", "<title>Notes · Notes</title>", "Books") == .Similar && answer_from("", "<title>Books · Books</title>", "Books") == .Unknown
+    assert port_finding("BOOKS_PORT", 12_080, .Taken, .ThisApp, "Books", 0) == good("Books is running on port 12080")
+    assert port_finding("BOOKS_PORT", 12_080, .Taken, .Unknown, "Books", 12_082).fix == "BOOKS_PORT=12082 youngblood serve"
+}

@@ -1,0 +1,124 @@
+/// Names of apps, resources and fields, and the forms of them that the templates need.
+namespace youngblood_cli
+
+/// Every form of a resource's name.
+@derive(Eq, Show)
+pub struct Names {
+    /// `reading_list`
+    pub one: str,
+    /// `reading_lists`, which is also the table, the folder in `features/` and the path
+    pub many: str,
+    /// `ReadingList`
+    pub kind: str,
+}
+
+pub fn Names.of(name: str, plural: str) -> Names fails { Problem } {
+    check_word(name, "the resource")?
+    if plural.is_empty() && name.ends_with("s") && !(name.ends_with("ss") || name.ends_with("us") || name.ends_with("is")) {
+        let shorter = "${name[0..name.len() - 1]}"
+        fail problem("use the singular, such as $shorter. If $name is the singular, give the plural with --plural.")
+    }
+    let many = if plural.is_empty() { plural_of(name) } else { plural.clone() }
+    check_word(many, "the plural")?
+    if many == name { fail problem("the plural and the singular must be different. Give a different plural with --plural.") }
+    for word in [name.clone(), many.clone()] {
+        if is_taken(word) { fail problem("the generated code uses the name $word. Use a longer name, such as my_$word.") }
+        if FRAMEWORK_TABLES.split(" ").contains(word) { fail problem("Youngblood has a table with the name $word. Use a longer name, such as my_$word.") }
+    }
+    if is_sql_word(many) || many.starts_with("sqlite_") { fail problem("SQL uses the table name $many. Use a different name, or give a different plural with --plural.") }
+    if ROUTES.split(" ").contains(many) { fail problem("Youngblood uses the address /$many. Use a different name, or give a different plural with --plural.") }
+    let kind = type_name(name)
+    if TYPES.split(" ").contains(kind) { fail problem("Blood has a type with the name $kind. Use a longer name, such as my_$name.") }
+    Names { one: name.clone(), many, kind }
+}
+
+/// An app's name is also its namespace, its database's name and the start of its settings.
+pub fn check_app_name(name: str) fails { Problem } {
+    check_word(name, "the app")?
+    if BLOOD_WORDS.split(" ").contains(name) || PACKAGES.split(" ").contains(name) {
+        fail problem("Blood or Youngblood uses the name $name. Use a longer name, such as my_$name.")
+    }
+}
+
+/// A job's name is also a function, and the name of its arguments' type.
+priv fn check_job_name(name: str) fails { Problem } {
+    check_word(name, "the job")?
+    if is_taken(name) { fail problem("the generated code uses the name $name. Use a longer name, such as run_$name.") }
+    if TYPES.split(" ").contains(type_name(name)) { fail problem("Blood has a type with the name ${type_name(name)}. Use a longer name, such as run_$name.") }
+}
+
+priv const BLOOD_WORDS: str = "all as assert break buf bundle catch const continue copy default defer dyn else ensures enum errdefer extern fail fails false fn for fork from if impl in is layer let linear loop match move mut namespace needs priv prop provide pub quote race race_ok recur region requires return scope self service shareable simd struct test trait true try type view where while with_timeout"
+/// SQLite can't read these as the name of a column or table without quotes. The generated queries have none, and neither do
+/// those that people write by hand. The admin finds records by `rowid`.
+priv const SQL_WORDS: str = "add alter and as autoincrement between case cast check collate commit constraint create current_date current_time current_timestamp default deferrable delete distinct drop else escape except exists foreign from group having if in index insert intersect into is isnull join limit not nothing notnull null on or order primary raise references returning rowid select set table then to transaction union unique update using values when where"
+/// Names that would hide a package, a variable, a function or a file of the generated code.
+priv const PACKAGES: str = "youngblood std blood sql html http mcp bsqlite tls schedule bind cli abi ws main ui native_screens"
+priv const LOCALS: str = "seen saved id owner owner_id viewer input message status path rows req form action page pages show answer tool tools call args sent old parts choices choice resource resources endpoint endpoints check found refused refusal deleted migration migrations app apps build bin docs body title content"
+priv const FRAMEWORK_TABLES: str = "file files user users credential credentials session sessions access_token access_tokens sign_in_failure sign_in_failures admin_user admin_users admin_session admin_sessions admin_log admin_logs background_job background_jobs job_schedule job_schedules password_reset password_resets team teams team_member team_members record_change record_changes"
+priv const ROUTES: str = "files admin api changes connect mcp account up"
+priv const TYPES: str = "Atomic Bool Box Bytes Debug Default Discard Eq Hash Html Malformed Map Mutex NotFound Option Ord Ordering Result Set Shared Show Str String Vec"
+
+priv fn is_sql_word(word: str) -> bool { SQL_WORDS.split(" ").contains(word) }
+
+priv fn is_taken(word: str) -> bool {
+    BLOOD_WORDS.split(" ").contains(word) || PACKAGES.split(" ").contains(word) || LOCALS.split(" ").contains(word)
+}
+
+/// Lower-case words joined by underscores work as an SQL name, a Blood name and an address without changes.
+priv fn check_word(name: str, what: str) fails { Problem } {
+    let last: u8 = 95 // an underscore can't come first
+    let is_good = !name.is_empty() && name.len() <= 40
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let is_letter = b >= 97 && b <= 122
+        let is_digit = b >= 48 && b <= 57
+        if !(is_letter || (is_digit && i > 0) || (b == 95 && last != 95)) { is_good = false }
+        last = b
+    }
+    if is_good && last != 95 { return }
+    let suggestion = snake_case(name)
+    let hint = if suggestion.is_empty() || suggestion == name { "" } else { " Try $suggestion." }
+    fail problem("the name of $what must start with a lower-case letter. Use only lower-case letters, digits and single underscores, 40 characters at most.$hint")
+}
+
+/// `ReadingList` and `reading-list` as `reading_list`, or an empty string if nothing usable is left.
+priv fn snake_case(name: str) -> str {
+    let made = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let is_upper = b >= 65 && b <= 90
+        let is_plain = (b >= 97 && b <= 122) || (b >= 48 && b <= 57 && !made.is_empty())
+        if (is_upper || !is_plain) && !made.is_empty() && !made.ends_with("_") { made.push("_") }
+        if is_upper { made.push_byte(b + 32) } else if is_plain { made.push_byte(b) }
+    }
+    if made.ends_with("_") { "${made[0..made.len() - 1]}" } else { made }
+}
+
+/// `reading_list` as `ReadingList`.
+pub fn type_name(name: str) -> str { std.text.join([capitalize(word) for word in name.split("_")], "") }
+
+/// `reading_list` as `reading list`.
+pub fn words_of(name: str) -> str { name.replace("_", " ") }
+
+/// `reading_list` as `Reading list`.
+pub fn label_of(name: str) -> str { capitalize(words_of(name)) }
+
+/// `a book` or `an invoice`.
+pub fn with_article(name: str) -> str {
+    let words = words_of(name)
+    let starts_with_vowel = ["a", "e", "i", "o", "u"].any({ v => words.starts_with(v) })
+    if starts_with_vowel && !words.starts_with("uni") && !words.starts_with("use") { "an $words" } else { "a $words" }
+}
+
+priv fn capitalize(word: str) -> str {
+    if word.is_empty() { return "" }
+    "${std.text.upper(word[0..1])}${word[1..word.len()]}"
+}
+
+priv fn plural_of(name: str) -> str {
+    for ending in ["s", "x", "z", "ch", "sh"] {
+        if name.ends_with(ending) { return "${name}es" }
+    }
+    if name.ends_with("y") && !["ay", "ey", "oy", "uy"].any({ e => name.ends_with(e) }) { return "${name[0..name.len() - 1]}ies" }
+    "${name}s"
+}

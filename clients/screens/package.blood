@@ -1,0 +1,2 @@
+/// Describes an app's screens, so that a phone can show them with its own controls. It belongs to no app or framework.
+Package { name: "native_screens", version: "0.1.0" }

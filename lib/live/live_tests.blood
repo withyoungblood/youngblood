@@ -1,0 +1,167 @@
+/// Who hears about a change, from the triggers to what is sent.
+namespace youngblood.live
+
+priv fn new_note(owner: i64, title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO notes(owner_id, title) VALUES($owner, $title)".exec()?
+}
+
+priv fn conn(raw: u32) -> http.ConnId { http.ConnId { slot: raw, gen: 1 } }
+
+/// What was sent since the last call, as the connection's slot and the event.
+priv fn sent() -> Vec<str> needs { http.SseHub } {
+    [std.text.trim("${d.conn.slot} ${d.frame.event} ${d.frame.data}") for d in http.SseHub.drain_pending()]
+}
+
+test "a change is noted for its owner, and for both when the owner changes" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let plan = youngblood.Plan.load()?
+        watch(plan.resources)?
+        watch(plan.resources)? // as at every start
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+
+        new_note(1, "One")?
+        new_note(1, "Two")?
+        let first = last_change()?
+        assert changes_between(0, first)? == [Change { user_id: 1, resource: "notes" }]
+
+        let _ = sql"UPDATE notes SET owner_id = 2 WHERE id = 1".exec()?
+        let second = last_change()?
+        assert changes_between(first, second)? == [Change { user_id: 1, resource: "notes" }, Change { user_id: 2, resource: "notes" }]
+
+        // Deleting a user deletes their notes too.
+        let _ = sql"DELETE FROM users WHERE id = 2".exec()?
+        assert changes_between(second, last_change()?)? == [Change { user_id: 2, resource: "notes" }]
+
+        // Notes that were sent go away, and later ones still get higher numbers.
+        let last = last_change()?
+        let _ = sql"UPDATE record_changes SET created_at = unixepoch() - 61".exec()?
+        forget_old_changes()?
+        assert last_change()? == 0
+        new_note(1, "Three")?
+        assert last_change()? > last
+
+        // A resource that is no longer watched loses its triggers.
+        watch([])?
+        let before = last_change()?
+        new_note(1, "Four")?
+        assert last_change()? == before
+    }
+}
+
+test "only the owner's streams hear about a change, until their token is revoked" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}), Streams.Memory(0),
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+        youngblood.accounts.Auth.Sessions(youngblood.accounts.HashCost.for_tests()),
+    } {
+        watch(youngblood.Plan.load()?.resources)?
+        let ada = youngblood.accounts.create_user("ada@example.com", "Ada")?.id
+        let grace = youngblood.accounts.create_user("grace@example.com", "Grace")?.id
+        for (slot, user) in [(1u32, ada), (2u32, grace)] {
+            let token = youngblood.accounts.create_access_token("notes", user, "Phone")?.value
+            assert Streams.open(Stream { conn: conn(slot), user_id: user, token })
+        }
+
+        new_note(ada, "One")?
+        new_note(ada, "Two")?
+        send_changes()?
+        assert sent() == ["1 changed {\"resource\":\"notes\"}"]
+        send_changes()?
+        assert sent().is_empty()
+
+        let _ = sql"DELETE FROM access_tokens WHERE user_id = $ada".exec()?
+        new_note(ada, "Three")?
+        send_changes()?
+        assert sent() == ["1 signed_out {}"]
+        new_note(ada, "Four")?
+        send_changes()?
+        assert sent().is_empty()
+
+        Streams.close(conn(2))
+        assert Streams.of(grace).is_empty()
+    }
+}
+
+test "a person can only have so many streams" {
+    provide { Streams.Memory(0) } {
+        for i in 0..MAX_STREAMS_PER_PERSON { assert Streams.open(Stream { conn: conn(i.to_u32()), user_id: 1, token: "" }) }
+        assert !Streams.open(Stream { conn: conn(900), user_id: 1, token: "" })
+        assert Streams.open(Stream { conn: conn(901), user_id: 2, token: "" })
+    }
+}
+
+test "a later migration can rename a column of a watched table" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let plan = youngblood.Plan.load()?
+        watch(plan.resources)?
+        let triggers = current_triggers()?
+        assert !triggers.is_empty()
+
+        // Nothing is new at most starts, and then the triggers stay.
+        let migrations = youngblood.test_migrations()
+        assert migrate(migrations.clone())? == 0
+        assert current_triggers()? == triggers
+
+        migrations.push(sql.Migration { version: 100, name: "rename_title", up: "ALTER TABLE notes RENAME COLUMN title TO heading" })
+        assert migrate(migrations)? == 1
+        watch(plan.resources)?
+        assert current_triggers()? == triggers
+    }
+}
+
+/// What `migrate` says when it stops, or an empty text.
+priv fn refusal(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { sql.Error } {
+    try { let _ = migrate(migrations)?; "" } catch { BadMigration { message } => message, _ => ? }
+}
+
+test "a migration that fails is named, and those before it stay" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let good = youngblood.test_migrations()
+        good.push(sql.Migration { version: 100, name: "add_isbn", up: "ALTER TABLE notes ADD COLUMN isbn TEXT" })
+        for up in ["write the SQL here", "UPDATE nothing SET a = 1", "ALTER TABLE notes ADD COLUMN a TEXT; UPDATE notes SET b = 1"] {
+            let all = good.clone()
+            all.push(sql.Migration { version: 101, name: "broken", up: up.clone() })
+            all.push(sql.Migration { version: 102, name: "later", up: "SELECT 1" })
+            let message = refusal(all.clone())?
+            assert message.contains("the migration broken did not run") && !message.contains("later")
+            assert youngblood.db.pending(all)? == 2
+        }
+        assert migrate(good.clone())? == 0
+
+        good[good.len() - 1].up = "ALTER TABLE notes ADD COLUMN isbn TEXT DEFAULT ''"
+        assert refusal(good)?.contains("the migration add_isbn already ran")
+    }
+}
+
+test "without accounts, every stream hears about every change" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}), Streams.Memory(0),
+        sql.sqlite.MemoryWith(migrations: youngblood.web.open_migrations()), youngblood.web.OpenNotes(false),
+        youngblood.accounts.Auth.Sessions(youngblood.accounts.HashCost.for_tests()),
+    } {
+        watch(youngblood.Plan.load()?.resources)?
+        for slot in [1u32, 2] { assert Streams.open(Stream { conn: conn(slot), user_id: youngblood.EVERYONE, token: "" }) }
+        let _ = sql"INSERT INTO open_notes(title) VALUES('Engine')".exec()?
+        send_changes()?
+        assert sent() == ["1 changed {\"resource\":\"notes\"}", "2 changed {\"resource\":\"notes\"}"]
+    }
+}
+
+test "a note that appears after a later one is still sent, once" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}), Streams.Memory(0),
+        sql.sqlite.MemoryWith(migrations: youngblood.web.open_migrations()), youngblood.web.OpenNotes(false),
+        youngblood.accounts.Auth.Sessions(youngblood.accounts.HashCost.for_tests()),
+    } {
+        assert Streams.open(Stream { conn: conn(1), user_id: youngblood.EVERYONE, token: "" })
+        // As when two people save at once on a server, and the second is done first.
+        let _ = sql"INSERT INTO record_changes(id, user_id, resource) VALUES(2, 0, 'notes')".exec()?
+        send_changes()?
+        assert sent().len() == 1
+        let _ = sql"INSERT INTO record_changes(id, user_id, resource) VALUES(1, 0, 'books')".exec()?
+        send_changes()?
+        assert sent() == ["1 changed {\"resource\":\"books\"}"]
+        send_changes()?
+        assert sent().is_empty()
+    }
+}

@@ -1,0 +1,21 @@
+feature_name: email
+purpose: "Sending email through the job queue, behind a replaceable Mailer service."
+
+entry_points:
+  - lib/mail/mail.blood
+  - lib/mail/delivery.blood
+  - lib/mail/smtp.blood
+  - lib/mail/provider.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "App code calls youngblood.mail.send(Email) → job youngblood.email → Mailer.deliver → a file in mail/, SMTP with TLS to a provider when <ID>_SMTP_HOST is set, or SMTP to a server on this computer when only <ID>_SMTP_PORT is set"
+  error: "Bad address or subject → Refusal at once; server away or 4xx → tried again; 5xx → the job is marked failed; no encryption, a bad certificate or a refused password → tried again, nothing sent"
+
+related_features:
+  - jobs (queue, retries and the list of failures in the admin)
+  - app_contract (settings <ID>_SMTP_HOST, _SMTP_PORT, _SMTP_USER, _SMTP_PASSWORD and _MAIL_FROM)
+
+notes: "An app's main provides youngblood.mail.FromSettings, or a Mailer layer of its own. provider.blood uses http.Socket over tls.io (TLS 1.3 only, system roots, and SSL_CERT_FILE is not read): TLS from the start on 465, else STARTTLS, never without encryption. It offers AUTH PLAIN, then LOGIN. Password shows as (hidden), and reasons never repeat answers to AUTH. Without a host, smtp.blood is unencrypted, so it only connects to this computer. Plain text only. Messages can hold secret links, so files are for their owner only and the admin hides job arguments."

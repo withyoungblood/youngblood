@@ -1,0 +1,21 @@
+feature_name: loans
+purpose: "Keeping loans that everyone who uses the app can change, through pages, the JSON API, MCP tools and the admin."
+
+entry_points:
+  - features/loans/resource.blood
+  - features/loans/pages.blood
+  - features/loans/api.blood
+  - features/loans/tools.blood
+  - features/loans/loans.blood
+  - apps/shared/loans.blood
+
+apps:
+  - bookshelf
+
+user_flow:
+  primary: "Person → /loans → add, open, edit or delete → model function checks the input → list"
+  error: "Bad input → the form again with a message, or 422; no such loan → 404"
+
+related_features:
+  - bookshelf (registers the resource and its migration in app.blood)
+  - books (each loan points at one; deleting it deletes the loans)

@@ -1,0 +1,82 @@
+/// The files of apps/desktop. `files` fills in `<<app>>` and the like.
+namespace youngblood_cli.desktop
+
+priv const PACKAGE_BLOOD: str = r#"/// The Mac app. It is a package of its own, so that the server builds without the windowing code.
+Package {
+    name: "<<app>>.desktop"
+    version: "0.1.0"
+    entry: "<<app>>.desktop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "<<app>>.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep {
+            name: "youngblood.desktop"
+            source: <<desktop_source>>
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+        // The window and the Keychain, which only `main` can provide.
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}
+"#
+
+priv const MAIN_BLOOD: str = r#"/// The Mac app. Youngblood's `youngblood.desktop` has the window and the shortcuts, and apps/shared says what is in the app.
+namespace <<app>>.desktop
+
+/// The server that the app signs in to. `<<APP>>_SERVER` replaces it when the app is started from a terminal.
+const SERVER: str = "http://localhost:12080"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
+        youngblood.desktop.start(<<app>>.client.app(), "<<APP>>_SERVER", SERVER)
+    }
+}
+"#
+
+/// `codesign -s -` signs for this computer only. Apple silicon doesn't start an app without a signature.
+priv const BUILD_APP: str = r##"#!/bin/bash
+# Makes "<<label>>.app" in apps/desktop/build. It needs a Mac with Apple silicon, macOS 15, Xcode Command Line Tools 16.3
+# and Blood <<blood>>. The app is signed for this computer only: giving it to other people takes an Apple developer account.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+[ "$(uname -s)" = Darwin ] || { echo "error: a Mac app can only be built on a Mac" >&2; exit 1; }
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org" >&2; exit 1; }
+here="$(cd "$(dirname "$0")" && pwd)"
+bundle="$here/build/<<label>>.app"
+
+rm -rf "$bundle"
+mkdir -p "$bundle/Contents/MacOS"
+cd "$here/.."
+blood pkg fetch
+blood build <<app>>.desktop.main --release -o "$bundle/Contents/MacOS/<<app>>"
+cp "$here/Info.plist" "$bundle/Contents/Info.plist"
+codesign --force --sign - "$bundle"
+echo "Made $bundle"
+"##
+
+priv const INFO_PLIST: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string><<label>></string>
+	<key>CFBundleExecutable</key>
+	<string><<app>></string>
+	<!-- Change this to a name under a domain of yours before you give the app to anyone. -->
+	<key>CFBundleIdentifier</key>
+	<string>local.<<app-name>>.desktop</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>
+"#

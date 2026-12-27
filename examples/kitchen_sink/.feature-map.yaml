@@ -1,0 +1,8 @@
+# Feature Map CLI configuration. See https://featuremaps.org
+features_dir: .features
+apps:
+  - kitchen_sink
+required_sections:
+  - purpose
+  - entry_points
+min_cli_version: "1.0.0"

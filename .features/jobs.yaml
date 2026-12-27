@@ -1,0 +1,22 @@
+feature_name: jobs
+purpose: "Work that runs after a request or on a schedule, from a queue in the app's own database."
+
+entry_points:
+  - lib/jobs/jobs.blood
+  - lib/jobs/queue.blood
+  - lib/jobs/worker.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "App code calls youngblood.jobs.enqueue(name, args) → row in background_jobs → the server's worker thread takes it within a second → App.run_job → row deleted"
+  schedule: "App.jobs lists a job with every_seconds → job_schedules holds its next time → one row queued when that comes, unless the last one is still in the queue"
+  error: "Job fails → waits 30 s, then 2 min, 8 min and so on → after max_attempts it is marked failed → /admin counts it → Run again or Delete"
+
+related_features:
+  - app_contract (App.jobs and App.run_job)
+  - email (delivered by the framework's own job, youngblood.email)
+  - admin (lists background_jobs; Table.attention adds the count and the button)
+
+notes: "One worker thread per server, one job at a time. A job can run twice, because the app may stop before it records the result. A job that has been running for 5 minutes counts as lost and is taken again. Only serving runs jobs, not mcp or create-admin. An app's main has to provide std.tasks.PoolTasks. In tests, call youngblood.jobs.run_due(), which also needs a mailer: provide std.sys.MemFs and youngblood.mail.ToFolder."

@@ -1,0 +1,40 @@
+/// Signing in and out.
+///
+/// The rest of the framework uses the `Auth` service and never looks behind it. To change how sign-in works,
+/// write another layer for `Auth` and provide it in `run.blood`.
+namespace youngblood.accounts
+
+pub service Auth {
+    /// Creates an account and signs it in.
+    fn sign_up(email: str, name: str, password: str) -> SessionToken
+        fails { UserError, PasswordError, AuthUnavailable, sql.Error }
+    /// Signs in, or returns `.None` when the email and password don't match an account.
+    /// Fails with `AccountDisabled` only when the password is right. `client` is the address that the attempt
+    /// came from, or empty when that isn't known. It is used to limit how often a password can be guessed.
+    fn sign_in(email: str, password: str, client: str) -> Option<SessionToken>
+        fails { AccountDisabled, youngblood.limits.TooManyAttempts, AuthUnavailable, sql.Error }
+    /// Sends a link for choosing a new password, if this address has an account. The caller can't tell whether it
+    /// has. `origin` is the app's own address.
+    fn request_reset(email: str, origin: str) fails { sql.Error }
+    /// Sets a new password with the secret from such a link, and ends the user's sessions. Returns whether the link
+    /// was still good.
+    fn reset_password(token: str, password: str) -> bool fails { PasswordError, AuthUnavailable, sql.Error }
+    /// The user that `token` belongs to, or `.None` if it is unknown or has expired, or the account is disabled.
+    fn current_user(token: str) -> Option<youngblood.User> fails { sql.Error }
+    /// Ends the session. Ending one that doesn't exist does nothing.
+    fn sign_out(token: str) fails { sql.Error }
+}
+
+/// The secret that a browser holds while signed in. It has no `Show`, so it can't end up in a log by accident.
+pub struct SessionToken { pub value: str }
+
+@derive(Copy, Eq, Show)
+pub enum PasswordError { TooShort, TooLong }
+
+/// The computer couldn't supply random bytes or hash a password.
+@derive(Copy, Eq, Show)
+pub struct AuthUnavailable {}
+
+/// An admin has disabled this account.
+@derive(Copy, Eq, Show)
+pub struct AccountDisabled {}

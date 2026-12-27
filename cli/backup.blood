@@ -1,0 +1,239 @@
+/// `youngblood backup setup`, and what `deploy` and `doctor` need to know about the backup.
+///
+/// Litestream runs in the app's container and starts the app. It copies each change of the SQLite file to a bucket, and gets the
+/// file from there if the server has none. This part writes its settings and tries the bucket.
+namespace youngblood_cli
+
+/// The key and its secret, on two lines. Git ignores it.
+priv const BACKUP_KEYS_FILE: str = ".kamal/backup_keys"
+priv const BACKUP_GUIDE: str = "https://github.com/youngbloodkit/youngblood/blob/main/docs/backups.md"
+/// Getting a large database takes longer than the 30 seconds that a new version otherwise has to answer.
+priv const RESTORE_SECONDS: u64 = 900
+
+/// Where the copies go. `endpoint` is empty for Amazon S3, and `path` is the folder in the bucket.
+@derive(Eq, Show)
+pub struct Backup { pub bucket: str, pub region_name: str, pub endpoint: str, pub path: str }
+
+pub fn Backup.place(backup: Backup) -> str { "${backup.bucket}/${backup.path}" }
+
+/// The backup in config/deploy.yml, or `.None` if it has none.
+pub fn backup_in(config: str, app: str) -> Option<Backup> {
+    let prefix = "${std.text.upper(app)}_BACKUP"
+    let bucket = value_of(config, "${prefix}_BUCKET:") ?? return .None
+    if bucket.is_empty() { return .None }
+    .Some(Backup {
+        bucket, region_name: value_of(config, "${prefix}_REGION:") ?? "", endpoint: value_of(config, "${prefix}_ENDPOINT:") ?? "",
+        path: value_of(config, "${prefix}_PATH:") ?? app.clone(),
+    })
+}
+
+/// config/deploy.yml with this backup, in place of the one that it had. `.None` if the lines that it goes next to are gone.
+pub fn with_backup(config: str, app: str, backup: Backup) -> Option<str> {
+    let setting = std.text.upper(app)
+    let keys = "    - LITESTREAM_ACCESS_KEY_ID\n    - LITESTREAM_SECRET_ACCESS_KEY"
+    let kept = [row.clone() for row in config.split("\n") if !row.trim().starts_with("${setting}_BACKUP_") && !row.trim().starts_with("- LITESTREAM_")]
+    let has_secrets = kept.any({ row => row == "  secret:" })
+    let made: Vec<str> = []
+    let has_settings = false
+    let has_keys = false
+    for row in kept {
+        if row == "  # secret:" && !has_secrets && !has_keys {
+            made.push("  secret:\n$keys")
+            has_keys = true
+            continue
+        }
+        made.push(row.clone())
+        if row == "  secret:" && !has_keys {
+            made.push(keys.clone())
+            has_keys = true
+        }
+        if row.starts_with("    ${setting}_URL:") && !has_settings {
+            made.push("    ${setting}_BACKUP_BUCKET: ${backup.bucket}\n    ${setting}_BACKUP_PATH: ${backup.path}\n    ${setting}_BACKUP_REGION: ${backup.region_name}")
+            if !backup.endpoint.is_empty() { made.push("    ${setting}_BACKUP_ENDPOINT: ${backup.endpoint}") }
+            has_settings = true
+        }
+    }
+    if !has_settings || !has_keys { return .None }
+    let text = std.text.join(made, "\n")
+    .Some(if value_of(text, "deploy_timeout:").is_some() { text } else { "$text$RESTORE_TIMEOUT" })
+}
+
+/// Lists, writes, reads and deletes, which is what Litestream does.
+priv fn try_bucket(backup: Backup) needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let _ = has_backup(backup)?
+    let file = "/${backup.path}/youngblood-check"
+    let _ = ask_bucket(backup, "PUT", file)?
+    let _ = ask_bucket(backup, "GET", file)?
+    let _ = ask_bucket(backup, "DELETE", file)?
+}
+
+priv fn has_backup(backup: Backup) -> bool needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    ask_bucket(backup, "GET", "?list-type=2&max-keys=1&prefix=${backup.path}%2Fdatabase%2F")?.contains("<Key>")
+}
+
+/// The keys go to curl through its input, so that they aren't in the list of programs. curl signs the request.
+priv const REQUEST: str = r#"{ read -r id; read -r secret; } < "$1"
+if [ "$2" = PUT ]; then set -- "$@" --data-binary youngblood; fi
+method=$2 region=$3 address=$4
+shift 4
+printf 'user = "%s:%s"\n' "$id" "$secret" |
+  curl --silent --show-error --max-time 20 --config - --aws-sigv4 "aws:amz:$region:s3" --request "$method" "$@" --write-out '\n%{http_code}' "$address"
+"#
+
+/// The answer to one request, or a `Problem` that says what is wrong with the bucket or the keys.
+priv fn ask_bucket(backup: Backup, method: str, what: str) -> str needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let server = if backup.endpoint.is_empty() { "https://s3.${backup.region_name}.amazonaws.com" } else { backup.endpoint.clone() }
+    let command = std.sys.command("sh")
+    command.args = ["-c", REQUEST.clone(), "sh", BACKUP_KEYS_FILE.clone(), method.clone(), backup.region_name.clone(), "$server/${backup.bucket}$what"]
+    let done = watch(command, "Asking the bucket ${backup.bucket}", .Out) ?? fail not_started("sh")
+    if status_of(done.status) != 0 { fail problem("cannot reach the bucket ${backup.bucket}. ${done.stderr.trim()}") }
+    let rows = done.stdout.trim().split("\n")
+    let status = rows[rows.len() - 1].clone()
+    if status.starts_with("2") { return done.stdout.clone() }
+    fail problem(bucket_problem(backup, status, done.stdout))
+}
+
+/// S3 answers with XML that has a `Code`, such as NoSuchBucket.
+pub fn bucket_problem(backup: Backup, status: str, answer: str) -> str {
+    let parts = answer.split("<Code>")
+    let code = if parts.len() > 1 { parts[1].split("<")[0].clone() } else { "status $status" }
+    match code {
+        "NoSuchBucket" => "there is no bucket ${backup.bucket}. Create it, or correct its name.",
+        "InvalidAccessKeyId" | "SignatureDoesNotMatch" => "the bucket ${backup.bucket} refuses the keys. Check the access key ID and the secret access key.",
+        "AccessDenied" => "the keys cannot use the bucket ${backup.bucket}. They must be able to list, read, write and delete in it.",
+        "PermanentRedirect" | "AuthorizationHeaderMalformed" => "the bucket ${backup.bucket} is not in the region ${backup.region_name}.",
+        other => "the bucket ${backup.bucket} answers with an error: $other.",
+    }
+}
+
+// Setting it up.
+
+priv fn need_sqlite() needs { std.sys.Fs } fails { Problem } {
+    let database = app_database()
+    if database != .Sqlite { fail problem("youngblood backup is only for SQLite, and this app uses ${database.label()}. To back that up, see $BACKUP_GUIDE") }
+}
+
+priv fn setup_backup() -> u8 needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let app = app_name()?
+    need_sqlite()?
+    if !can_ask() { fail problem("youngblood backup setup asks for the bucket and its keys, so it needs a terminal.") }
+    add_deploy_files(app, .Sqlite, false)?
+    let config = read_config()?
+    let dockerfile = std.sys.Fs.read_text("Dockerfile") ?? fail problem("cannot read Dockerfile.")
+    let secrets = std.sys.Fs.read_text(".kamal/secrets") ?? fail problem("cannot read .kamal/secrets.")
+    let next_dockerfile = with_rclone(with_litestream(dockerfile, app) ?? fail changed_by_hand("Dockerfile"), app) ?? fail changed_by_hand("Dockerfile")
+    let before = backup_in(config, app)
+
+    say("The database and the uploaded files go to a bucket of Amazon S3, or of a service that works like it.")
+    say("Create a private bucket first, and a key that can read and write only that bucket.\n")
+    let bucket = ask_part("Name of the bucket:", "", is_bucket)?
+    let endpoint = ask_part("Address of the service, such as https://ACCOUNT.r2.cloudflarestorage.com (Enter for Amazon S3):", "", is_endpoint)?
+    let region_name = if endpoint.is_empty() { ask_part("Region, such as eu-north-1:", "", is_region)? } else { ask_part("Region (Enter if the service has none):", "us-east-1", is_region)? }
+    let backup = Backup { bucket, region_name, endpoint, path: match before { .Some(b) => b.path.clone(), .None => app.clone() } }
+    if with_backup(config, app, backup).is_none() { fail changed_by_hand(DEPLOY_FILE) }
+    if backup.endpoint.starts_with("http://") { warn("warning: this address has no encryption. Others on the network can read the data.") }
+    let id = ask_part("Access key ID:", "", is_key)?
+    let secret = ask_secret("Secret access key (it stays hidden):")?
+    if !is_key(secret) { fail problem("that is not a secret access key. Nothing changed.") }
+
+    let old_keys = std.sys.Fs.read_text(BACKUP_KEYS_FILE) ?? ""
+    ignore_keys()?
+    write_private(BACKUP_KEYS_FILE, "$id\n$secret\n")?
+    try {
+        try_bucket(backup)?
+        // An empty server starts with what is there, and two apps in one place ruin the backup of both.
+        while before != .Some(backup.clone()) && has_backup(backup)? {
+            if ask_yes("${backup.place()} already has a backup. Is it from this app?")? { break }
+            backup.path = ask_part("Another folder in the bucket, such as ${app}_2:", "", is_folder)?
+        }
+    } catch { Problem { message } => {
+        if old_keys.is_empty() { std.sys.Fs.remove(BACKUP_KEYS_FILE) ?? () } else { write_private(BACKUP_KEYS_FILE, old_keys)? }
+        fail problem(message)
+    } }
+    write_config(with_backup(config, app, backup) ?? fail changed_by_hand(DEPLOY_FILE))?
+    std.sys.Fs.write("Dockerfile", std.bytes.of_str(next_dockerfile)) ?? fail problem("cannot write Dockerfile.")
+    if !secrets.contains("LITESTREAM_ACCESS_KEY_ID=") {
+        std.sys.Fs.write(".kamal/secrets", std.bytes.of_str("$secrets$BACKUP_SECRETS")) ?? fail problem("cannot write .kamal/secrets.")
+    }
+    say("")
+    say_done("The bucket works. The backup goes to ${backup.place()}.")
+    say("The keys are in $BACKUP_KEYS_FILE. Git ignores it, so keep a copy in a safe place.")
+    say("\nTo start the backup:\n\n  git add --all . && git commit -m \"Back up the app\"\n  youngblood deploy")
+    0
+}
+
+priv fn changed_by_hand(path: str) -> Problem {
+    problem("cannot add the backup to $path, because someone changed the lines that it goes next to. Nothing changed. To add it by hand, see $BACKUP_GUIDE")
+}
+
+/// Asks until the answer is right. An empty one means `usual`.
+priv fn ask_part(question: str, usual: str, is_right: (str) -> bool) -> str needs { std.sys.Stdio } fails { Problem } {
+    let answer = ask(question)?
+    if answer.is_empty() { answer = usual.clone() }
+    while !is_right(answer) {
+        say("That is not valid. Try again, or press Ctrl-C to stop.")
+        answer = ask(question)?
+        if answer.is_empty() { answer = usual.clone() }
+    }
+    answer
+}
+
+/// Like `ask`, but the terminal doesn't show what is typed. The shell turns that on again, also after Ctrl-C.
+priv fn ask_secret(question: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$question ") ?? ()
+    let command = std.sys.command("sh")
+    command.args = ["-c", "trap 'stty echo' EXIT; trap 'exit 1' INT TERM; stty -echo; IFS= read -r typed; printf %s \"$$typed\""]
+    let answer = try {
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+        child.close()?
+    } catch { _ => fail not_started("sh") }
+    say("")
+    if status_of(answer.status) != 0 { fail problem("there was no answer.") }
+    answer.stdout.trim()
+}
+
+// These get into YAML, a shell and an address, so they can only have characters that mean nothing there.
+
+priv fn only_has(text: str, more: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        let is_plain = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if !is_plain && !std.bytes.of_str(more).contains(b) { return false }
+    }
+    !text.is_empty() && !text.starts_with("-")
+}
+
+pub fn is_bucket(text: str) -> bool { text.len() >= 3 && only_has(text, ".-") && !text.starts_with(".") }
+pub fn is_region(text: str) -> bool { only_has(text, "-") }
+pub fn is_folder(text: str) -> bool { only_has(text, "_-") }
+pub fn is_key(text: str) -> bool { only_has(std.text.lower(text), "+/=_-.") }
+
+/// Empty for Amazon S3. Without a path, because the bucket comes after it.
+pub fn is_endpoint(text: str) -> bool {
+    if text.is_empty() { return true }
+    for start in ["https://", "http://"] {
+        if text.starts_with(start) { return is_host("${text[start.len()..text.len()]}") }
+    }
+    false
+}
+
+/// An app from before has a .gitignore that doesn't know the keys. It has to, before the file is there.
+priv fn ignore_keys() needs { std.sys.Fs } fails { Problem } {
+    let path = ".kamal/.gitignore"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.split("\n").any({ row => row.trim() == "/backup_keys" }) { return }
+    let start = if text.is_empty() || text.ends_with("\n") { text } else { "$text\n" }
+    std.sys.Fs.write(path, std.bytes.of_str("$start/backup_keys\n")) ?? fail problem("cannot write $path.")
+}
+
+/// A file that only this person can read. It replaces the old one in one step.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    let next = "$path.new"
+    try {
+        if std.sys.Fs.exists(next)? { std.sys.Fs.remove(next)? }
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, 384)? // 0600
+        let written = try std.sys.Fs.write_all(file, std.bytes.of_str(text))
+        std.sys.Fs.close(move file)?
+        written?
+        std.sys.Fs.rename(next, path)?
+    } catch { _ => fail problem("cannot write $path.") }
+}

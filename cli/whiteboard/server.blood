@@ -1,0 +1,244 @@
+/// The server behind the page. It reads and writes whiteboard.html, and knows nothing about what is in it.
+namespace youngblood_cli.whiteboard
+
+priv const PAGE: u32 = 0
+priv const STYLE: u32 = 1
+priv const SCRIPT: u32 = 2
+priv const NAME: u32 = 3
+priv const READ: u32 = 4
+priv const SAVE: u32 = 5
+priv const STOP: u32 = 6
+
+pub const NAME_PATH: str = "/name"
+pub const STOP_PATH: str = "/stop"
+priv const MAX_BYTES: u64 = 4_194_304
+priv const TICK_MS: u64 = 1_000
+/// An open page asks for the file several times a second, so this long after the last one was closed the server stops.
+/// Browsers slow down a page in the background to about one request a minute.
+priv const IDLE_TICKS: u64 = 1_800
+/// How long after a save to look for what others wrote at the same moment, and how often if they go on.
+priv const WAIT_MS: i64 = 50
+priv const MAX_WAITS: u64 = 20
+/// What the count is set to when someone stops the whiteboard.
+priv const STOPPED: u64 = 1_000_000_000
+
+/// The page runs one script of its own and loads nothing else, so nothing in the file can run.
+priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// What the page shows. `version` stands for the text, and a save names the one that it is based on.
+@derive(std.Json)
+priv struct Whiteboard { version: str, text: str, features: Vec<MappedBox> }
+
+/// Counts the time since the last request in ticks, so that a computer that was asleep doesn't count as idle.
+pub service Idle {
+    fn reset()
+    /// Returns how many ticks there have been since the last request.
+    fn tick() -> u64
+    /// Makes the next tick stop the server, also if an open page asks for something before that.
+    fn stop()
+}
+
+pub layer Idle.Counter: Idle {
+    let ticks: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    defer forget(move ticks)
+
+    fn reset() { std.sync.Mutex.with<u64, ()>(ticks, |mut t: u64| { if t < STOPPED { t = 0 } }) }
+    fn tick() -> u64 { std.sync.Mutex.with<u64, u64>(ticks, |mut t: u64| -> u64 { t += 1; t }) }
+    fn stop() { std.sync.Mutex.with<u64, ()>(ticks, |mut t: u64| { t = STOPPED }) }
+}
+
+priv fn forget(move ticks: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner<u64>(move ticks) }
+
+/// Also stops when the folder has been deleted, because nothing could find this whiteboard to stop it then.
+pub layer StopWhenIdle: http.Ticker needs { Idle, std.sys.Fs } {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if Idle.tick() > IDLE_TICKS || is_folder_gone() { .Stop } else { .Continue } }
+}
+
+priv fn is_folder_gone() -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.resolve(".")?
+        false
+    } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+}
+
+pub layer Server(port: u16): http.App needs { Idle, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", PAGE)?
+        b.add(.Get, "/whiteboard.css", STYLE)?
+        b.add(.Get, "/whiteboard.js", SCRIPT)?
+        b.add(.Get, NAME_PATH, NAME)?
+        b.add(.Get, "/whiteboard", READ)?
+        b.add(.Post, STOP_PATH, STOP)?
+        b.add_with_plan(.Put, "/whiteboard", SAVE, http.BodyPlan.Buffer { max_bytes: .Some(MAX_BYTES) })?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        respond(req, port)
+            .with_header("Content-Security-Policy", POLICY)
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "no-referrer")
+            .with_header("Cross-Origin-Resource-Policy", "same-origin")
+            .with_header("Cache-Control", "no-store")
+    }
+}
+
+priv fn respond(req: http.Request, port: u16) -> http.Response needs { Idle, std.sys.Clock, std.sys.Fs } {
+    // Another website can point its own name at this computer, and its pages could then read the answers. The browser
+    // still sends that name here, so only this computer's names are answered.
+    let host = req.header("host") ?? ""
+    if host != "localhost:$port" && host != "127.0.0.1:$port" { return http.Response.text(403, "This whiteboard is only for this computer.") }
+    if http.unmatched_response(req) is .Some(refused) { return refused }
+    match req.route_id() {
+        // Asking whether the whiteboard runs doesn't keep it running.
+        NAME => return http.Response.text(200, name()),
+        _ => Idle.reset(),
+    }
+    match req.route_id() {
+        PAGE => http.Response.text(200, PAGE_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        STYLE => http.Response.text(200, PAGE_STYLE.clone()).with_content_type("text/css; charset=utf-8"),
+        SCRIPT => http.Response.text(200, PAGE_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8"),
+        SAVE => {
+            // Browsers add this to every request that changes something, and other websites can't change it.
+            if req.header("origin") != .Some("http://$host") { return http.Response.text(403, "Only the whiteboard page can save.") }
+            save(req)
+        }
+        STOP => {
+            if req.header("origin") != .Some("http://$host") { return http.Response.text(403, "Use youngblood whiteboard stop.") }
+            Idle.stop()
+            http.Response.text(200, "")
+        }
+        _ => read(req),
+    }
+}
+
+/// Tells one whiteboard from another, for `youngblood whiteboard` to find the one that is running. The folder is looked up each time,
+/// because someone can rename or delete it and make another one in its place.
+priv fn name() -> str needs { std.sys.Fs } { name_of(std.sys.Fs.resolve(".") ?? "a folder that is gone") }
+
+priv fn read(req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let text = match current() { .Ok(text) => text, .Err(refused) => return refused }
+    let maps = read_maps()
+    let all = text.clone()
+    for map in maps { all.push(map.text) }
+    // Most answers are that nothing has changed.
+    let tag = "\"${version_of(all)}\""
+    if req.header("if-none-match") == .Some(tag.clone()) { return http.Response.empty(304).with_header("ETag", tag) }
+    answer(200, text, maps).with_header("ETag", tag)
+}
+
+/// Saves the text if the file is still the one that it is based on. If not, the answer is what the file has now, and the
+/// page makes the person's change again in that.
+priv fn save(req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    let edited = std.bytes.to_str(req.body_bytes()) ?? return http.Response.text(400, "The drawing isn't UTF-8 text.")
+    let text = match current() { .Ok(text) => text, .Err(refused) => return refused }
+    if req.header("if-match") != .Some(version_of(text)) { return answer(409, text, read_maps()) }
+    match try replace(text, edited) {
+        .Ok(.Saved(now)) => answer(200, now, read_maps()),
+        .Ok(.Refused(now)) => answer(409, now, read_maps()),
+        .Err(_) => http.Response.text(500, "$FILE could not be written."),
+    }
+}
+
+/// What came of a save, with the text that the file has now. `Refused` means that someone else wrote at the same moment and the
+/// new text isn't in there.
+@derive(Eq, Show)
+priv enum Replaced { Saved(str), Refused(str) }
+
+/// Replaces the file in one step, so that nobody reads half of it.
+///
+/// A program that opened the file before that still writes to the old one, as `cat >> whiteboard.html` can. So this keeps the
+/// old one open, and puts back what arrives there.
+priv fn replace(text: str, edited: str) -> Replaced needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    // The file itself, if whiteboard.html is a link to it.
+    let path = std.sys.Fs.resolve(FILE)?
+    let old = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move old) ?? ()
+    swap(old, path, text, edited)?
+}
+
+priv fn swap(old: std.os.Fd, path: str, text: str, edited: str) -> Replaced
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let staged = "$path.saving"
+    try {
+        write_new(staged, edited, std.sys.Fs.stat_fd(old)?.mode.to_u32() & 511)? // 0777
+        // Writing took a moment, so this looks once more.
+        let now = whole(path)?
+        if now != text {
+            std.sys.Fs.remove(staged)?
+            return .Refused(now)
+        }
+        std.sys.Fs.rename(staged, path)?
+    } catch {
+        error => {
+            std.sys.Fs.remove(staged) ?? ()
+            fail error
+        }
+    }
+    put_back(old, path, text, edited)?
+}
+
+priv fn write_new(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Left behind if the whiteboard was killed while it saved.
+    std.sys.Fs.remove(path) ?? ()
+    let opened = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let written = try {
+        std.sys.Fs.write_all(opened, std.bytes.of_str(text))?
+        std.sys.Fs.sync(opened, .Ordered)?
+    }
+    std.sys.Fs.close(move opened)?
+    written?
+}
+
+/// Waits until nobody writes to the old file any more, and then moves what is new there to the file at `path`.
+priv fn put_back(old: std.os.Fd, path: str, text: str, edited: str) -> Replaced
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let late = text.clone()
+    for _ in 0..MAX_WAITS {
+        std.sys.Clock.sleep(std.time.millis(WAIT_MS))
+        let now = whole_of(old)?
+        if now == late && !now.is_empty() { break }
+        late = now
+    }
+    // An empty one is from a program that has made room for its text and not written it.
+    if late == text || late.is_empty() { return .Saved(edited.clone()) }
+    if late.starts_with(text) {
+        // Usually it is a new box at the end, and that fits with whatever the page saved.
+        let end = std.sys.Fs.open(path, .Append)?
+        let added = try std.sys.Fs.write_all(end, std.bytes.of_str(late[text.len()..]))
+        std.sys.Fs.close(move end)?
+        added?
+        return .Saved(whole(path)?)
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(late))?
+    .Refused(late)
+}
+
+priv fn whole(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move opened) ?? ()
+    whole_of(opened)?
+}
+
+priv fn whole_of(file: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, std.sys.Fs.size(file)?, mut bytes)?
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+priv fn current() -> Result<str, http.Response> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(FILE)?) } catch {
+        std.sys.IoError { .. } => .Err(http.Response.text(404, "$FILE is gone. Run youngblood whiteboard to make a new one.")),
+        std.Malformed { .. } => .Err(http.Response.text(500, "$FILE isn't UTF-8 text.")),
+    }
+}
+
+priv fn answer(status: u16, text: str, maps: Vec<MapFile>) -> http.Response {
+    let body = std.json.encode<Whiteboard>(Whiteboard { version: version_of(text), text: text.clone(), features: boxes_of(maps) })
+    http.Response.text(status, body).with_content_type("application/json")
+}
+
+pub fn version_of(text: str) -> str { "${std.hash.xxh64(std.bytes.of_str(text), 0)}" }

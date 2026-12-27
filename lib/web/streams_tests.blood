@@ -1,0 +1,69 @@
+namespace youngblood.web
+
+test "a stream opens for a session or a token, and for nobody else" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}),
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp, youngblood.live.Streams.Memory(0),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()),
+            http.Exchange.FromAppGated, WithStreams(site.clone(), plan.clone()),
+        } {
+            let server = http.TestServer.new()?
+            let path = "/api/v1/changes"
+            assert server.get(path).status == 401
+            assert server.call(http.TestReq.get(path).header("Authorization", "Bearer made-up")).status == 401
+            assert youngblood.live.Streams.of(1).is_empty()
+
+            let session = youngblood.accounts.Auth.sign_up("ada@example.com", "Ada", "correct horse battery")?.value
+            let token = youngblood.accounts.create_access_token("notes", 1, "Phone")?.value
+            for (name, value) in [("Cookie", "notes_session=$session"), ("Authorization", "Bearer $token")] {
+                let answer = server.call(http.TestReq.get(path).header(name, value))
+                assert answer.status == 200
+                assert (answer.header("content-type") ?? "").starts_with("text/event-stream")
+            }
+            assert youngblood.live.Streams.of(1).len() == 2
+            // Pages with live updates may run live.js. Connect and the API docs run a script of their own. A game runs wasm.
+            for (page, runs_script) in [("/notes", true), ("/connect", false), ("/", false), ("/notes/99", false), ("/play", false)] {
+                let answer = server.call(http.TestReq.get(page).header("Cookie", "notes_session=$session"))
+                assert answer.body_text()?.contains("/live.js") == runs_script
+                let allows_script = runs_script || page == "/play" || page == "/connect"
+                assert (answer.header("content-security-policy") ?? "").contains("script-src 'self'") == allows_script
+                assert (answer.header("content-security-policy") ?? "").contains("'wasm-unsafe-eval'") == (page == "/play")
+                assert answer.body_text()?.contains(youngblood.mcp.SCRIPT_PATH) == (page == "/connect")
+            }
+            // Other requests still reach the app.
+            assert server.get("/sign-in").status == 200
+        }
+    }
+}
+
+test "without accounts, a stream opens for everyone at the app's own address" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}),
+        sql.sqlite.MemoryWith(migrations: open_migrations()), OpenNotes(false), youngblood.live.Streams.Memory(0),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()),
+            http.Exchange.FromAppGated, WithStreams(site.clone(), plan.clone()),
+        } {
+            let server = http.TestServer.new()?
+            let path = "/api/v1/changes"
+            assert server.call(http.TestReq.get(path).host("evil.example")).status == 403
+            assert youngblood.live.Streams.of(youngblood.EVERYONE).is_empty()
+            assert server.call(http.TestReq.get(path).host("localhost")).status == 200
+            assert youngblood.live.Streams.of(youngblood.EVERYONE).len() == 1
+            assert server.call(http.TestReq.get("/notes").host("localhost")).body_text()?.contains("/live.js")
+        }
+    }
+}

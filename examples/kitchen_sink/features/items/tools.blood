@@ -1,0 +1,50 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace kitchen_sink.items
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_items", "List items", .Reads, "Lists the items that the user can read.", "", [])?,
+        youngblood.mcp.describe("create_item", "Create an item", .Adds,
+            "Saves a new item. Check list_items first.",
+            r#""title":{"type":"string"},"subtitle":{"type":"string"},"description":{"type":"string"},"notes":{"type":"string"},"quantity":{"type":"integer"},"rating":{"type":"integer"},"is_featured":{"type":"boolean"},"starts_at":{"type":"integer","description":"Unix seconds"},"ends_at":{"type":"integer","description":"Unix seconds"},"category_id":{"type":"integer","description":"An id from list_categories"},"person_id":{"type":"integer","description":"An id from list_people"}"#, ["title", "description", "quantity", "starts_at", "category_id"])?,
+        youngblood.mcp.describe("update_item", "Update an item", .Replaces,
+            "Changes one of the user's items. Leave a field out to keep its current value. Null empties an optional number, time, file or reference.",
+            r#""id":{"type":"integer","description":"An id from list_items"},"changes":{"type":"object","properties":{"title":{"type":"string"},"subtitle":{"type":"string"},"description":{"type":"string"},"notes":{"type":"string"},"quantity":{"type":"integer"},"rating":{"type":["integer","null"]},"is_featured":{"type":"boolean"},"starts_at":{"type":"integer","description":"Unix seconds"},"ends_at":{"type":["integer","null"],"description":"Unix seconds"},"category_id":{"type":"integer","description":"An id from list_categories"},"person_id":{"type":["integer","null"],"description":"An id from list_people"},"updated_at":{"type":"integer","description":"What list_items said. The change is refused if the item has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ItemChanges { id: i64, changes: ItemUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_items" => youngblood.mcp.answer(item_list(list_items(viewer)?)),
+        "create_item" => {
+            let args = call.decode<NewItem>()?
+            let input = ItemInput {
+                title: args.title,
+                subtitle: args.subtitle,
+                description: args.description,
+                notes: args.notes,
+                quantity: .Some(args.quantity),
+                rating: args.rating,
+                is_featured: args.is_featured,
+                starts_at: .Some(args.starts_at),
+                ends_at: args.ends_at,
+                category_id: .Some(args.category_id),
+                person_id: args.person_id,
+            }
+            youngblood.mcp.answer(item_json(create_item(viewer, input)?))
+        }
+        "update_item" => {
+            let args = call.decode<ItemChanges>()?
+            let old = get_item(viewer, args.id)?
+            youngblood.mcp.answer(item_json(update_item(viewer, old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

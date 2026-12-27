@@ -1,0 +1,143 @@
+/// Reads `config/database.yml`, where an app says which database it uses in development, in tests and in production.
+///
+/// Blood can't read YAML, so this reads the part of it that such a file needs: sections with a `name: value` on each line,
+/// comments and quotes. Anything else is refused with its line, instead of being guessed at. No message repeats a value,
+/// because it can be a password.
+namespace youngblood
+
+pub const DATABASE_FILE: str = "config/database.yml"
+priv const SERVER_SETTINGS: str = "host, port, database, username, password, options or url"
+
+/// `is_variable` means that `value` is the name of an environment variable.
+priv struct FileSetting { name: str, value: str, is_variable: bool, row: u64 }
+
+priv struct FileSection { name: str, settings: Vec<FileSetting>, row: u64 }
+
+priv fn wrong_line(row: u64, message: str) -> BadSettings { BadSettings { message: "$DATABASE_FILE, line $row: $message" } }
+
+priv fn parse_database_file(text: str) -> Vec<FileSection> fails { BadSettings } {
+    let sections: Vec<FileSection> = []
+    let row: u64 = 0
+    for full in text.split("\n") {
+        row += 1
+        let content = full.trim()
+        if content.is_empty() || content.starts_with("#") || content == "---" { continue }
+        if full.starts_with("\t") { fail wrong_line(row, "the line starts with a tab. Use spaces.") }
+        let colon = content.find(":") ?? fail wrong_line(row, "the line is not a setting. Write name: value.")
+        let name = content[0..colon].trim()
+        let rest = "${content[colon + 1..content.len()]}"
+        let is_name = !name.is_empty() && !["\"", "'", " ", "-", "<", "&", "{", "#"].any({ c => name.contains(c) })
+        if !is_name || !(rest.is_empty() || rest.starts_with(" ") || rest.starts_with("\t")) { fail wrong_line(row, "the line is not a setting. Write name: value, with a space after the colon.") }
+        let (value, is_variable) = file_value(rest.trim(), row)?
+        if !full.starts_with(" ") {
+            if !value.is_empty() { fail wrong_line(row, "$name is not in a section. Put it below development: and start the line with two spaces.") }
+            if sections.any({ s => s.name == name }) { fail wrong_line(row, "the section $name is there two times. Delete one.") }
+            sections.push(FileSection { name, settings: [], row })
+            continue
+        }
+        if sections.is_empty() { fail wrong_line(row, "$name is not in a section. Put it below development:.") }
+        let last = sections.len() - 1
+        if sections[last].settings.any({ s => s.name == name }) { fail wrong_line(row, "${sections[last].name} has $name two times. Delete one.") }
+        sections[last].settings.push(FileSetting { name, value, is_variable, row })
+    }
+    sections
+}
+
+/// The value without its quotes or the comment after it, and whether it names an environment variable.
+priv fn file_value(text: str, row: u64) -> (str, bool) fails { BadSettings } {
+    if text.is_empty() || text.starts_with("#") { return ("", false) }
+    for quote in ["'", "\""] {
+        if !text.starts_with(quote) { continue }
+        let end = text.find_from(quote, 1) ?? fail wrong_line(row, "the value has no quote at the end. Add it.")
+        let after = "${text[end + 1..text.len()]}"
+        let value = "${text[1..end]}"
+        // In YAML, these stand for another character.
+        if after.starts_with("'") || (quote == "\"" && value.contains("\\")) {
+            fail wrong_line(row, "the value has a quote or a backslash in it. Put it in an environment variable, and write $$ and the name of the variable.")
+        }
+        if !after.trim().is_empty() && !after.starts_with(" #") { fail wrong_line(row, "there is text after the last quote. Delete it.") }
+        return (value, false)
+    }
+    let value = text.split(" #")[0].trim()
+    if ["&", "*", "[", "{", "|", ">", "!", "%", "@", "`", "<"].any({ c => value.starts_with(c) }) || value.contains(": ") {
+        fail wrong_line(row, "the value has a special character. Put single quotes around the value.")
+    }
+    if !value.starts_with("$$") { return (value, false) }
+    let name = "${value[1..value.len()]}"
+    if name.is_empty() || !is_variable_name(name) {
+        fail wrong_line(row, "$$ starts the name of an environment variable, and this is not one. Put single quotes around the value to use it as text.")
+    }
+    (name, true)
+}
+
+priv fn is_variable_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+/// The file or address that a section names, or `.None` if there is no file.
+priv fn database_in_file(environment: str, kind: Database) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { BadSettings } {
+    if !(std.sys.Fs.exists(DATABASE_FILE) ?? false) { return .None }
+    let text = std.sys.Fs.read_text(DATABASE_FILE) catch { _ => fail BadSettings { message: "cannot read $DATABASE_FILE." } }
+    let sections = parse_database_file(text)?
+    for section in sections {
+        if section.name == environment { return .Some(database_of(section, kind)?) }
+    }
+    let names = std.text.join([s.name.clone() for s in sections], ", ")
+    fail BadSettings { message: "$DATABASE_FILE has no section $environment. ${if names.is_empty() { "Add it." } else { "Its sections are $names." }}" }
+}
+
+priv fn database_of(section: FileSection, kind: Database) -> str needs { std.sys.Env } fails { BadSettings } {
+    let known: Vec<str> = if kind == .Sqlite { ["database"] } else { ["host", "port", "database", "username", "password", "options", "url"] }
+    let values = Map.new<str, str>()
+    let rows = Map.new<str, u64>()
+    for s in section.settings {
+        if !known.contains(s.name) {
+            fail wrong_line(s.row, if kind == .Sqlite { "${s.name} is not a setting for SQLite. Use only database, the name of the file." } else { "${s.name} is not a setting. Use $SERVER_SETTINGS." })
+        }
+        let value = if s.is_variable {
+            std.sys.Env.var(s.value) ?? fail wrong_line(s.row, "the environment variable ${s.value} has no value. Set it when you start the app.")
+        } else { s.value.clone() }
+        rows.insert(s.name.clone(), s.row)
+        if !value.is_empty() { values.insert(s.name.clone(), value) }
+    }
+    if values.lookup("url") is .Some(url) {
+        if values.len() > 1 { fail wrong_line(section.row, "${section.name} has a url and other settings. Use only one of the two.") }
+        if !is_address_for(url, kind) { fail wrong_line(rows.lookup("url") ?? section.row, "url must be ${example_address(kind)}.") }
+        return url
+    }
+    let .Some(database) = values.lookup("database") else { fail wrong_line(section.row, "${section.name} has no database. Add its name.") }
+    if kind == .Sqlite {
+        if !is_address_for(database, kind) { fail wrong_line(rows.lookup("database") ?? section.row, "database must be ${example_address(kind)}.") }
+        return database
+    }
+    let host = values.lookup("host") ?? if kind == .Mysql { "127.0.0.1" } else { "localhost" }
+    if ["/", "@", "?", "#", " "].any({ c => host.contains(c) }) { fail wrong_line(rows.lookup("host") ?? section.row, "host must be only the name of a computer, such as localhost.") }
+    if host.contains(":") && !host.starts_with("[") {
+        // An IPv6 address has several colons. With one, it is a host and a port.
+        if host.split(":").len() == 2 { fail wrong_line(rows.lookup("host") ?? section.row, "host has a port in it. Put the port on its own line, such as port: 5432.") }
+        host = "[$host]"
+    }
+    let port = std.num.parse_u64(values.lookup("port") ?? if kind == .Mysql { "3306" } else { "5432" }) ?? 0
+    if port == 0 || port > 65_535 { fail wrong_line(rows.lookup("port") ?? section.row, "port must be a number from 1 to 65535.") }
+    let who = ""
+    std.enc.push_percent(mut who, values.lookup("username") ?? default_user(kind), .Component)
+    if values.lookup("password") is .Some(password) {
+        who.push(":")
+        std.enc.push_percent(mut who, password, .Component)
+    }
+    let path = ""
+    std.enc.push_percent(mut path, database, .Component)
+    let options = match values.lookup("options") { .Some(o) => "?$o", .None => "" }
+    "${if kind == .Mysql { "mysql" } else { "postgres" }}://$who@$host:$port/$path$options"
+}
+
+/// The server that `blood test` uses: the one in TEST_DATABASE_URL, or else in the section `test` of `config/database.yml`.
+/// Empty if neither says, and then it is the one on this computer.
+pub fn test_database(kind: Database) -> str needs { std.sys.Env, std.sys.Fs } fails { BadSettings } {
+    if std.sys.Env.var("TEST_DATABASE_URL") is .Some(address) { return address }
+    database_in_file("test", kind)? ?? ""
+}

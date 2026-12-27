@@ -1,0 +1,7 @@
+namespace youngblood.admin
+
+test "a day that doesn't exist isn't taken for a later one" {
+    for text in ["2026-02-30", "2026-02-29T10:00", "2026-04-31 10:00", "2026-13-01", "soon", "", "2026-02-28T25:00"] { assert "$text ${seconds_of(text).is_none()}" == "$text true" }
+    assert seconds_of("2028-02-29") == .Some(1_835_395_200)
+    assert seconds_of(" 1970-01-02T00:01:40 ") == .Some(86_500)
+}

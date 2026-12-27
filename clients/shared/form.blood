@@ -1,0 +1,294 @@
+/// The form that creates or edits a record of any resource. Nothing leaves it by accident: while it holds changes, going
+/// elsewhere in the app asks first.
+///
+/// An edit sends only the fields that changed.
+namespace youngblood.client
+
+pub struct Form {
+    pub resource: Resource,
+    /// The record that it edits, or `.None` for a new one.
+    pub id: Option<i64> = .None,
+    /// Which copy of the record it edits. `.None` replaces any changes that were made since.
+    priv seen: Option<i64> = .None,
+    /// One for each of the resource's fields.
+    pub drafts: Vec<Draft>,
+    /// The reference whose choices are open.
+    pub choosing: Option<u64> = .None,
+    /// The number of the request that saves it, while that is on its way.
+    pub sending: Option<u64> = .None,
+    /// Why it wasn't saved, unless it is empty.
+    pub problem: str = "",
+    /// The columns that a save without an answer sent. The server may have them or not, so the next save sends them
+    /// again, even if the user has put back what was there before.
+    priv unsure: Vec<str> = [],
+    /// The first field to correct, after a save that couldn't be sent, and how many of those there were.
+    pub wrong: Option<u64> = .None,
+    pub tries: u64 = 0,
+    /// The line that gets the focus after `EditLine`.
+    next_line: Option<u64> = .None,
+}
+
+/// What one field of the form holds. Its kind decides which of these it uses.
+pub struct Draft {
+    /// A text, or a number or a time as it was typed.
+    pub text: ui.TextField = ui.TextField {},
+    /// A long text, where the system edits it as a whole.
+    pub long: str = "",
+    /// Grows with every change to `long`, so that the drawing knows.
+    pub revision: u64 = 0,
+    /// The same text as separate lines, or `.None` if it is too long for that.
+    pub lines: Option<Lines> = .None,
+    /// Whether `long` was set after `lines`, and counts.
+    priv is_whole: bool = false,
+    pub flag: bool = false,
+    /// The id of a reference, or a time in Unix seconds.
+    pub number: Option<i64> = .None,
+    /// What the server has.
+    priv before: Value,
+}
+
+/// What a person does to a field.
+enum Edit { Typed(ui.FieldChange), Text(str), Line { line: u64, change: ui.FieldChange }, LineEdit { line: u64, edit: LineEdit }, Flag(bool), Number(Option<i64>) }
+
+fn Form.new(resource: Resource) -> Form {
+    let drafts = [Draft { before: blank(f), lines: if f.kind == .LongText { .Some(Lines.from_text("")) } else { .None } } for f in resource.fields]
+    Form { resource: resource.clone(), drafts }
+}
+
+priv fn blank(f: Field) -> Value {
+    match f.kind { .Text | .LongText => .Text(""), .Flag => .Flag(false), _ => .Empty }
+}
+
+fn Form.edit(resource: Resource, record: Record, zone: Zone) -> Form {
+    let drafts: Vec<Draft> = []
+    for i in 0..resource.fields.len() {
+        let d = Draft { before: record.values[i].clone() }
+        match record.values[i] {
+            .Text(words) => {
+                d.text.set(words)
+                d.long = words.clone()
+                d.lines = if resource.fields[i].kind == .LongText { Lines.if_it_fits(words) } else { .None }
+            }
+            .Number(n) => {
+                d.number = .Some(n)
+                d.text.set(if resource.fields[i].kind == .Time { zone.input_text(n) } else { "$n" })
+            }
+            .Flag(on) => d.flag = on,
+            .Empty => (),
+        }
+        drafts.push(d)
+    }
+    Form { resource: resource.clone(), id: .Some(record.id), seen: record.updated_at, drafts }
+}
+
+/// What a long text holds now.
+pub fn Draft.long_text(d: Draft) -> str {
+    if !d.is_whole && d.lines is .Some(lines) { lines.text() } else { d.long.clone() }
+}
+
+/// What the field holds, or why that can't be sent.
+priv fn Form.value(form: Form, i: u64, zone: Zone) -> Result<Value, str> {
+    let f = form.resource.fields[i]
+    let d = form.drafts[i]
+    let typed = d.text.value.trim()
+    match f.kind {
+        // A field that can't show something, such as a line break, must not count as a change.
+        .Text => .Ok(if d.before is .Text(words) && ui_text(words) == d.text.value { d.before.clone() } else { .Text(typed) }),
+        .LongText => .Ok(.Text(d.long_text())),
+        .Flag => .Ok(.Flag(d.flag)),
+        .File => .Ok(d.before.clone()),
+        .Reference { .. } => .Ok(if d.number is .Some(n) { .Number(n) } else { .Empty }),
+        .Number => {
+            if typed.is_empty() { return .Ok(.Empty) }
+            .Ok(.Number(std.num.parse_i64(typed) ?? return .Err("Enter a whole number for ${f.label}.")))
+        }
+        .Time => {
+            // The field has no seconds, so a time that wasn't touched keeps its own.
+            if d.number is .Some(n) && zone.input_text(n) == typed { return .Ok(.Number(n)) }
+            if typed.is_empty() { return .Ok(.Empty) }
+            .Ok(.Number(zone.parse(typed) ?? return .Err("Enter a date and time for ${f.label}, such as 2026-03-01 14:05.")))
+        }
+    }
+}
+
+/// What a text field makes of `words`.
+priv fn ui_text(words: str) -> str {
+    let field = ui.TextField {}
+    field.set(words)
+    field.value.clone()
+}
+
+/// The fields that differ from what the server has, or may differ. Something that can't be sent yet isn't among them.
+priv fn Form.changes(form: Form, zone: Zone) -> Vec<Change> {
+    let made: Vec<Change> = []
+    for i in 0..form.drafts.len() {
+        let column = form.resource.fields[i].column
+        if form.value(i, zone) is .Ok(value) && (value != form.drafts[i].before || form.unsure.contains(column)) {
+            made.push(Change { column: column.clone(), value: value.clone() })
+        }
+    }
+    made
+}
+
+pub fn Form.is_changed(form: Form, zone: Zone) -> bool {
+    for i in 0..form.drafts.len() { if form.value(i, zone) is .Err(_) { return true } }
+    !form.changes(zone).is_empty()
+}
+
+/// The first thing that the person has to correct, with the place of its field.
+priv fn Form.first_problem(form: Form, zone: Zone) -> Option<(u64, str)> {
+    for i in 0..form.drafts.len() {
+        let f = form.resource.fields[i]
+        let value = match form.value(i, zone) {
+            .Ok(value) => value,
+            .Err(why) => return .Some((i, why)),
+        }
+        if f.is_optional { continue }
+        let name = std.text.lower(f.label)
+        match value {
+            .Text(words) => { if words.trim().is_empty() { return .Some((i, "Enter ${with_article(name)}.")) } }
+            .Empty => return .Some((i, match f.kind {
+                .Time => "Enter a date and time for ${f.label}.",
+                .File => "${f.label} takes a file, which this app can't send. Add this ${form.resource.one} in the web app.",
+                .Reference { .. } => "Choose ${with_article(name)}.",
+                _ => "Enter a number for ${f.label}.",
+            })),
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn open_form(mut s: State, move form: Form, mut cmds: ui.Cmds<Msg>) {
+    if !s.can_edit() || s.form is .Some(_) || s.is_sending() || s.signing_out { return }
+    s.deletion = .None
+    s.message = ""
+    s.menu = false
+    s.form = .Some(move form)
+    go_to_field(mut s, form_field(0), mut cmds)
+}
+
+/// Gives the field the focus, and has the window scroll to it if that is needed.
+fn go_to_field(mut s: State, field: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    s.seek = .Some(field)
+    cmds.focus(field)
+}
+
+fn change_field(mut s: State, field: u64, move edit: Edit) {
+    let form = match s.form {
+        .Some(f) => if f.sending is .Some(_) || field >= f.drafts.len() { return } else { f.clone() },
+        .None => return,
+    }
+    form.next_line = .None
+    let d = form.drafts[field].clone()
+    match move edit {
+        .Typed(change) => { let _ = d.text.apply_change(change) }
+        .Text(words) => {
+            if form.resource.fields[field].kind != .LongText { d.text.set(words) }
+            d.long = words
+            d.is_whole = true
+            d.revision += 1
+        }
+        .Line { line, change } => {
+            if d.lines is .Some(lines) {
+                let edited = lines.clone()
+                edited.change(line, change)
+                d.lines = .Some(edited)
+            }
+        }
+        .LineEdit { line, edit } => {
+            if d.lines is .Some(lines) {
+                let edited = lines.clone()
+                form.next_line = edited.edit(line, edit)
+                d.lines = .Some(edited)
+            }
+        }
+        .Flag(on) => d.flag = on,
+        .Number(n) => {
+            d.number = n
+            d.text.set(if n is .Some(seconds) && form.resource.fields[field].kind == .Time { s.zone.input_text(seconds) } else { "" })
+            form.choosing = .None
+        }
+    }
+    form.drafts[field] = d
+    s.form = .Some(form)
+}
+
+fn save_form(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let form = match s.form {
+        .Some(f) => if f.sending is .Some(_) { return } else { f.clone() },
+        .None => return,
+    }
+    if !s.can_edit() { return }
+    let token = s.token()
+    s.leaving = .None
+    s.picking = .None
+    form.problem = ""
+    form.wrong = .None
+    form.choosing = .None
+    if form.first_problem(s.zone) is .Some(found) {
+        form.problem = found.1.clone()
+        form.wrong = .Some(found.0)
+        form.tries += 1
+        s.form = .Some(form)
+        go_to_field(mut s, form_field(found.0), mut cmds)
+        return
+    }
+    let changes = form.changes(s.zone)
+    if changes.is_empty() && form.id is .Some(_) {
+        drop_form(mut s)
+        return
+    }
+    if form.seen is .Some(at) { changes.push(Change { column: "updated_at", value: .Number(at) }) }
+    form.sending = .Some(s.send(.Save { token, resource: form.resource.clone(), id: form.id, changes }))
+    s.form = .Some(form)
+}
+
+/// Whether the form waits for the answer to this request.
+priv fn is_saving(s: State, number: u64) -> bool { s.form is .Some(form) && form.sending == .Some(number) }
+
+fn saved(mut s: State, number: u64, record: Record, mut cmds: ui.Cmds<Msg>) {
+    if !is_saving(s, number) { return }
+    drop_form(mut s)
+    s.selected = .Some(record.id)
+    // Shown at once. The list that comes next has it in its place.
+    let is_known = false
+    for r in mut s.records {
+        if r.id == record.id {
+            r.values = record.values.clone()
+            r.updated_at = record.updated_at
+            is_known = true
+        }
+    }
+    if !is_known { s.records.push(record.clone()) }
+    if s.signing_out { on(mut s, .SignOut, mut cmds) } else { load(mut s) }
+}
+
+fn save_refused(mut s: State, number: u64, failure: Failure, mut cmds: ui.Cmds<Msg>) {
+    if !is_saving(s, number) { return }
+    s.signing_out = false // stay, so that nothing that was typed is lost
+    let form = match s.form { .Some(f) => f.clone(), .None => return }
+    let one = form.resource.one
+    match failure {
+        .SignedOut => form.problem = "You were signed out before this was saved.",
+        .NotFound => form.problem = "This $one doesn't exist any more, so it can't be saved.",
+        .Unreachable | .Unexpected => {
+            if form.id is .None {
+                form.problem = "The server didn't answer, so this $one may have been added or not. Check the list before you add it again."
+            } else {
+                form.problem = "The server didn't answer, so your changes may have been saved or not. You can save them again."
+                form.seen = .None // the server may have saved them, and then its copy is newer than this one
+                form.unsure = [c.column.clone() for c in form.changes(s.zone)]
+            }
+        }
+        .Outdated => {
+            form.problem = "This $one was changed somewhere else after you opened it. Save again to keep your changes, or cancel to see the others."
+            form.seen = .None
+        }
+        _ => form.problem = failure.message(),
+    }
+    form.sending = .None
+    s.form = .Some(form)
+    if failure is .SignedOut { session_ended(mut s, failure, mut cmds) }
+    if failure is .Outdated { load(mut s) } // so that Cancel shows the others' changes
+}

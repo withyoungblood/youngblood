@@ -1,0 +1,21 @@
+namespace kitchen_sink.photos
+
+test "only the person who added a photo can change it" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()) } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        // Stored directly, so that this test doesn't depend on what the records it points at need.
+        let _ = sql"PRAGMA foreign_keys = OFF".exec()?
+        let _ = sql"INSERT INTO photos(owner_id, title, image_id, document_id, item_id) VALUES(1, 'Middlemarch', 1, NULL, NULL)".exec()?
+        assert list_photos(grace)?.is_empty() != ANYONE_CAN_READ
+
+        let refused = try { delete_photo(grace, 1)?; false } catch {
+            youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
+            _ => ?,
+        }
+        assert refused
+        assert list_photos(ada)?.len() == 1
+    }
+}

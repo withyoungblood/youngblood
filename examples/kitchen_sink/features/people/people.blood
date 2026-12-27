@@ -1,0 +1,109 @@
+/// The model. Every function takes the user it acts for, so that only the person who added a person can change it.
+namespace kitchen_sink.people
+
+pub const CREATE_PEOPLE: str = """
+CREATE TABLE people (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX people_by_owner ON people(owner_id)
+"""
+
+/// Whether everyone can read all people, even without signing in. Only the person who added a person can change it,
+/// either way.
+pub const ANYONE_CAN_READ: bool = false
+
+pub const MAX_CHARS: u64 = 200
+
+@derive(sql.Row)
+pub struct Person { pub id: i64, pub updated_at: i64, pub name: str, pub email: str }
+
+/// What a person can fill in.
+pub struct PersonInput { pub name: str, pub email: str = "" }
+
+pub fn list_people(viewer: youngblood.User) -> Vec<Person> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, name, email FROM people WHERE ${readable_by(viewer)} ORDER BY name".query_as<Person>()?
+}
+
+pub fn get_person(viewer: youngblood.User, id: i64) -> Person
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, name, email FROM people WHERE id = $id AND ${readable_by(viewer)}".query_opt<Person>()?)?
+}
+
+pub fn create_person(viewer: youngblood.User, input: PersonInput) -> Person
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let person = check(input)?
+    sql"""
+        INSERT INTO people(owner_id, name, email)
+        VALUES(${viewer.id}, ${person.name}, ${person.email})
+        RETURNING id, updated_at, name, email
+        """.returning_one<Person>()?
+}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the person has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_person(viewer: youngblood.User, id: i64, seen: Option<i64>, input: PersonInput) -> Person
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    require_owner(viewer, id)?
+    let person = check(input)?
+    // It grows with every change, even within a second.
+    let saved = sql"""
+        UPDATE people SET name = ${person.name}, email = ${person.email}, updated_at = max(updated_at + 1, unixepoch())
+        WHERE id = $id AND owner_id = ${viewer.id} AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, name, email
+        """.query_opt<Person>()?
+    if saved.is_none() {
+        let _ = get_person(viewer, id)?
+        fail youngblood.outdated("This person was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_person(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    require_owner(viewer, id)?
+    let deleted = sql"DELETE FROM people WHERE id = $id AND owner_id = ${viewer.id}".exec()?
+    if deleted == 0 { fail youngblood.missing("That person doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+priv fn check(input: PersonInput) -> PersonInput fails { youngblood.Refusal } {
+    let person = PersonInput { name: input.name.trim(), email: input.email.trim() }
+    if person.name.is_empty() { fail youngblood.invalid("Enter a name.") }
+    if std.text.char_count(person.name) > MAX_CHARS || std.text.char_count(person.email) > MAX_CHARS {
+        fail youngblood.invalid("Each field can have up to $MAX_CHARS characters.")
+    }
+    person
+}
+
+priv fn readable_by(viewer: youngblood.User) -> sql.Query {
+    if ANYONE_CAN_READ { sql"1 = 1" } else { sql"owner_id = ${viewer.id}" }
+}
+
+/// Whether `viewer` added it, which lets them change it.
+pub fn is_owner(viewer: youngblood.User, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM people WHERE id = $id AND owner_id = ${viewer.id}".scalar<i64>()? == 1
+}
+
+priv fn require_owner(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if is_owner(viewer, id)? { return }
+    let _ = get_person(viewer, id)?
+    fail youngblood.forbidden("Only the person who added this person can change it.")
+}
+
+/// The same answer for a person that doesn't exist and one that the person can't read.
+priv fn found(move maybe: Option<Person>) -> Person fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(person) => person,
+        .None => fail youngblood.missing("That person doesn't exist."),
+    }
+}

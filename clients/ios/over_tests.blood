@@ -1,0 +1,83 @@
+namespace youngblood.ios.over_tests
+
+@derive(Copy, Eq)
+priv enum Msg { Nothing }
+
+priv struct Page { notes: str }
+
+priv fn draw(p: Page, mut v: ui.View<Msg>) {
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        for i in 0..4u64 { v.row_ix(i, ui.Box { h: .Fixed(44.0) }, |mut v| { v.text("t", "Row", ui.StyleId.none()) }) }
+        let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x202024, 1.0)), pad: ui.Insets.all(10.0) })
+        let spec = ui.FieldSpec { h: .Fixed(160.0), style }
+        v.platform_field("notes", "Notes", p.notes, ui.FieldSelection {}, 0, true, spec)
+        for i in 10..40u64 { v.row_ix(i, ui.Box { h: .Fixed(44.0) }, |mut v| { v.text("t", "Row", ui.StyleId.none()) }) }
+    })
+}
+
+priv fn on(mut _p: Page, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
+
+priv fn event(kind: u32, a: f32, b: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0, a: (a * 16.0).to_i32(), b: (b * 16.0).to_i32(), t_ns: 0 }
+}
+
+priv const INK: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+priv const PAPER: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+
+test "a focused field with several lines gets a text view in its place, cut off where the page scrolls" {
+    provide { ui.WindowHost } {
+        let page = Page { notes: "One\nTwo é" }
+        let s = ui.ios.Surface.new<Msg>(256, .Dark)
+        s.window.prefer(.Instant)
+        ui.ios.route_with(mut s.window, mut page, event(ui.engine.EV_RESIZE, 390.0, 700.0), draw, on)
+        s.frame_with(page, 0, draw)
+        assert youngblood.ios.text_over(s.window, "Notes", page.notes, INK, PAPER) is .Nothing
+
+        let id = ui.key("page").child("notes")
+        s.window.input_with(mut page, .Focus { id }, draw, on)
+        s.frame_with(page, 0, draw)
+        let .Text(t) = youngblood.ios.text_over(s.window, "Notes", page.notes, INK, PAPER) else { assert false; return }
+        let field = s.window.rect_of(id) ?? ui.Rect.zero()
+        assert t.field == id
+        assert t.label == "Notes" && t.value == page.notes
+        assert t.text.x == field.x + 10.0 && t.text.y == field.y + 10.0
+        assert t.text.w == field.w - 20.0 && t.text.h == field.h - 20.0
+        assert t.clip == t.text
+        assert t.paper == ui.Color.from_rgb(0x202024, 1.0)
+        assert t.ink == INK
+        assert t.size > 0.0
+
+        ui.ios.route_with(mut s.window, mut page, event(ui.engine.EV_MOVE, 100.0, 300.0), draw, on)
+        ui.ios.route_with(mut s.window, mut page, event(ui.engine.EV_SCROLL, 0.0, -230.0), draw, on)
+        s.frame_with(page, 0, draw)
+        let .Text(t) = youngblood.ios.text_over(s.window, "Notes", page.notes, INK, PAPER) else { assert false; return }
+        assert t.clip.y >= 0.0
+        assert t.clip.h < t.text.h
+    }
+}
+
+test "UIKit can read what is written" {
+    let over = youngblood.ios.Over.Date { label: "Due", seconds: .Some(-60), may_be_empty: true }
+    let none: [u8; 0] = []
+    let size = over.write(mut none)
+    assert size == 99
+    let out = std.Vec.filled<u8>(size, 255)
+    assert over.write(mut out) == size
+    let bytes: [u8] = out.view_of()
+    assert std.bytes.load_u32_le(bytes, 0) == 2
+    assert std.bytes.load_u32_le(bytes, 4) == 3
+    assert std.bytes.load_u64_le(bytes, 16).to_i64() == -60
+    assert std.bytes.load_u32_le(bytes, 92) == 3
+    assert std.text.from_utf8_lossy(bytes[96..99]) == "Due"
+    assert youngblood.ios.Over.Nothing.write(mut out) == 0
+}
+
+test "a chosen time comes back whole, or as none" {
+    let at: i64 = -2_208_988_800
+    let halves = at.to_u64()
+    let ev = ui.engine.HostEvent {
+        kind: youngblood.ios.EV_PICKED, mods: 1, a: (halves & 0xFFFF_FFFF).to_i32(), b: (halves >> 32).to_i32(), t_ns: 0,
+    }
+    assert youngblood.ios.picked(ev) == .Some(at)
+    assert youngblood.ios.picked(ui.engine.HostEvent { mods: 0, ..ev }) == .None
+}

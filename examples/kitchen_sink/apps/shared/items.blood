@@ -1,0 +1,22 @@
+/// How the apps show items. Every column here has to be in the JSON of `/api/v1/items`.
+namespace kitchen_sink.client
+
+pub fn items() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "items", one: "item", label: "Items", title: "title",
+        views: [youngblood.client.NativeView { name: "stars", label: "Stars", columns: ["rating"] }],
+        fields: [
+            youngblood.client.Field { column: "title", label: "Title", kind: .Text },
+            youngblood.client.Field { column: "subtitle", label: "Subtitle", kind: .Text, is_optional: true },
+            youngblood.client.Field { column: "description", label: "Description", kind: .LongText },
+            youngblood.client.Field { column: "notes", label: "Notes", kind: .LongText, is_optional: true },
+            youngblood.client.Field { column: "quantity", label: "Quantity", kind: .Number },
+            youngblood.client.Field { column: "rating", label: "Rating", kind: .Number, is_optional: true },
+            youngblood.client.Field { column: "is_featured", label: "Featured", kind: .Flag },
+            youngblood.client.Field { column: "starts_at", label: "Starts", kind: .Time },
+            youngblood.client.Field { column: "ends_at", label: "Ends", kind: .Time, is_optional: true },
+            youngblood.client.Field { column: "category_id", label: "Category", kind: .Reference { path: "categories" } },
+            youngblood.client.Field { column: "person_id", label: "Person", kind: .Reference { path: "people" }, is_optional: true },
+        ],
+    }
+}

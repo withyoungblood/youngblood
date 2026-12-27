@@ -1,0 +1,19 @@
+namespace kitchen_sink
+
+/// `kitchen_sink` serves the app, `kitchen_sink create-admin EMAIL` makes an admin, and `kitchen_sink mcp` serves MCP over stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            // Reads the settings, and creates a database file that only its owner can read.
+            let settings = youngblood.prepare("kitchen_sink")?
+            provide {
+                sql.sqlite.Open(settings.database, .{}), std.tasks.PoolTasks, youngblood.mail.FromSettings(settings.mail.clone()), KitchenSink,
+            } {
+                youngblood.run(settings)
+            }
+        } catch {
+            youngblood.BadSettings { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+            _ => { std.sys.Stdio.eprintln("error: could not open the database"); 1 }
+        }
+    }
+}

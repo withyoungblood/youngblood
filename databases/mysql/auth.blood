@@ -1,0 +1,95 @@
+/// How a password is proven to the server.
+namespace youngblood.mysql
+
+priv const NATIVE: str = "mysql_native_password"
+priv const SHA2: str = "caching_sha2_password"
+
+/// The answer to the server's `nonce`. The password can't be read from it, though a weak one can be guessed.
+priv fn scramble(plugin: str, password: str, nonce: [u8]) -> Vec<u8> fails { Failure } {
+    if plugin != NATIVE && plugin != SHA2 { fail lost() }
+    if password.is_empty() { return [] }
+    let joined = std.bytes.Bytes.new()
+    if plugin == NATIVE {
+        // SHA1(password) XOR SHA1(nonce, SHA1(SHA1(password)))
+        let once = std.crypto.sha1(password)
+        joined.push_bytes(nonce)
+        joined.push_bytes(std.crypto.sha1(once))
+        return xor(once, std.crypto.sha1(joined))
+    }
+    // SHA256(password) XOR SHA256(SHA256(SHA256(password)), nonce)
+    let once = std.crypto.sha256(password)
+    joined.push_bytes(std.crypto.sha256(once))
+    joined.push_bytes(nonce)
+    xor(once, std.crypto.sha256(joined))
+}
+
+priv fn xor(a: [u8], b: [u8]) -> Vec<u8> { [a[i] ^ b[i] for i in 0..a.len()] }
+
+/// The password for the holder of `public_key`, which is in PEM. Nothing here shows who that is.
+priv fn sealed_password(password: str, nonce: [u8], public_key: [u8], seed: [u8; 20]) -> std.bytes.Bytes fails { Failure } {
+    let plain = std.bytes.Bytes.new()
+    defer plain.zeroize()
+    plain.push_str(password)
+    plain.push_byte(0)
+    for i in 0..plain.len() { plain.set(i, plain.byte(i) ^ nonce[i % nonce.len()]) }
+    let (n, e) = parse_public_key(public_key)?
+    if !tls.rsa_key_ok(n, e) || plain.len() + 42 > n.len() { fail lost() }
+    let block = oaep(plain, n.len(), seed)
+    defer block.zeroize()
+    let sealed = std.bytes.Bytes.new()
+    tls.rsa_modpow(block, e, n, mut sealed)
+    sealed
+}
+
+/// Pads `message` to `size` bytes, as in RFC 8017, section 7.1.1, with SHA-1 and no label.
+priv fn oaep(message: [u8], size: u64, seed: [u8; 20]) -> std.bytes.Bytes {
+    let block = std.bytes.Bytes.with_capacity(size)
+    block.push_byte(0)
+    block.push_bytes(seed)
+    block.push_bytes(std.crypto.sha1(""))
+    block.resize(size - message.len() - 1, 0)
+    block.push_byte(1)
+    block.push_bytes(message)
+    let mask = mgf1(seed, size - 21)
+    for i in 0..mask.len() { block.set(21 + i, block.byte(21 + i) ^ mask[i]) }
+    let seed_mask = mgf1(block.view_range(21, size), 20)
+    for i in 0..20 { block.set(1 + i, block.byte(1 + i) ^ seed_mask[i]) }
+    block
+}
+
+priv fn mgf1(seed: [u8], count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let round: u32 = 0
+    while out.len() < count {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(seed)
+        input.push_u32_be(round)
+        out.push_bytes(std.crypto.sha1(input))
+        round += 1
+    }
+    out.truncate(count)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The modulus and the exponent.
+priv fn parse_public_key(pem: [u8]) -> (Vec<u8>, Vec<u8>) fails { Failure } {
+    let lines = [line.trim() for line in text_of(pem)?.lines()]
+    let body = std.text.join(lines.filter({ line => !line.is_empty() && !line.starts_with("-----") }), "")
+    let der = std.enc.base64_decode_vec(body, .Standard) catch { _ => fail garbled() }
+    let (n, e) = try { key_spans(der)? } catch { _ => fail garbled() }
+    let bytes = std.bytes.Bytes.from_vec(move der)
+    (std.slice.to_vec(bytes.view_span(n)), std.slice.to_vec(bytes.view_span(e)))
+}
+
+/// SubjectPublicKeyInfo is an algorithm, and a string of bits with the two numbers in it.
+priv fn key_spans(der: [u8]) -> (std.bytes.Span, std.bytes.Span) fails { tls.BadDer } {
+    let outer = tls.DerReader.new(der)
+    let info = outer.enter(outer.expect(der, SEQUENCE)?)?
+    let _algorithm = info.expect(der, SEQUENCE)?
+    let bits = tls.der_bits(der, info.expect(der, 0x03)?)?
+    let inner = info.over(bits.bytes)?
+    let numbers = inner.enter(inner.expect(der, SEQUENCE)?)?
+    (tls.der_uint(der, numbers.expect(der, 0x02)?)?, tls.der_uint(der, numbers.expect(der, 0x02)?)?)
+}
+
+priv const SEQUENCE: u8 = 0x30

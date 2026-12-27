@@ -1,0 +1,126 @@
+/// The app on a phone: one screen at a time, with the resources at the bottom. The iPhone and Android apps share it.
+namespace youngblood.client
+
+/// More resources than this don't fit at the bottom. The rest are on the page behind the last button.
+const MAX_TABS: u64 = 4
+
+pub fn draw_phone(s: State, mut v: ui.View<Msg>) {
+    let pad = ui.Insets.xy(16.0, 20.0)
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: ink(BG) }) }) { mut v =>
+        if s.controls.shows_screens { return }
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !s.is_inside() { draw_sign_in(s, mut v, pad) }
+            else if s.form is .Some(_) { draw_form(s, mut v, pad) }
+            else if s.menu { draw_menu(s, mut v, pad) }
+            else if s.selected is .Some(_) { draw_details(s, mut v, pad, if s.current() is .Some(r) { r.label } else { "Back" }) }
+            else { draw_list(s, mut v, pad) }
+        }
+        let places = s.places()
+        let has_menu = s.guest != .Everyone || places.len() > MAX_TABS
+        if !s.is_inside() || (places.len() < 2 && !has_menu) { return }
+        v.rect("edge", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: ink(LINE) }) })
+        v.row("tabs", ui.Box { gap: 6.0, align: .Center, style: v.style(ui.Style { bg: ink(SURFACE), pad: ui.Insets.xy(12.0, 8.0) }) }) { mut v =>
+            let is_in_tabs = false
+            for n in 0..std.num.min(places.len(), MAX_TABS) {
+                let i = places[n]
+                if s.resource == i { is_in_tabs = true }
+                tab(mut v, "tab-$i", s.app.resources[i].label, !s.menu && s.resource == i, .OpenResource(i))
+            }
+            if has_menu { tab(mut v, "menu", if places.len() > MAX_TABS { "More" } else { "Account" }, s.menu || !is_in_tabs, .OpenMenu) }
+        }
+    }
+}
+
+priv fn draw_menu(s: State, mut v: ui.View<Msg>, pad: ui.Insets) {
+    let places = s.places()
+    v.scroll("menu", ui.Box { h: .Fill, pad }) { mut v =>
+        for n in MAX_TABS..std.num.max(places.len(), MAX_TABS) {
+            let i = places[n]
+            side_link(mut v, "resource-$i", s.app.resources[i].label, false, .OpenResource(i))
+        }
+        if places.len() > MAX_TABS { gap(mut v, "gap", 20.0) }
+        if s.guest != .Everyone {
+            heading(mut v, "Account")
+            gap(mut v, "gap-1", 12.0)
+            draw_person(s, mut v)
+            gap(mut v, "gap-2", 16.0)
+        }
+        text(mut v, "server", s.server, 12.0, MUTED)
+    }
+}
+
+/// Tall enough for a thumb: Apple asks for at least 44 points.
+priv fn tab(mut v: ui.View<Msg>, key: str, words: str, current: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: ink(if current { TEXT } else { MUTED }), radius: 8.0
+        bg: if current { ink(LINE) } else { .Some(ui.Color.clear()) }, pressed_bg: ink(LINE), pad: ui.Insets.xy(4.0, 13.0)
+        focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, words, .Fill, .Fixed { pt: 44.0 }, st, move msg)
+}
+
+/// What Android's Back button does: it closes what is open, and then goes up a page. `.None` leaves the app.
+pub fn back(s: State) -> Option<Msg> {
+    if !s.is_inside() { return if s.signing_up { .Some(.ShowSignUp(false)) } else { .None } }
+    if s.picking is .Some(_) { return .Some(.ClosePicker) }
+    if s.leaving is .Some(_) { return .Some(.KeepEditing) }
+    if s.form is .Some(form) { return .Some(if form.choosing is .Some(field) { .ToggleChoices(field) } else { .CloseForm }) }
+    if s.deletion is .Some(d) && d.sending is .None { return .Some(.KeepRecord) }
+    if s.menu { return .Some(.OpenResource(s.resource)) }
+    if s.selected is .Some(_) { return .Some(.CloseRecord) }
+    let places = s.places()
+    if !places.is_empty() && s.resource != places[0] { .Some(.OpenResource(places[0])) } else { .None }
+}
+
+/// The keyboard that a field asks for. The password's must not learn or suggest what is typed.
+@derive(Copy, Eq, Show)
+pub enum Input { Text, Email, Password, Number, LongText { field: u64 } }
+
+/// The keyboard for the focused field, or `.None` if something else has the focus.
+pub fn focused_input(s: State, w: ui.Scene<Msg>) -> Option<Input> {
+    let id = w.focused()
+    if id == password_field() { return .Some(.Password) }
+    if id == email_field() { return .Some(.Email) }
+    if s.form is .Some(form) {
+        for i in 0..form.drafts.len() {
+            if id != form_field(i) { continue }
+            match form.resource.fields[i].kind {
+                .Number => return .Some(.Number),
+                .LongText => return .Some(.LongText { field: i }),
+                _ => (),
+            }
+        }
+    }
+    if ui.engine.current_field(w, id) is .None { .None } else { .Some(.Text) }
+}
+
+/// The text of the focused field, unless none has focus. For the password it is the password and not its bullets.
+pub fn focused_text(s: State, w: ui.Scene<Msg>) -> Option<str> {
+    match focused_input(s, w)? {
+        .Password => return .Some(s.password.value()),
+        .LongText { field } => { if s.form is .Some(form) { return .Some(form.drafts[field].long_text()) } }
+        _ => (),
+    }
+    let (at, len) = ui.engine.current_span(w, w.focused()) ?? return .None
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    .Some(std.text.from_utf8_lossy(bytes[at.to_u64()..at.to_u64() + len.to_u64()]))
+}
+
+/// Replaces the text of the focused field. A phone's keyboard can change any part of it, so it sends the whole text.
+pub fn type_whole(mut s: State, mut w: ui.Scene<Msg>, move words: str) {
+    if focused_input(s, w) is .Some(.LongText { field }) {
+        ui.dispatch_with(mut w, mut s, .FieldSet { field, text: words }, draw_phone, on_phone)
+        return
+    }
+    // Backspace in an empty field can mean something else, such as removing a line.
+    if words.is_empty() && focused_text(s, w) == .Some("") { return }
+    let all = ui.engine.HostEvent { kind: ui.ios.EV_SELECT, mods: 0, a: 0, b: 0x7FFF_FFFF, t_ns: 0 }
+    ui.ios.route_with(mut w, mut s, all, draw_phone, on_phone)
+    let input = if words.is_empty() { ui.Input.Key { key: .Backspace } } else { ui.Input.Commit { text: move words } }
+    w.input_with(mut s, input, draw_phone, on_phone)
+}
+
+pub fn on_phone(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}

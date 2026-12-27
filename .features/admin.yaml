@@ -1,0 +1,26 @@
+feature_name: admin
+purpose: "A separate site, with its own accounts and styling, for managing every record in an app."
+
+entry_points:
+  - lib/admin/site.blood
+  - lib/admin/handlers.blood
+  - lib/admin/records.blood
+  - lib/admin/columns.blood
+  - lib/admin/accounts.blood
+  - lib/admin_site.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "create-admin EMAIL on the server → /admin/sign-in → pick a table → list, search, create, edit or delete → line in admin_log"
+  error: "Not an admin → /admin/sign-in; refused value → 422; still in use → 409 and what uses it"
+
+related_features:
+  - app_contract (resources describe their tables; App.admin_clean checks values)
+  - limits (admin sign-in)
+  - accounts (registers its own tables)
+  - jobs (background_jobs table)
+  - web (hands /admin routes over)
+
+notes: "Table.attention marks records that need an admin, such as failed jobs: the overview counts them, and a button calls AdminSite.attend. Columns and foreign keys are read from the database. Columns named like a password, secret, token or hash are never shown. unlisted_tables() finds tables that an app forgot to register; every new app tests that it is empty. lib/admin reaches the rest only through the AdminSite service in lib/admin/site.blood."

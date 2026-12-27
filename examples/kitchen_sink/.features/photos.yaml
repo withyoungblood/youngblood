@@ -1,0 +1,21 @@
+feature_name: photos
+purpose: "Keeping each person's own photos, through pages, the JSON API, MCP tools and the admin."
+
+entry_points:
+  - features/photos/resource.blood
+  - features/photos/pages.blood
+  - features/photos/api.blood
+  - features/photos/tools.blood
+  - features/photos/photos.blood
+  - apps/shared/photos.blood
+
+apps:
+  - kitchen_sink
+
+user_flow:
+  primary: "Signed-in person → /photos → add, open, edit or delete → model function checks the input and the owner → list"
+  error: "Bad input → the form again with a message, or 422; someone else's photo → 404, as if it didn't exist, or 403 when ANYONE_CAN_READ"
+
+related_features:
+  - kitchen_sink (registers the resource and its migration in app.blood)
+  - items (each photo can point at one; deleting it clears the link)

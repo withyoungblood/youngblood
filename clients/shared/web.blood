@@ -1,0 +1,61 @@
+/// Sends requests through the phone's own system. The iPhone and Android shells define the three functions.
+///
+/// Blood can't read a phone's trusted certificates, so its own client can't use HTTPS there.
+namespace youngblood.client
+
+/// The most that one read returns. A larger answer takes several reads.
+priv const CHUNK: u64 = 65_536
+
+pub shareable extern service Web {
+    /// Waits for the answer, and returns its id times 2^16 plus its status, or 0 if none came.
+    /// `headers` has a `Name: value` line for each header.
+    fn open(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_ms: u64) -> u64 = "youngblood_web_open"
+    /// Copies the next part of an answer's body to `out`. Returns its length, or 0 at the end.
+    fn read(id: u32, mut out: [u8]) -> u64 = "youngblood_web_read"
+    fn close(id: u32) = "youngblood_web_close"
+}
+
+pub layer PhoneClient: http.Client needs { Web } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let lines = ""
+        for header in req.headers.entries() {
+            let value = std.text.from_utf8_lossy(header.value)
+            lines = "$lines${header.name}: $value\n"
+        }
+        if !req.headers.contains("Content-Type") && req.body.default_content_type() is .Some(kind) { lines = "${lines}Content-Type: $kind\n" }
+        let body = match req.body {
+            .Empty => [],
+            .Bytes { data } => data.clone(),
+            .Text { data } | .Json { data } => std.bytes.of_str(data),
+        }
+        let method = std.bytes.of_str(http.method_name(req.method))
+        let answer = Web.open(method, std.bytes.of_str(req.url), std.bytes.of_str(lines), body, req.timeout.headers_ms)
+        if answer == 0 { fail failed(req, "no answer") }
+        let handle = http.BodyHandle.mint(cap, (answer >> 16).to_u32(), 0)
+        http.OpenedResponse.new((answer & 0xFFFF).to_u16(), http.ClientHeaders.new(), move handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((id, _)) = http.BodyHandle.parts(cap, handle) else { return http.ClientBodyChunk { done: true } }
+        let data = std.Vec.filled<u8>(if max_bytes < CHUNK { max_bytes } else { CHUNK }, 0)
+        let count = Web.read(id, mut data)
+        data.truncate(count)
+        http.ClientBodyChunk { data: move data, done: count == 0 }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.unpack(cap, move handle) is .Some((id, _)) { Web.close(id) }
+    }
+
+    /// The app sends one request at a time from each thread, so nothing calls this.
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        [.Err(failed(req, "batches aren't supported")) for req in reqs]
+    }
+}
+
+priv fn failed(req: http.ClientRequest, detail: str) -> http.ClientError {
+    .Request { method: req.method, url: req.url.clone(), kind: .Transport { detail: detail.clone() } }
+}

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Puts a copy of examples/checklist in FOLDER/checklist that uses clients/screens from this folder, and not from GitHub.
+# Set BLOOD_PKG_ALLOW_LOCAL=1 for what you run in it.
+set -euo pipefail
+[ $# = 1 ] || { echo "usage: bin/copy-checklist FOLDER" >&2; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$1"
+to=$(cd "$1" && pwd)
+export BLOOD_PKG_ALLOW_LOCAL=1
+
+# Apps get a package from a Git repository, so this puts the current code in one. Every member of the workspace has to be there.
+copy() { (cd "$root/$1" && git ls-files -z --cached --others --exclude-standard "${@:3}" | tar -c -f - --null -T -) | tar -x -f - -C "$2"; }
+mkdir "$to/library" "$to/checklist"
+copy . "$to/library" lib databases cli clients workspace.blood package.lock
+git -C "$to/library" init -q -b main
+git -C "$to/library" add -A
+git -C "$to/library" -c user.name=check -c user.email=check@example.com -c commit.gpgsign=false commit -qm library
+
+copy examples/checklist "$to/checklist" .
+cd "$to/checklist"
+sed -i.bak "s|https://github.com/youngbloodkit/youngblood.git|file://$to/library|" package.blood
+rm package.blood.bak
+grep -q "file://$to/library" package.blood
+blood pkg lock

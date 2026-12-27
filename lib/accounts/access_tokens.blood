@@ -1,0 +1,62 @@
+/// Access tokens let an assistant act as the user who made them, without a browser session or a password.
+///
+/// They don't depend on how sign-in works. Only a SHA-256 hash is stored, so a token can be shown once.
+namespace youngblood.accounts
+
+@derive(sql.Row)
+pub struct AccessToken {
+    pub id: i64,
+    pub name: str,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+/// The secret that a client sends. It has no `Show`, so it can't end up in a log by accident.
+pub struct AccessTokenSecret { pub value: str }
+
+@derive(Copy, Eq, Show)
+pub enum AccessTokenError { InvalidName }
+
+priv const ACCESS_TOKEN_BYTES: u64 = 32
+priv const LAST_USED_STEP_SECONDS: i64 = 60 // saves a write on every request
+
+/// The secret starts with the app's id, so that people and secret scanners recognise a leaked one.
+pub fn create_access_token(app_id: str, user: i64, name: str) -> AccessTokenSecret
+    needs { sql.Db, std.sys.Random }
+    fails { AccessTokenError, AuthUnavailable, sql.Error }
+{
+    let label = name.trim()
+    if label.is_empty() || std.text.char_count(label) > MAX_NAME_CHARS { fail AccessTokenError.InvalidName }
+    let bytes = std.sys.Random.bytes(ACCESS_TOKEN_BYTES) ?? fail AuthUnavailable {}
+    let secret = "${app_id}_${std.enc.hex_str(bytes)}"
+    let hash = access_token_hash(secret)
+    let _ = sql"INSERT INTO access_tokens(user_id, name, token_hash) VALUES($user, $label, $hash)".exec()?
+    AccessTokenSecret { value: secret }
+}
+
+pub fn list_access_tokens(user: i64) -> Vec<AccessToken> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, created_at, last_used_at FROM access_tokens WHERE user_id = $user ORDER BY id DESC".query_as<AccessToken>()?
+}
+
+/// Revokes one of `user`'s tokens. One that doesn't exist, or belongs to someone else, is ignored.
+pub fn revoke_access_token(user: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM access_tokens WHERE user_id = $user AND id = $id".exec()?
+}
+
+/// The user that `secret` belongs to, or `.None` if it is unknown or revoked, or the account is
+/// disabled. Also records when it was used, but a token still works if that can't be saved.
+pub fn find_access_token_user(secret: str) -> Option<youngblood.User> needs { sql.Db } fails { sql.Error } {
+    let hash = access_token_hash(secret)
+    let owner = sql"SELECT user_id FROM access_tokens WHERE token_hash = $hash".scalar_opt<i64>()?
+    let user = match owner { .Some(id) => find_active_user(id)?, .None => .None }
+    if user.is_some() {
+        let _ = sql"UPDATE access_tokens SET last_used_at = ${youngblood.db.now()} WHERE token_hash = $hash AND (last_used_at IS NULL OR last_used_at <= ${youngblood.db.now()} - $LAST_USED_STEP_SECONDS)".exec() ?? 0
+    }
+    user
+}
+
+priv fn access_token_hash(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret))) }
+
+pub fn AccessTokenError.message(e: AccessTokenError) -> str {
+    match e { .InvalidName => "Enter a name of up to $MAX_NAME_CHARS characters." }
+}

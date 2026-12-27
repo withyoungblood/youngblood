@@ -1,0 +1,98 @@
+/// What an app and the framework agree on.
+namespace youngblood
+
+/// Who a request or an MCP call acts for: a signed-in person, `everyone()` or `visitor()`.
+@derive(sql.Row)
+pub struct User { pub id: i64, pub email: str, pub name: str }
+
+/// The ids below 1 are never in the table `users`, so no record can belong to them.
+pub const EVERYONE: i64 = 0
+priv const VISITOR: i64 = -1
+
+/// Whoever uses an app without accounts. They can all do the same.
+pub fn everyone() -> User { User { id: EVERYONE, email: "", name: "" } }
+
+/// Someone who isn't signed in, in an app with accounts. They only get to what a resource with `visitors_can_read` shows.
+pub fn visitor() -> User { User { id: VISITOR, email: "", name: "" } }
+
+pub fn User.is_visitor(user: User) -> bool { user.id == VISITOR }
+
+@derive(Copy, Eq, Show)
+pub enum Reason { NotFound, Forbidden, Conflict, Outdated, Invalid }
+
+/// A refusal that the person can understand. The framework turns it into a page, a JSON problem (404, 403, 409,
+/// 412 or 422) or an MCP tool error, so that resources don't have to.
+@derive(Eq, Show)
+pub struct Refusal { pub reason: Reason, pub message: str }
+
+pub fn missing(message: str) -> Refusal { Refusal { reason: .NotFound, message: message.clone() } }
+pub fn forbidden(message: str) -> Refusal { Refusal { reason: .Forbidden, message: message.clone() } }
+pub fn conflict(message: str) -> Refusal { Refusal { reason: .Conflict, message: message.clone() } }
+/// For an edit that is based on an older copy of a record. An app that hears this can offer to save it anyway.
+pub fn outdated(message: str) -> Refusal { Refusal { reason: .Outdated, message: message.clone() } }
+pub fn invalid(message: str) -> Refusal { Refusal { reason: .Invalid, message: message.clone() } }
+
+/// The HTTP status that stands for this reason.
+pub fn Reason.status(r: Reason) -> u16 {
+    match r { .NotFound => 404, .Forbidden => 403, .Conflict => 409, .Outdated => 412, .Invalid => 422 }
+}
+
+/// `id` names the cookies, the settings (`BOOKSHELF_PORT`) and the database file.
+pub struct AppInfo {
+    pub id: str,
+    pub name: str,
+    pub about: str,
+    pub version: str = "0.1.0",
+    /// CSS that replaces the framework's own, or empty to keep that.
+    pub stylesheet: str = "",
+    /// The largest file that a person can upload. The web server keeps an upload in memory until it has arrived.
+    pub max_file_bytes: u64 = 10_485_760,
+    /// Whether people have accounts. Without them, everyone can read and change everything, so the app only answers on
+    /// this computer. `youngblood generate authentication` turns this on.
+    pub has_accounts: bool = true,
+}
+
+/// Everything that one resource adds to the app, as data. `name` picks the branch in `App.show`, `App.answer`
+/// and `App.call_tool`.
+pub struct Resource {
+    pub name: str,
+    /// Its label and path in the menu, or `.None` to leave it out.
+    pub menu: Option<(str, str)> = .None,
+    pub pages: Vec<youngblood.web.Page> = [],
+    pub endpoints: Vec<youngblood.api.Endpoint> = [],
+    pub tools: Vec<mcp.Tool> = [],
+    pub admin: Vec<youngblood.admin.Table> = [],
+    /// Tables whose changes are announced, under the resource's name, to the people who can read the record.
+    pub live: Vec<youngblood.live.Watched> = [],
+    /// Whether people can read it without signing in, on its pages and in the API. They get `visitor()` as the viewer,
+    /// and its queries decide what that shows. Changing something always takes an account, if the app has them.
+    pub visitors_can_read: bool = false,
+    /// Whether the files in its records can be read by everyone too, for as long as such a record holds them. It needs
+    /// `visitors_can_read`, and counts for the tables that `live` lists with `everyone`.
+    pub visitors_can_open_files: bool = false,
+}
+
+/// An app is one layer for this service. The framework owns everything before and after it.
+pub service App {
+    fn info() -> AppInfo
+    /// One list in rising order, with the framework's migrations in it.
+    fn migrations() -> Vec<sql.Migration>
+    /// Read once, when the app starts.
+    fn resources(mut parts: youngblood.api.Components) -> Vec<Resource> fails { mcp.Error }
+    /// Answers a page that `resources` lists.
+    fn show(resource: str, action: str, req: http.Request, viewer: User) -> youngblood.web.Answer
+        fails { Refusal, sql.Error }
+    /// Answers a JSON endpoint that `resources` lists.
+    fn answer(resource: str, action: str, req: http.Request, viewer: User) -> http.Response
+        fails { Refusal, sql.Error }
+    /// Runs an MCP tool that `resources` lists.
+    fn call_tool(resource: str, call: mcp.Tool.Call, viewer: User) -> mcp.Tool.Result
+        fails { Refusal, std.json.Bad, sql.Error }
+    /// The kinds of background job that the app has. See `jobs/jobs.blood`.
+    fn jobs() -> Vec<youngblood.jobs.Job> { [] }
+    /// Runs a job that `jobs` lists. `args` is the JSON that it was queued with. If this fails, it is tried again
+    /// later. The exception is JSON that can't be read, because that won't change.
+    fn run_job(name: str, _args: str) fails { Refusal, std.json.Bad, sql.Error } { fail missing("The app doesn't run $name in run_job.") }
+    /// Checks a value that an admin typed into a text column, and returns the form to store.
+    fn admin_clean(table: str, column: str, value: str) -> str fails { Refusal }
+}

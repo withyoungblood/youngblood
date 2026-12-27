@@ -1,0 +1,63 @@
+/// A prompt for looking at an app's records and changing them, for a person or an assistant that runs one line.
+///
+/// It is for someone who already controls the database file, so it reaches everyone's records. It uses what the
+/// admin knows about each table, and like the admin it never shows a password, a token or a hidden column.
+///
+/// A line goes through `parse`, `run` and `print`. `editor.blood` reads lines from a terminal.
+namespace youngblood.console
+
+/// What one line asks for.
+@derive(Eq, Show)
+pub enum Request {
+    Nothing,
+    Help,
+    Exit,
+    Tables,
+    Columns { table: str },
+    /// Newest first when `order` is empty.
+    List { table: str, filters: Vec<Filter>, order: Vec<Order>, limit: i64, offset: i64 },
+    /// The first or last record by id, or by `order`.
+    One { table: str, filters: Vec<Filter>, order: Vec<Order>, last: bool },
+    Count { table: str, filters: Vec<Filter> },
+    Find { table: str, id: i64 },
+    Create { table: str, values: Vec<(str, Value)> },
+    Update { table: str, id: i64, values: Vec<(str, Value)> },
+    Delete { table: str, id: i64 },
+    Sql { text: str },
+}
+
+@derive(Eq, Show)
+pub struct Filter { pub column: str, pub how: Match, pub value: Value }
+
+@derive(Copy, Eq, Show)
+pub enum Match { Is, IsNot, Less, AtMost, More, AtLeast, Contains }
+
+@derive(Eq, Show)
+pub struct Order { pub column: str, pub descending: bool = false }
+
+@derive(Eq, Show)
+pub enum Value { Null, Flag(bool), Number(i64), Text(str) }
+
+/// What a line gave.
+@derive(Eq, Show)
+pub enum Answer {
+    /// `more` says that there are records beyond the limit. `noun` is what one row is.
+    Rows { columns: Vec<str>, rows: Vec<Vec<Cell>>, more: bool, noun: str = "record" },
+    Record { columns: Vec<str>, cells: Vec<Cell> },
+    Number(i64),
+    /// How many records a statement in SQL changed.
+    Changed { count: i64 },
+    Said(str),
+}
+
+@derive(Eq, Show)
+pub enum Cell { Null, Flag(bool), Number(i64), Real(f64), Text(str), Time(i64), Binary { bytes: u64 } }
+
+/// Something that the person has to correct. Nothing was changed.
+@derive(Eq, Show)
+pub struct Problem { pub message: str }
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+/// How many records a list shows unless the line says otherwise.
+pub const LIMIT: i64 = 50

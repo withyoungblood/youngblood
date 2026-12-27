@@ -1,0 +1,190 @@
+/// Text with line breaks, edited as one text field for each line, because Blood's text fields hold a single line.
+/// Enter adds a line below, and Backspace in an empty line removes it. Neither splits or joins lines: the caret
+/// moves inside Blood, and the app isn't told where it is.
+namespace youngblood.client
+
+pub struct Line {
+    /// Names the line for as long as the form is open, so that it keeps its focus when others come and go.
+    id: u64,
+    field: ui.TextField,
+    /// What the line was at first, and what the field made of that. A field can't hold a tab, and a line that
+    /// isn't changed must keep it.
+    priv source: str = "",
+    priv shown: str = "",
+    /// The tabs and spaces at the start, if there is a tab among them. They stay out of the field, which would turn
+    /// a tab into one space, and in Markdown that can move an item to another list.
+    priv indent: str = "",
+}
+
+pub struct Lines {
+    items: Vec<Line>
+    priv next: u64
+    /// What stands between the lines.
+    priv line_break: str
+}
+
+/// Empty lines are common in Markdown, so their words stay in the background.
+priv const FAINT: u32 = 0x5a5a62
+
+/// More lines than this are left to the web app. Each line is a control, and hundreds of them make typing slow.
+const MAX_LINES: u64 = 200
+
+/// The same goes for longer text, however few lines it has.
+const MAX_BYTES: u64 = 50_000
+
+@derive(Copy, Eq)
+pub enum LineEdit { Add, Remove, Up, Down }
+
+fn Lines.from_text(text: str) -> Lines {
+    let breaks = std.text.count(text, "\r\n")
+    let line_break = if breaks > 0 && breaks == std.text.count(text, "\n") { "\r\n" } else { "\n" }
+    let lines = Lines { items: [], next: 0, line_break: line_break.clone() }
+    for part in text.split(line_break) {
+        let indent = tabbed_indent(part)
+        let field = ui.TextField {}
+        // Where the line breaks are mixed, a line that is changed gets the plain one.
+        let words = part.strip_prefix(indent) ?? part
+        field.set(words.strip_suffix("\r") ?? words)
+        let shown = field.value.clone()
+        lines.items.push(Line { id: lines.next, field, source: part.clone(), shown, indent })
+        lines.next += 1
+    }
+    lines
+}
+
+priv fn tabbed_indent(line: str) -> str {
+    let end: u64 = 0
+    for i in 0..line.len {
+        let byte = line.byte(i)
+        if byte == 9u8 { end = i + 1 } else if byte != 32u8 { break }
+    }
+    line[0..end].clone()
+}
+
+/// `.None` if the text is too long to edit here. A line break at the end doesn't count as another line.
+fn Lines.if_it_fits(text: str) -> Option<Lines> {
+    let breaks = std.text.count(text, "\n")
+    if text.len > MAX_BYTES || breaks > MAX_LINES || (breaks == MAX_LINES && !text.ends_with("\n")) { return .None }
+    .Some(Lines.from_text(text))
+}
+
+fn Lines.text(lines: Lines) -> str {
+    let out = ""
+    for i in 0..lines.items.len() {
+        if i > 0 { out.push(lines.line_break) }
+        let line = lines.items[i]
+        if line.field.value == line.shown { out.push(line.source) } else {
+            out.push(line.indent)
+            out.push(line.field.value)
+        }
+    }
+    out
+}
+
+priv fn Lines.find(lines: Lines, id: u64) -> Option<u64> {
+    for i in 0..lines.items.len() { if lines.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Lines.change(mut lines: Lines, id: u64, change: ui.FieldChange) {
+    if lines.find(id) is .Some(i) { let _ = lines.items[i].field.apply_change(change) }
+}
+
+/// Returns the line that gets the focus, if that moves. Its caret goes to its end, or a selection from before
+/// could come back, and the next key would replace it.
+fn Lines.edit(mut lines: Lines, id: u64, edit: LineEdit) -> Option<u64> {
+    let i = lines.find(id)?
+    match edit {
+        .Add => {
+            if lines.items.len() >= MAX_LINES { return .None }
+            let added = lines.next
+            lines.next += 1
+            lines.items.insert(i + 1, Line { id: added, field: ui.TextField {} }) ?? return .None
+            .Some(added)
+        }
+        .Remove => {
+            if lines.items.len() < 2 || !lines.items[i].field.value.is_empty() { return .None }
+            let _ = lines.items.remove(i) ?? return .None
+            if i > 0 { return .Some(lines.enter(i - 1)) }
+            // As if the caret stayed where it was, so that Backspace stops here.
+            lines.items[0].field.select(0, 0)
+            .Some(lines.items[0].id)
+        }
+        .Up => if i == 0 { .None } else { .Some(lines.enter(i - 1)) },
+        .Down => if i + 1 >= lines.items.len() { .None } else { .Some(lines.enter(i + 1)) },
+    }
+}
+
+priv fn Lines.enter(mut lines: Lines, i: u64) -> u64 {
+    let end = lines.items[i].field.value.len
+    lines.items[i].field.select(end, end)
+    lines.items[i].id
+}
+
+fn line_field(field: u64, line: u64) -> ui.Id { form_field(field).child("line-$line").child("text") }
+
+/// `field` is the place of the field among the form's, `name` is what the lines are together, and `hint` stands in
+/// the first one while there is nothing else.
+fn draw_lines(field: u64, name: str, hint: str, lines: Lines, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: ink(SURFACE), border_w: 1.0, border: ink(LINE), radius: 8.0, pad: ui.Insets.all(4.0) })
+    v.col("field-$field", ui.Box { style: card }) { mut v =>
+        for i in 0..lines.items.len() {
+            let id = lines.items[i].id
+            let words_of_line = lines.items[i].field
+            let indent = 16.0 * std.num.min(std.text.count(lines.items[i].indent, "\t"), 4).to_f32()
+            v.row("line-$id", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                let spec = ui.FieldSpec {
+                    h: .Fixed { pt: 28.0 }
+                    style: v.style(ui.Style {
+                        pad: ui.Insets { left: 8.0 + indent, top: 4.0, right: 8.0, bottom: 4.0 }, radius: 5.0, focus_for: v.scope_id().child("text"), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                        bg: ink(SURFACE), color: ink(if !words_of_line.value.is_empty() { TEXT } else if lines.items.len() == 1 { MUTED } else { FAINT }), caret_ink: ink(TEXT)
+                    })
+                }
+                // This is for screen readers, and an empty field shows it too.
+                let words = if !words_of_line.value.is_empty() { "$name, line ${i + 1}" } else if lines.items.len() == 1 { hint.clone() } else { "Empty line" }
+                v.text_field("text", words, words_of_line, spec) { move change => .LineChanged { field, line: id, change } }
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .EditLine { field, line: id, edit: .Add })
+                if i > 0 { v.on_key(ui.KeyIn.Up, ui.Mods {}, .EditLine { field, line: id, edit: .Up }) }
+                if i + 1 < lines.items.len() { v.on_key(ui.KeyIn.Down, ui.Mods {}, .EditLine { field, line: id, edit: .Down }) }
+                if words_of_line.value.is_empty() && lines.items.len() > 1 {
+                    v.on_key(ui.KeyIn.Backspace, ui.Mods {}, .EditLine { field, line: id, edit: .Remove })
+                    // A phone sends no Backspace from an empty field.
+                    let plain = v.style(ui.Style {
+                        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: ink(MUTED), bg: ink(SURFACE), radius: 5.0
+                        hover_bg: ink(LINE), pressed_bg: ink(LINE), pad: ui.Insets.xy(8.0, 6.0), focus_for: v.scope_id().child("remove")
+                    })
+                    v.button_box("remove", "Remove", .Hug, .Fixed { pt: 28.0 }, plain, .EditLine { field, line: id, edit: .Remove })
+                }
+            }
+        }
+    }
+    text(mut v, "hint-$field", if lines.items.len() < MAX_LINES { "Enter adds a line. Paste one line at a time." } else { "This is as many lines as fit here. The web app takes more." }, 12.0, MUTED)
+}
+
+/// Scrolls until the field can be seen, and returns whether it had to, or `.None` if it isn't drawn yet. Blood only gives the focus to a control
+/// that can be seen. On a phone it scrolls there by itself, but not in a window.
+pub fn bring_into_view(mut w: ui.Scene<Msg>, id: ui.Id) -> Option<bool> {
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let n = node.to_u64()
+    if n >= w.slab.laid.target.len() { return .None }
+    let field = w.slab.laid.target[n]
+    let above = w.slab.v.decl.parent[n]
+    while above != ui.NO_NODE {
+        let i = above.to_u64()
+        if w.slab.v.decl.kind[i] is .Scroll {
+            let page = w.slab.laid.target[i]
+            let height = ui.engine.scroll_viewport_h(w.slab.v.decl, i, page)
+            let most = ui.engine.content_h_laid(w.slab.v.decl, i, w.slab.laid.target) - height
+            let page_id = w.slab.v.decl.id[i]
+            let at = w.eph.scroll_at(page_id, w.now_ns).x
+            let top = field.y - page.y - 8.0
+            let bottom = field.y + field.h - page.y + 8.0
+            // For a field close to the top of the page, all of the top is shown, even if the field is in sight.
+            let to = if top < 120.0 && bottom <= height { 0.0 } else if top < at { top } else if bottom > at + height { bottom - height } else { return .Some(false) }
+            if to == at { return .Some(false) }
+            return .Some(w.eph.scroll_by(page_id, to - at, most, w.now_ns))
+        }
+        above = w.slab.v.decl.parent[i]
+    }
+    .Some(false)
+}

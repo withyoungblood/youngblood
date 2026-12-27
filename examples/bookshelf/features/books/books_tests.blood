@@ -1,0 +1,19 @@
+namespace bookshelf.books
+
+test "a book can be added, changed and deleted" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: bookshelf.migrations()) } {
+        let book = create_book(BookInput { title: "  Middlemarch " })?
+        assert book.title == "Middlemarch"
+        let saved = update_book(book.id, .Some(book.updated_at), BookInput { title: "  Middlemarch " })?
+        assert saved.updated_at > book.updated_at
+
+        // Based on the copy from before that change.
+        let refused = try { let _ = update_book(book.id, .Some(book.updated_at), BookInput { title: "  Middlemarch " })?; false } catch {
+            youngblood.Refusal { reason, .. } => reason == .Outdated,
+            _ => ?,
+        }
+        assert refused
+        delete_book(book.id)?
+        assert list_books()?.is_empty()
+    }
+}

@@ -1,0 +1,13 @@
+/// How the apps show articles. Every column here has to be in the JSON of `/api/v1/articles`.
+namespace kitchen_sink.client
+
+pub fn articles() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "articles", one: "article", label: "Articles", title: "title",
+        fields: [
+            youngblood.client.Field { column: "title", label: "Title", kind: .Text },
+            youngblood.client.Field { column: "body", label: "Body", kind: .LongText },
+            youngblood.client.Field { column: "picture_id", label: "Picture", kind: .File, is_optional: true },
+        ],
+    }
+}

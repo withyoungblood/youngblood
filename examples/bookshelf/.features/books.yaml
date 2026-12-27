@@ -1,0 +1,20 @@
+feature_name: books
+purpose: "Keeping books that everyone who uses the app can change, through pages, the JSON API, MCP tools and the admin."
+
+entry_points:
+  - features/books/resource.blood
+  - features/books/pages.blood
+  - features/books/api.blood
+  - features/books/tools.blood
+  - features/books/books.blood
+  - apps/shared/books.blood
+
+apps:
+  - bookshelf
+
+user_flow:
+  primary: "Person → /books → add, open, edit or delete → model function checks the input → list"
+  error: "Bad input → the form again with a message, or 422; no such book → 404"
+
+related_features:
+  - bookshelf (registers the resource and its migration in app.blood)

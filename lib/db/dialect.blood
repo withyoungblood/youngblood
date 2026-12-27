@@ -1,0 +1,83 @@
+/// Pieces of SQL that SQLite, Postgres and MySQL write in different ways.
+///
+/// The library's queries run on all three, so they use these where the databases differ. An app has one database, so its
+/// own queries can be in that database's SQL.
+namespace youngblood.db
+
+/// The time in Unix seconds.
+pub fn now() -> sql.Query needs { sql.Db } {
+    match sql.Db.dialect() {
+        .Sqlite => sql"unixepoch()",
+        .Mysql => sql"CAST(UNIX_TIMESTAMP() AS SIGNED)", // unsigned otherwise, and then a difference can't be below 0
+        _ => sql"CAST(floor(extract(epoch FROM clock_timestamp())) AS BIGINT)",
+    }
+}
+
+/// The larger of two values.
+pub fn larger(a: sql.Query, b: sql.Query) -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() == .Sqlite { sql"max($a, $b)" } else { sql"greatest($a, $b)" }
+}
+
+/// Any value as text.
+pub fn as_text(value: sql.Query) -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() == .Mysql { sql"CAST($value AS CHAR)" } else { sql"CAST($value AS TEXT)" }
+}
+
+/// Whether `text` has `part` in it, in capitals or not.
+pub fn contains(text: sql.Query, part: str) -> sql.Query needs { sql.Db } {
+    match sql.Db.dialect() {
+        .Postgres => sql"strpos(lower($text), lower($part)) > 0",
+        _ => sql"instr(lower($text), lower($part)) > 0",
+    }
+}
+
+/// Whether two values differ, where null is a value like any other.
+pub fn differs(a: sql.Query, b: sql.Query) -> sql.Query needs { sql.Db } {
+    match sql.Db.dialect() {
+        .Sqlite => sql"$a IS NOT $b",
+        .Mysql => sql"NOT ($a <=> $b)",
+        _ => sql"$a IS DISTINCT FROM $b",
+    }
+}
+
+/// Values as the text of one JSON array.
+pub fn json_array(values: Vec<sql.Query>) -> sql.Query needs { sql.Db } {
+    let all = sql.begin(4, 128)
+    for i in 0..values.len() {
+        if i > 0 { all.lit(", ") }
+        all.push_query(values[i])
+    }
+    let list = all.finish()
+    match sql.Db.dialect() {
+        .Sqlite => sql"json_array($list)",
+        .Mysql => sql"CAST(JSON_ARRAY($list) AS CHAR)",
+        _ => sql"CAST(json_build_array($list) AS TEXT)",
+    }
+}
+
+/// The number that a table without a key of its own is addressed by in SQLite, and the column `id` elsewhere.
+pub fn row_id() -> sql.Query needs { sql.Db } { if sql.Db.dialect() == .Sqlite { sql"rowid" } else { sql"id" } }
+
+/// Follows the VALUES of an INSERT: what to do instead when `columns` already has these values. Assignments come after it.
+pub fn or_update(columns: str) -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() == .Mysql { return sql"ON DUPLICATE KEY UPDATE" }
+    sql.frag("ON CONFLICT($columns) DO UPDATE SET")
+}
+
+/// In the assignments after `or_update`, the value that the INSERT had for `column`.
+pub fn inserted(column: str) -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() == .Mysql { sql"VALUES(${sql.ident(column)})" } else { sql"excluded.${sql.ident(column)}" }
+}
+
+@derive(sql.Row)
+priv struct NewId { id: i64 }
+
+/// Runs an INSERT of one record into a table with the key `id`, and returns that.
+pub fn insert(statement: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Mysql { return sql"$statement RETURNING ${row_id()} AS id".returning_one<NewId>()?.id }
+    // In a transaction, because the id is remembered by the connection.
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let _ = tx.exec(statement)?
+        tx.scalar<i64>(sql"SELECT CAST(LAST_INSERT_ID() AS SIGNED)")?
+    })?
+}

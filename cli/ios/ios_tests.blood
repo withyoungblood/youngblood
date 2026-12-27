@@ -1,0 +1,44 @@
+namespace youngblood_cli.ios
+
+test "a new iPhone app shows its screens with SwiftUI" {
+    let made = files("my_shop", ".Git { url: \"https://example.com/y.git\", branch: \"main\", path: \"clients/ios\" }")
+    let projects = made.filter({ f => f.path.ends_with("project.pbxproj") })
+    assert projects.len() == 1
+    for project in projects {
+        // Once for Debug and once for Release.
+        assert project.text.split("NATIVE_SCREENS = YES;").len() == 3
+        assert !project.text.contains("NATIVE_SCREENS = NO;")
+    }
+}
+
+test "a new iPhone app has a place for its own views, which compiles to nothing without the native screens" {
+    let made = files("my_shop", ".Git { url: \"https://example.com/y.git\", branch: \"main\", path: \"clients/ios\" }")
+    let views = made.filter({ f => f.path == "apps/ios/App/Views.swift" })
+    assert views.len() == 1 && views[0].text.contains("@objc(AppViews)")
+    assert views[0].text.split("#if NATIVE_SCREENS_YES\nimport NativeScreens\n").len() == 2 && views[0].text.ends_with("\n#endif\n")
+    let project = made.filter({ f => f.path.ends_with("project.pbxproj") })[0].text.clone()
+    assert project.split("SWIFT_ACTIVE_COMPILATION_CONDITIONS = \"NATIVE_SCREENS_$(NATIVE_SCREENS)\";").len() == 3
+    assert project.split("SWIFT_INCLUDE_PATHS = \"$(DERIVED_FILE_DIR)\";").len() == 3
+}
+
+test "an iPhone app links the library that its build script makes of the SwiftUI code" {
+    let made = files("my_shop", ".Git { url: \"https://example.com/y.git\", branch: \"main\", path: \"clients/ios\" }")
+    assert made.any({ f => f.path == "apps/ios/build-blood" && f.text.contains("package native_screens") && f.text.contains("/libNativeScreens.a") })
+    // Once for Debug and once for Release.
+    assert made.any({ f => f.path.ends_with("project.pbxproj") && f.text.split("\"-lNativeScreens\"").len() == 3 })
+}
+
+test "no placeholder is left in the iPhone files" {
+    let made = files("my_shop", ".Git { url: \"https://example.com/y.git\", branch: \"main\", path: \"clients/ios\" }")
+    assert made.any({ f => f.path == "apps/ios/MyShop.xcodeproj/project.pbxproj" && f.text.contains("PRODUCT_BUNDLE_IDENTIFIER = \"com.example.my-shop\"") })
+    for file in made {
+        assert file.path.starts_with("apps/ios/")
+        assert !file.text.contains("<<")
+        assert file.is_program == ["build-blood", "run"].any({ name => file.path == "apps/ios/$name" })
+    }
+}
+
+test "run starts the iPhone app by the bundle identifier that it was built with" {
+    let made = files("my_shop", "")
+    assert made.any({ f => f.path == "apps/ios/run" && f.text.contains("CFBundleIdentifier") && !f.text.contains("com.example") })
+}

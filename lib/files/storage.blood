@@ -1,0 +1,68 @@
+/// Where the content of files is kept.
+///
+/// The rest of the framework uses the `Storage` service and never looks behind it. To keep content somewhere else,
+/// such as in an object store, write another layer for it and start the app with `run_with_storage`.
+namespace youngblood.files
+
+pub service Storage {
+    /// Keeps `content` under `key`, which is new, and is 32 hexadecimal digits.
+    fn save(key: str, content: [u8]) fails { StorageFailed }
+    fn load(key: str) -> Vec<u8> fails { StorageFailed }
+    /// The keys of everything that is kept.
+    fn keys() -> Vec<str> fails { StorageFailed }
+    /// Removing one that doesn't exist does nothing.
+    fn remove(key: str) fails { StorageFailed }
+}
+
+/// The content couldn't be read or written. `detail` is for the log, not for the person.
+@derive(Eq, Show)
+pub struct StorageFailed { pub detail: str }
+
+/// The length of a key, which is 16 random bytes in hexadecimal.
+priv const KEY_CHARS: u64 = 32
+priv const FOLDER_OWNER_ONLY: u32 = 448 // 0700
+priv const FILE_OWNER_ONLY: u32 = 384 // 0600
+
+/// Keeps each file in `folder`, which only the app's own user can open. It is created for the first file.
+pub layer Storage.Disk(folder: str): Storage needs { std.sys.Fs } {
+    fn save(key: str, content: [u8]) fails { StorageFailed } {
+        try { write_private(folder, "$folder/$key", content)? } catch {
+            std.sys.IoError { path, kind } => {
+                // Half a file is no use to anyone.
+                std.sys.Fs.remove("$folder/$key") ?? ()
+                fail StorageFailed { detail: "could not write $path: $kind" }
+            }
+        }
+    }
+    fn load(key: str) -> Vec<u8> fails { StorageFailed } {
+        try { std.sys.Fs.read("$folder/$key")? } catch {
+            std.sys.IoError { path, kind } => fail StorageFailed { detail: "could not read $path: $kind" },
+        }
+    }
+    fn keys() -> Vec<str> fails { StorageFailed } {
+        try {
+            if !std.sys.Fs.exists(folder)? { return [] }
+            // Only names that this layer could have written, in case the folder holds anything else.
+            [e.name.clone() for e in std.sys.Fs.list(folder)? if is_key(e.name)]
+        } catch {
+            std.sys.IoError { path, kind } => fail StorageFailed { detail: "could not list $path: $kind" },
+        }
+    }
+    fn remove(key: str) fails { StorageFailed } {
+        try { if std.sys.Fs.exists("$folder/$key")? { std.sys.Fs.remove("$folder/$key")? } } catch {
+            std.sys.IoError { path, kind } => fail StorageFailed { detail: "could not remove $path: $kind" },
+        }
+    }
+}
+
+priv fn is_key(name: str) -> bool {
+    name.len() == KEY_CHARS && std.bytes.of_str(name).all({ b => (b >= 48 && b <= 57) || (b >= 97 && b <= 102) })
+}
+
+priv fn write_private(folder: str, path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, FOLDER_OWNER_ONLY)? }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, FILE_OWNER_ONLY)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, content)?
+    std.sys.Fs.sync(file, .Stable)?
+}

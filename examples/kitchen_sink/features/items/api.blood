@@ -1,0 +1,207 @@
+/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace kitchen_sink.items
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct ItemJson {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the item since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+    @youngblood.api.Schema(example: "Middlemarch")
+    pub title: str,
+    @youngblood.api.Schema(example: "Some subtitle")
+    pub subtitle: str,
+    @youngblood.api.Schema(example: "Some description")
+    pub description: str,
+    @youngblood.api.Schema(example: "Some notes")
+    pub notes: str,
+    @youngblood.api.Schema(example: "12")
+    pub quantity: i64,
+    @youngblood.api.Schema(example: "12")
+    pub rating: Option<i64>,
+    pub is_featured: bool,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub starts_at: i64,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub ends_at: Option<i64>,
+    /// The id of a category.
+    @youngblood.api.Schema(example: "1")
+    pub category_id: i64,
+    /// The id of a person.
+    @youngblood.api.Schema(example: "1")
+    pub person_id: Option<i64>,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct ItemList { pub items: Vec<ItemJson> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewItem {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: str,
+    @youngblood.api.Schema(max_length: 200, example: "Some subtitle")
+    pub subtitle: str = "",
+    @youngblood.api.Schema(min_length: 1, max_length: 50000, example: "Some description")
+    pub description: str,
+    @youngblood.api.Schema(max_length: 50000, example: "Some notes")
+    pub notes: str = "",
+    @youngblood.api.Schema(example: "12")
+    pub quantity: i64,
+    @youngblood.api.Schema(example: "12")
+    pub rating: Option<i64> = .None,
+    pub is_featured: bool = false,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub starts_at: i64,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub ends_at: Option<i64> = .None,
+    /// The id of a category.
+    @youngblood.api.Schema(example: "1")
+    pub category_id: i64,
+    /// The id of a person.
+    @youngblood.api.Schema(example: "1")
+    pub person_id: Option<i64> = .None,
+}
+
+/// Leave a field out to keep its current value. Null empties an optional number, time, file or reference.
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct ItemUpdate {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: Option<str>,
+    @youngblood.api.Schema(max_length: 200, example: "Some subtitle")
+    pub subtitle: Option<str>,
+    @youngblood.api.Schema(min_length: 1, max_length: 50000, example: "Some description")
+    pub description: Option<str>,
+    @youngblood.api.Schema(max_length: 50000, example: "Some notes")
+    pub notes: Option<str>,
+    @youngblood.api.Schema(example: "12")
+    pub quantity: Option<i64>,
+    @youngblood.api.Schema(example: "12")
+    pub rating: youngblood.api.Change<i64> = .Keep,
+    pub is_featured: Option<bool>,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub starts_at: Option<i64>,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub ends_at: youngblood.api.Change<i64> = .Keep,
+    /// The id of a category.
+    @youngblood.api.Schema(example: "1")
+    pub category_id: Option<i64>,
+    /// The id of a person.
+    @youngblood.api.Schema(example: "1")
+    pub person_id: youngblood.api.Change<i64> = .Keep,
+    /// What it was when you read the item. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/items", summary: "List items",
+            answer: youngblood.api.shape<ItemList>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/items", summary: "Create an item",
+            body: youngblood.api.shape<NewItem>(mut parts),
+            status: 201, answer: youngblood.api.shape<ItemJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/items/{id}", summary: "Get an item",
+            answer: youngblood.api.shape<ItemJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/items/{id}", summary: "Update an item",
+            body: youngblood.api.shape<ItemUpdate>(mut parts),
+            answer: youngblood.api.shape<ItemJson>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/items/{id}", summary: "Delete an item",
+            detail: "Records that need this item are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, item_list(list_items(viewer)?)),
+        "create" => {
+            let sent = youngblood.api.body<NewItem>(req)?
+            let input = ItemInput {
+                title: sent.title,
+                subtitle: sent.subtitle,
+                description: sent.description,
+                notes: sent.notes,
+                quantity: .Some(sent.quantity),
+                rating: sent.rating,
+                is_featured: sent.is_featured,
+                starts_at: .Some(sent.starts_at),
+                ends_at: sent.ends_at,
+                category_id: .Some(sent.category_id),
+                person_id: sent.person_id,
+            }
+            http.Response.json(201, item_json(create_item(viewer, input)?))
+        }
+        "get" => http.Response.json(200, item_json(get_item(viewer, youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<ItemUpdate>(req)?
+            let old = get_item(viewer, youngblood.web.path_id(req)?)?
+            http.Response.json(200, item_json(update_item(viewer, old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_item(viewer, youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what an item already has for the fields that were left out.
+priv fn merged(move old: Item, move sent: ItemUpdate) -> ItemInput {
+    ItemInput {
+        title: sent.title ?? old.title,
+        subtitle: sent.subtitle ?? old.subtitle,
+        description: sent.description ?? old.description,
+        notes: sent.notes ?? old.notes,
+        quantity: .Some(sent.quantity ?? old.quantity),
+        rating: sent.rating.applied_to(old.rating),
+        is_featured: sent.is_featured ?? old.is_featured,
+        starts_at: .Some(sent.starts_at ?? old.starts_at),
+        ends_at: sent.ends_at.applied_to(old.ends_at),
+        category_id: .Some(sent.category_id ?? old.category_id),
+        person_id: sent.person_id.applied_to(old.person_id),
+    }
+}
+
+priv fn item_list(items: Vec<Item>) -> ItemList {
+    ItemList { items: [item_json(i) for i in items] }
+}
+
+priv fn item_json(i: Item) -> ItemJson {
+    ItemJson {
+        id: i.id,
+        updated_at: i.updated_at,
+        title: i.title.clone(),
+        subtitle: i.subtitle.clone(),
+        description: i.description.clone(),
+        notes: i.notes.clone(),
+        quantity: i.quantity,
+        rating: i.rating,
+        is_featured: i.is_featured,
+        starts_at: i.starts_at,
+        ends_at: i.ends_at,
+        category_id: i.category_id,
+        person_id: i.person_id,
+    }
+}

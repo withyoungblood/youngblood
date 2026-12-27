@@ -1,0 +1,22 @@
+feature_name: live_updates
+purpose: "Tells a person's open clients that a kind of record changed, so that they load it again."
+
+entry_points:
+  - lib/live/changes.blood
+  - lib/live/streams.blood
+  - lib/web/streams.blood
+  - lib/live/page_script.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "Save from anywhere → trigger adds a row to record_changes for the owner → Sender reads it within half a second → event on each of that person's open streams → client loads the records again; a web page does this through /live.js"
+  error: "Session or token ended → signed_out instead of the change; connection lost → client reconnects and loads everything on ready"
+
+related_features:
+  - app_contract (Resource.live lists the tables to watch)
+  - api (GET /api/v1/changes, for a session or an access token)
+  - web (WithStreams wraps the exchange that serves everything else)
+
+notes: "Events name the resource and never hold what is in a record, so the normal endpoints stay the only place that decides who reads what. Watched.everyone tells all who use the app, and an app without accounts needs no token to listen. Visitors get no live updates. Triggers are made at every start from Resource.live and aren't migrations. Missed events aren't repeated. A page in the background closes its stream and loads again when it is shown. While someone fills in a form, only parts marked data-live are replaced, or a notice appears."

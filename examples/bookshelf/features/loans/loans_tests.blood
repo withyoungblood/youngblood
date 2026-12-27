@@ -1,0 +1,12 @@
+namespace bookshelf.loans
+
+test "a loan can be read and deleted" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: bookshelf.migrations()) } {
+        // Stored directly, so that this test doesn't depend on what the records it points at need.
+        let _ = sql"PRAGMA foreign_keys = OFF".exec()?
+        let _ = sql"INSERT INTO loans(borrower, is_returned, book_id) VALUES('Some borrower', 0, 1)".exec()?
+        assert list_loans()?.len() == 1
+        delete_loan(1)?
+        assert list_loans()?.is_empty()
+    }
+}

@@ -1,0 +1,15 @@
+namespace kitchen_sink.overview
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [youngblood.mcp.describe("get_overview", "Get the overview", .Reads, "Counts the user's items and readings, and lists what starts next.", "", [])?]
+}
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "get_overview" => youngblood.mcp.answer(overview_json(get_overview(viewer)?)),
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

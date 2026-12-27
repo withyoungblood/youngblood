@@ -1,0 +1,166 @@
+/// Files that people upload. The table says whose each one is, and `Storage` keeps the content.
+///
+/// A record holds a file by its id, in a column that references `files`. `remove_unused` removes a
+/// file that is older than a day and that no record holds, so nothing else has to clean up after a form that was refused or a record
+/// that was deleted.
+namespace youngblood.files
+
+/// A file without its content.
+@derive(sql.Row)
+pub struct File {
+    pub id: i64,
+    pub name: str,
+    /// Found by looking at the content, never taken from the sender.
+    pub media_type: str,
+    /// In bytes.
+    pub size: i64,
+    pub created_at: i64,
+}
+
+pub const MAX_NAME_CHARS: u64 = 200
+/// How long a file can wait for a record to hold it.
+priv const WAIT_SECONDS: i64 = 86_400
+priv const UPLOADS_BETWEEN_CLEANUPS: i64 = 20
+
+/// Stores a file that belongs to `viewer`.
+pub fn store(viewer: youngblood.User, name: str, content: [u8], max_bytes: u64) -> File
+    needs { Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+    fails { youngblood.Refusal, StorageFailed, sql.Error }
+{
+    let label = clean_name(name)?
+    if content.is_empty() { fail youngblood.invalid("That file is empty.") }
+    if content.len() > max_bytes { fail youngblood.invalid("That file is too large. The limit is ${size_text(max_bytes.to_i64())}.") }
+    let .Some(media_type) = type_of(content) else { fail youngblood.invalid("Only PNG, JPEG, GIF and WebP images, PDFs and plain text can be uploaded.") }
+    let key = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail StorageFailed { detail: "could not read random bytes" })
+    let size = content.len().to_i64()
+    // The row comes first, so that content without a row is always something to remove.
+    let file = get(viewer, youngblood.db.insert(sql"INSERT INTO files(owner_id, name, media_type, size, storage_key) VALUES(${viewer.id}, $label, $media_type, $size, $key)")?)?
+    try { Storage.save(key, content)? } catch {
+        StorageFailed { detail } => {
+            let _ = sql"DELETE FROM files WHERE id = ${file.id}".exec() ?? 0
+            fail StorageFailed { detail }
+        }
+    }
+    if file.id % UPLOADS_BETWEEN_CLEANUPS == 0 { clean_up() }
+    file
+}
+
+/// One of the person's own files. Someone else's gets the same answer as one that doesn't exist.
+pub fn get(viewer: youngblood.User, id: i64) -> File needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    let found = sql"SELECT id, name, media_type, size, created_at FROM files WHERE id = $id AND owner_id = ${viewer.id}".query_opt<File>()?
+    match move found { .Some(file) => file, .None => fail youngblood.missing("That file doesn't exist.") }
+}
+
+/// A file that `viewer` can open: one of their own, or one that a record in `open_tables` holds. `Plan.open_file_tables`
+/// has the tables whose records everyone can read. It looks each time, so a file is closed again as soon as no such record holds it.
+priv fn get_readable(viewer: youngblood.User, id: i64, open_tables: Vec<str>) -> File
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let readable = sql.begin(4, 128)
+    readable.push_query(sql"owner_id = ${viewer.id}")
+    for table in open_tables { for column in file_columns(table)? { readable.push_query(sql" OR ${held_by(table, column)}") } }
+    let found = sql"SELECT id, name, media_type, size, created_at FROM files WHERE id = $id AND (${readable.finish()})".query_opt<File>()?
+    match move found { .Some(file) => file, .None => fail youngblood.missing("That file doesn't exist.") }
+}
+
+/// Whether a record holds the file that a query on `files` is looking at.
+priv fn held_by(table: str, column: str) -> sql.Query {
+    sql"EXISTS (SELECT 1 FROM ${sql.ident(table)} h WHERE h.${sql.ident(column)} = files.id)"
+}
+
+/// Refuses an id that isn't one of the person's own files, even if they can open it. A model calls it before it stores the id.
+pub fn check(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    let _ = try { get(viewer, id)? } catch {
+        youngblood.Refusal { .. } => fail youngblood.invalid("Choose one of your own files."),
+        _ => ?,
+    }
+}
+
+/// Answers with the content of one of the person's own files, or of one that a record in `open_tables` holds.
+pub fn download(viewer: youngblood.User, id: i64, open_tables: Vec<str> = []) -> http.Response
+    needs { Storage, sql.Db }
+    fails { youngblood.Refusal, StorageFailed, sql.Error }
+{
+    let file = get_readable(viewer, id, open_tables)?
+    let key = sql"SELECT storage_key FROM files WHERE id = $id".scalar<str>()?
+    let name = ""
+    std.enc.push_percent(mut name, file.name, .Component)
+    // Only images open in the browser. Anything else is saved, so that it can't act as one of the app's pages.
+    let is_image = file.media_type.starts_with("image/")
+    let media_type = if file.media_type == "text/plain" { "text/plain; charset=utf-8" } else { file.media_type.clone() }
+    http.Response.bytes(200, Storage.load(key)?)
+        .with_content_type(media_type)
+        .with_header("Content-Disposition", "${if is_image { "inline" } else { "attachment" }}; filename*=UTF-8''$name")
+}
+
+@derive(sql.Row)
+priv struct StorageKey { storage_key: str }
+
+/// The columns of `table` that hold a file.
+priv fn file_columns(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [r.column.clone() for r in youngblood.db.references_of(table)? if r.target == "files"]
+}
+
+/// Runs `remove_unused`, when the app starts and after some of the uploads. Files that are left over take up space
+/// but don't stop anything from working, so a failure is only logged.
+pub fn clean_up() needs { Storage, sql.Db, std.sys.Stdio } {
+    try { remove_unused()? } catch {
+        StorageFailed { detail } => std.sys.Stdio.eprintln("warning: unused files: $detail"),
+        e => std.sys.Stdio.eprintln("warning: unused files: $e"),
+    }
+}
+
+/// Removes the files that no record holds, and any content without a row, such as that of a person who was deleted.
+pub fn remove_unused() needs { Storage, sql.Db } fails { StorageFailed, sql.Error } {
+    let unused = sql.begin(4, 128)
+    unused.push_query(sql"created_at < ${youngblood.db.now()} - $WAIT_SECONDS")
+    for r in youngblood.db.references_to("files")? { unused.push_query(sql" AND NOT ${held_by(r.table, r.column)}") }
+    let _ = sql"DELETE FROM files WHERE ${unused.finish()}".exec()?
+    // In this order, a file that is uploaded meanwhile isn't in the first list.
+    let stored = Storage.keys()?
+    let known = Set.new<str>()
+    for row in sql"SELECT storage_key FROM files".query_as<StorageKey>()? { let _ = known.insert(row.storage_key.clone()) }
+    for key in stored { if !known.contains(key) { Storage.remove(key)? } }
+}
+
+/// The media type of `content`, or `.None` for a type that isn't accepted. SVG and HTML can hold scripts, so they
+/// count as plain text.
+pub fn type_of(content: [u8]) -> Option<str> {
+    if content.starts_with(b"\x89PNG\r\n\x1a\n") { return .Some("image/png") }
+    if content.starts_with(b"\xff\xd8\xff") { return .Some("image/jpeg") }
+    if content.starts_with(b"GIF87a") || content.starts_with(b"GIF89a") { return .Some("image/gif") }
+    if content.len() >= 12 && content.starts_with(b"RIFF") && content[8..12].starts_with(b"WEBP") { return .Some("image/webp") }
+    if content.starts_with(b"%PDF-") { return .Some("application/pdf") }
+    if !std.bytes.is_valid_utf8(content) { return .None }
+    for b in content { if b == 0 { return .None } }
+    .Some("text/plain")
+}
+
+/// Keeps the last part of a path, because some senders include the folders.
+priv fn clean_name(raw: str) -> str fails { youngblood.Refusal } {
+    let parts = raw.replace("\\", "/").split("/")
+    let name = parts[parts.len() - 1].trim()
+    let is_bad = name.is_empty() || std.text.char_count(name) > MAX_NAME_CHARS || std.bytes.of_str(name).any({ b => b < 32 || b == 127 })
+    if is_bad { fail youngblood.invalid("Use a file name of 1 to $MAX_NAME_CHARS characters.") }
+    name
+}
+
+/// A size as people write it, such as `10 MB`.
+pub fn size_text(bytes: i64) -> str {
+    if bytes < 1024 { return "$bytes bytes" }
+    if bytes < 1_048_576 { return "${bytes / 1024} KB" }
+    let tenths = bytes % 1_048_576 * 10 / 1_048_576
+    if tenths == 0 { "${bytes / 1_048_576} MB" } else { "${bytes / 1_048_576}.$tenths MB" }
+}
+
+/// Admins see what is stored and can delete it, but they can't open a file.
+pub fn admin_tables() -> Vec<youngblood.admin.Table> {
+    [
+        youngblood.admin.Table {
+            table: "files", singular: "file", plural: "files", title: "name",
+            fields: [youngblood.admin.Field { column: "storage_key", input: .Hidden }],
+            can_create: false, can_edit: false,
+        },
+    ]
+}

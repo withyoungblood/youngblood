@@ -1,0 +1,80 @@
+namespace youngblood_cli
+
+priv const DRAWN_MAIN: str = "namespace shop.android\n@export(\"blood_android_open\")\n"
+
+/// An app's Android folder from before Jetpack Compose. The files that change are only a line each here.
+priv fn write_drawn(library: Library) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old: Vec<(str, str)> = []
+    for file in youngblood_cli.android.files("shop", BLOOD_VERSION, library.source("clients/android")) {
+        if file.path.contains("values-night") || file.path.ends_with("MainActivity.kt") { continue }
+        let path = file.path.replace("${youngblood_cli.android.FOLDER}/", "")
+        let changes = DRAWN_ANDROID.any({ known => known.0 == path })
+        let text = if path == "main.blood" { DRAWN_MAIN.clone() } else if changes { "Shop from ${library.source("clients/android")}" } else { file.text.clone() }
+        if changes { old.push((path, fingerprint(text, "shop", library))) }
+        std.sys.Fs.make_dir_all(std.path.parent(file.path) ?? ".")?
+        std.sys.Fs.write(file.path, std.bytes.of_str(text))?
+    }
+    old
+}
+
+test "an untouched Android app moves to Jetpack Compose, once" {
+    let current = Library.parse("https://example.com/y.git#main")?
+    let next = Library.parse("https://example.com/y.git#v9.0.0")?
+    provide { std.sys.MemFs } {
+        assert !android_move("shop", current, next, DRAWN_ANDROID).is_drawn // there is none
+        let old = write_drawn(current)?
+        assert old.len() == DRAWN_ANDROID.len()
+        let made = android_move("shop", current, next, old)
+        assert made.changed.is_empty() && android_hint(made) == ""
+        assert made.changes.replaced.len() == old.len() && made.changes.files.len() == 2
+        assert made.changes.replaced[0].text.contains(next.source("clients/android"))
+        for file in made.changes.replaced { std.sys.Fs.write(file.path, std.bytes.of_str(file.text))? }
+        assert !android_move("shop", next, next, old).is_drawn
+    }
+}
+
+test "an app with an older build script for Jetpack Compose gets the newer one" {
+    let current = Library.parse("https://example.com/y.git#main")?
+    let next = Library.parse("https://example.com/y.git#v9.0.0")?
+    let path = "${youngblood_cli.android.FOLDER}/build-blood"
+    provide { std.sys.MemFs } {
+        assert android_build("shop", current, next, OLDER_BUILDS) is .None // there is none
+        std.sys.Fs.make_dir_all(youngblood_cli.android.FOLDER)?
+        let old = [fingerprint("the script of shop", "shop", current)]
+        std.sys.Fs.write(path, std.bytes.of_str("the script of shop"))?
+        assert android_build("shop", current, next, old) is .Some(file) && file.path == path && file.text.contains("package native_screens")
+        std.sys.Fs.write(path, std.bytes.of_str("mine"))?
+        assert android_build("shop", current, next, old) is .None
+    }
+}
+
+test "an Android app with changes by hand stays whole" {
+    let library = Library.parse("https://example.com/y.git#main")?
+    for path in ["app/build.gradle.kts", "gradle.properties", "app/src/main/res/values-night/styles.xml"] {
+        provide { std.sys.MemFs } {
+            let old = write_drawn(library)?
+            let mine = "${youngblood_cli.android.FOLDER}/$path"
+            std.sys.Fs.make_dir_all(std.path.parent(mine) ?? ".")?
+            std.sys.Fs.write(mine, std.bytes.of_str("mine"))?
+            let made = android_move("shop", library, library, old)
+            assert made.changed == [mine.clone()] && made.changes.files.is_empty() && made.changes.replaced.is_empty()
+            assert android_hint(made).contains(mine)
+        }
+    }
+}
+
+test "a file has the same fingerprint in every app" {
+    let one = Library.parse("https://example.com/y.git#main")?
+    let two = Library.parse("https://example.com/other.git#v0.1.0")?
+    let text = "name: \"<<app>>.android\" <<label>> <<APP>>_PORT com.example.<<java_name>> <<android_source>>"
+    let made: Vec<str> = []
+    for (app, library) in [("my_shop", one.clone()), ("new", two)] {
+        let values: Vec<(str, str)> = [
+            ("app", app.clone()), ("APP", std.text.upper(app)), ("label", label_of(app)), ("java_name", youngblood_cli.android.java_name(app))
+            ("android_source", library.source("clients/android"))
+        ]
+        made.push(fingerprint(fill(text, values), app, library))
+    }
+    assert made[0] == made[1]
+    assert made[0] != fingerprint("$text ", "x", one)
+}

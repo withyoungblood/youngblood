@@ -1,0 +1,13 @@
+/// How the apps show loans. Every column here has to be in the JSON of `/api/v1/loans`.
+namespace bookshelf.client
+
+pub fn loans() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "loans", one: "loan", label: "Loans", title: "borrower",
+        fields: [
+            youngblood.client.Field { column: "borrower", label: "Borrower", kind: .Text },
+            youngblood.client.Field { column: "is_returned", label: "Returned", kind: .Flag },
+            youngblood.client.Field { column: "book_id", label: "Book", kind: .Reference { path: "books" } },
+        ],
+    }
+}

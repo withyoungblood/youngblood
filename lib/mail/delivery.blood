@@ -1,0 +1,72 @@
+/// Where messages go: to files in a folder, to a mail server on this computer, or to a provider.
+namespace youngblood.mail
+
+@derive(Eq, Show)
+pub enum Route {
+    Folder { path: str },
+    /// A mail server on this computer, such as Postfix or Mailpit. It takes care of encryption and of signing in to a
+    /// provider, so messages never leave this computer unprotected.
+    LocalServer { port: u16 },
+    /// A mail server on another computer, such as a provider's. The connection is always encrypted.
+    Provider { host: str, port: u16, account: Option<Account> },
+}
+
+/// Who the app signs in as at a provider.
+@derive(Eq, Show)
+pub struct Account { pub user: str, pub password: Password }
+
+/// Only the code that signs in can read it. As text, it is `(hidden)`.
+@derive(Eq)
+pub struct Password { priv text: str }
+
+pub fn Password.of(text: str) -> Password { Password { text: text.clone() } }
+
+impl std.Show for Password {
+    fn show(_x: Self, mut s: str) { s.push("(hidden)") }
+}
+
+/// `from` is the sender's address.
+@derive(Eq, Show)
+pub struct MailSettings { pub from: str, pub route: Route }
+
+priv const OWNER_ONLY: u32 = 384 // 0600
+
+pub layer FromSettings(move settings: MailSettings): Mailer
+    needs {
+        std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
+        std.tasks.Tasks,
+    }
+{
+    fn deliver(email: Email) fails { Undelivered } {
+        match settings.route {
+            .Folder { path } => write_to(path, settings.from, email)?,
+            .LocalServer { port } => send_to_server(port, settings.from, email)?,
+            .Provider { host, port, account } => send_to_provider(host, port, account, settings.from, email)?,
+        }
+    }
+}
+
+/// For tests. With `std.sys.MemFs`, the files are only in memory.
+pub layer ToFolder(path: str): Mailer needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn deliver(email: Email) fails { Undelivered } { write_to(path, "app@localhost", email)? }
+}
+
+/// Writes the message as text that a person can read, and says where. Messages can hold links that sign someone in,
+/// so only the owner of the files can open them.
+priv fn write_to(folder: str, from: str, email: Email) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Undelivered } {
+    let text = "From: $from\nTo: ${email.to}\nSubject: ${email.subject}\n\n${email.text}\n"
+    let time = std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%Y%m%d-%H%M%S")
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let number: u64 = 1
+        while std.sys.Fs.exists("$folder/$time-$number.txt")? { number += 1 }
+        let path = "$folder/$time-$number.txt"
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, OWNER_ONLY)?
+        let written = try std.sys.Fs.write_all(file, std.bytes.of_str(text))
+        std.sys.Fs.close(move file)?
+        written?
+        std.sys.Stdio.eprintln("mail for ${email.to} was written to $path, and not sent")
+    } catch {
+        std.sys.IoError { path, .. } => fail Undelivered { reason: "Could not write $path.", is_final: false },
+    }
+}

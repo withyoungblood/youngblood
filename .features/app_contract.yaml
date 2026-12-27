@@ -1,0 +1,25 @@
+feature_name: app_contract
+purpose: "What an app hands to the framework: its resources, migrations and handlers, checked once at startup."
+
+entry_points:
+  - lib/contract.blood
+  - lib/plan.blood
+  - lib/settings.blood
+  - lib/run.blood
+  - lib/migration.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "App's main → prepare(id) reads config/database.yml and <ID>_* settings and creates the database file → run() applies migrations → Plan.load() asks the app's layer for its resources → serve, create-admin or mcp"
+  error: "Wrong setting → BadSettings names the variable; a migration fails, or was edited after it ran → BadMigration in lib/live/changes.blood names it, and the app stops; two pages with one route or two tools with one name → the app stops at startup; an app without accounts that has a public address, or pages for files → serve refuses and says what to do"
+
+related_features:
+  - web (turns pages into routes)
+  - api (turns endpoints into routes and docs)
+  - mcp (offers the tools)
+  - admin (lists the tables)
+  - jobs (App.jobs and App.run_job, which have defaults for apps without jobs)
+
+notes: "<ID>_PUBLIC names the folder with static files, normally public. <ID>_BIND opens the port to other computers, and is refused without <ID>_URL. A handler says no with youngblood.Refusal, and each surface turns its reason into a status. The viewer that a handler gets is a signed-in user, everyone() in an app without accounts, or visitor() for someone who isn't signed in. Only a resource with visitors_can_read gets visitor(), and only for reading. visitors_can_open_files opens the files in its records too. PlannedPage and PlannedEndpoint say in is_public what works without signing in. Never edit MIGRATION_1 after a release; apps have already run it."

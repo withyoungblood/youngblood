@@ -1,0 +1,67 @@
+# Compiles the Mac and iPhone apps of a new app. Minutes on a Mac cost ten times as much as on Linux, so it only runs
+# when someone starts it: Actions > Native apps > Run workflow, or `gh workflow run native-apps.yml --ref BRANCH`.
+name: Native apps
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Which app to compile
+        type: choice
+        options: [both, mac, iphone, checklist]
+        default: both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-apps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      # Keep in step with ci.yml.
+      BLOOD_VERSION: 0.0.23
+      BLOOD_INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+      # Blood fetches from a local repository only when asked, and Xcode's build script needs this too.
+      BLOOD_PKG_ALLOW_LOCAL: 1
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          echo "$BLOOD_INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      # Apps get the library from a Git repository, so this puts the current code in one.
+      - name: Make an app
+        if: inputs.app == 'both' || inputs.app == 'mac'
+        run: |
+          blood pkg fetch
+          blood build youngblood_cli.main -o "$RUNNER_TEMP/youngblood"
+          mkdir "$RUNNER_TEMP/library"
+          cp -r workspace.blood package.lock lib cli clients "$RUNNER_TEMP/library/"
+          cd "$RUNNER_TEMP/library"
+          git init -q -b main && git add -A
+          git -c user.name=check -c user.email=check@example.com commit -qm library
+          cd "$RUNNER_TEMP"
+          ./youngblood new bookshelf --library "file://$RUNNER_TEMP/library#main"
+          cd bookshelf
+          ../youngblood generate scaffold book title:text author:text:optional
+      - name: Build the Mac app
+        if: inputs.app == 'both' || inputs.app == 'mac'
+        run: |
+          "$RUNNER_TEMP/bookshelf/apps/desktop/build-app"
+          codesign --verify --strict "$RUNNER_TEMP/bookshelf/apps/desktop/build/Bookshelf.app"
+      - name: Try the iPhone app
+        if: (inputs.app == 'both' || inputs.app == 'iphone') && !cancelled()
+        run: bin/test-iphone "$RUNNER_TEMP/pictures"
+      # The example without Youngblood.
+      - name: Try the checklist
+        if: inputs.app == 'checklist'
+        run: bin/test-checklist-iphone "$RUNNER_TEMP/pictures"

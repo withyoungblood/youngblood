@@ -1,0 +1,25 @@
+feature_name: api
+purpose: "The JSON API under /api/v1, with its OpenAPI document and docs page built from the same list."
+
+entry_points:
+  - lib/api/endpoints.blood
+  - lib/api/openapi.blood
+  - lib/api/schema.blood
+  - lib/api/change.blood
+  - lib/api/docs_page.blood
+  - lib/web/cors.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "Client with a token or cookie, or with neither for a public endpoint → endpoint found by route → App.answer → JSON"
+  error: "Refusal → RFC 9457 problem with a sentence that says what to do"
+
+related_features:
+  - app_contract (App.answer)
+  - accounts (tokens, and its own endpoints)
+  - web (routing)
+  - live_updates (the one endpoint that streams)
+
+notes: "derive(youngblood.api.Schema) on a struct describes its JSON. An endpoint that isn't in resources() has no route, so none can go undocumented. youngblood.api.Change tells a field that was left out of an update from one sent as null. An Option can't, so Plan.load calls Components.require_values and api.answer refuses null for it with a 422, except for an optional text (no min_length) and updated_at. Native apps start with GET /app, then POST /users or /sessions for a token; those three work before anyone is signed in, and is_entrance names them. Endpoints that read a resource with visitors_can_read, and all of them in an app without accounts, need no token either. A token that no longer works still gets a 401 there, so that an app hears that its session has ended. Generated records have an updated_at that grows with every change. An update that sends an older one gets a 412 (Reason.Outdated), so that nobody undoes another edit without knowing; pages, tools and the native apps do the same. <APP>_API_ORIGINS becomes Site.api_origins, the other websites whose pages may use /api/. Only lib/web/cors.blood adds CORS headers, to every answer of Server, Gate and WithStreams, and it never allows credentials: those websites send a token, and a change with only the cookie gets a 403. The web server itself sends the 413 for a body that is too large, without these headers."

@@ -1,0 +1,18 @@
+feature_name: limits
+purpose: "Limiting how often a password can be guessed, per account and per address, and how often one address can create accounts and ask for password resets."
+
+entry_points:
+  - lib/limits/sign_in.blood
+  - lib/limits/requests.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "Sign-in → check(attempt) → wrong password → record_failure(attempt)"
+  requests: "Sign-up or forgotten password → count_request(action, client) → the work itself"
+  error: "Over a limit → TooManyAttempts or TooManyRequests with the seconds to wait → 429"
+
+related_features:
+  - accounts (user sign-in, sign-up and password reset)
+  - admin (admin sign-in counts separately)

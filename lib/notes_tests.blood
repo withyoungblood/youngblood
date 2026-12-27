@@ -1,0 +1,134 @@
+/// A small app that the library's own tests run against. It has private notes.
+namespace youngblood
+
+pub const TEST_SITE: str = "http://localhost"
+
+pub fn test_migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "youngblood_1", up: MIGRATION_1 },
+        sql.Migration { version: 2, name: "create_notes", up: "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch())); CREATE TABLE note_keys (note_id INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE RESTRICT)" },
+        sql.Migration { version: 3, name: "youngblood_2", up: MIGRATION_2 },
+        sql.Migration { version: 4, name: "youngblood_3", up: MIGRATION_3 },
+        sql.Migration { version: 5, name: "youngblood_4", up: MIGRATION_4 },
+        sql.Migration { version: 6, name: "youngblood_5", up: MIGRATION_5 },
+        sql.Migration { version: 7, name: "youngblood_6", up: MIGRATION_6 },
+    ]
+}
+
+@derive(std.Json, youngblood.api.Schema, sql.Row)
+pub struct NoteJson { pub id: i64, pub title: str }
+@derive(std.Json, youngblood.api.Schema)
+pub struct NoteList { pub notes: Vec<NoteJson> }
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewNote { pub title: str }
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NoteUpdate {
+    @youngblood.api.Schema(min_length: 1)
+    pub title: Option<str>,
+    pub updated_at: Option<i64>,
+}
+
+priv fn notes_of(viewer: User) -> Vec<NoteJson> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title FROM notes WHERE owner_id = ${viewer.id} ORDER BY id".query_as<NoteJson>()?
+}
+
+priv fn add_note(viewer: User, title: str) -> NoteJson needs { sql.Db } fails { Refusal, sql.Error } {
+    if title.trim().is_empty() { fail invalid("Enter a title.") }
+    sql"INSERT INTO notes(owner_id, title) VALUES(${viewer.id}, $title) RETURNING id, title".returning_one<NoteJson>()?
+}
+
+@derive(std.Json)
+pub struct NoteJob { pub user_id: i64, pub title: str }
+
+pub layer NotesApp: App needs { sql.Db } {
+    fn info() -> AppInfo { AppInfo { id: "notes", name: "Notes", about: "Short notes." } }
+    fn migrations() -> Vec<sql.Migration> { test_migrations() }
+
+    fn resources(mut parts: youngblood.api.Components) -> Vec<Resource> fails { mcp.Error } {
+        [Resource {
+            name: "notes",
+            menu: .Some(("Notes", "/notes")),
+            pages: [
+                youngblood.web.Page { action: "list", method: .Get, path: "/notes" },
+                youngblood.web.Page { action: "create", method: .Post, path: "/notes" },
+                youngblood.web.Page { action: "read", method: .Get, path: "/notes/{id}" },
+                youngblood.web.Page { action: "play", method: .Get, path: "/play", runs_wasm: true },
+            ],
+            endpoints: [
+                youngblood.api.Endpoint { action: "list", method: .Get, path: "/notes", summary: "List your notes", answer: youngblood.api.shape<NoteList>(mut parts) },
+                youngblood.api.Endpoint {
+                    action: "create", method: .Post, path: "/notes", summary: "Add a note",
+                    body: youngblood.api.shape<NewNote>(mut parts), status: 201, answer: youngblood.api.shape<NoteJson>(mut parts), refusals: [422],
+                },
+                youngblood.api.Endpoint {
+                    action: "update", method: .Patch, path: "/notes/{id}", summary: "Update a note",
+                    body: youngblood.api.shape<NoteUpdate>(mut parts), answer: youngblood.api.shape<NoteJson>(mut parts), refusals: [404, 422],
+                },
+            ],
+            tools: [
+                youngblood.mcp.describe("list_notes", "List notes", .Reads, "Lists the user's notes.", "", [])?,
+                youngblood.mcp.describe("create_note", "Add a note", .Adds, "Saves a note.", r#""title":{"type":"string"}"#, ["title"])?,
+            ],
+            live: [youngblood.live.Watched { table: "notes" }],
+            admin: [
+                youngblood.admin.Table { table: "notes", singular: "note", plural: "notes", title: "title", fields: [youngblood.admin.Field { column: "title", max_chars: 200 }] },
+                youngblood.admin.Table { table: "note_keys", singular: "note key", plural: "note keys", is_hidden: true },
+            ],
+        }]
+    }
+
+    fn show(_resource: str, action: str, req: http.Request, viewer: User) -> youngblood.web.Answer fails { Refusal, sql.Error } {
+        match action {
+            "list" => {
+                let rows = html.Html.concat([html"<li>${n.title}</li>" for n in notes_of(viewer)?])
+                .Page { status: 200, title: "Notes", content: html"<ul>$rows</ul>" }
+            }
+            "create" => {
+                let _ = add_note(viewer, youngblood.web.field(req, "title"))?
+                .Redirect { path: "/notes" }
+            }
+            "play" => .Page { status: 200, title: "Play", content: html"<canvas></canvas>" },
+            _ => {
+                let id = youngblood.web.path_id(req)?
+                for n in notes_of(viewer)? {
+                    if n.id == id { return .Page { status: 200, title: n.title.clone(), content: html"<h1>${n.title}</h1>" } }
+                }
+                fail missing("That note doesn't exist.")
+            }
+        }
+    }
+
+    fn answer(_resource: str, action: str, req: http.Request, viewer: User) -> http.Response fails { Refusal, sql.Error } {
+        if action == "list" { return http.Response.json(200, NoteList { notes: notes_of(viewer)? }) }
+        if action == "update" {
+            let sent = youngblood.api.body<NoteUpdate>(req)?
+            let id = youngblood.web.path_id(req)?
+            let changed = sql"UPDATE notes SET title = coalesce(${sent.title}, title) WHERE id = $id AND owner_id = ${viewer.id} RETURNING id, title".query_as<NoteJson>()?
+            if changed.is_empty() { fail missing("That note doesn't exist.") }
+            return http.Response.json(200, changed[0])
+        }
+        http.Response.json(201, add_note(viewer, youngblood.api.body<NewNote>(req)?.title)?)
+    }
+
+    fn call_tool(_resource: str, call: mcp.Tool.Call, viewer: User) -> mcp.Tool.Result fails { Refusal, std.json.Bad, sql.Error } {
+        if call.name == "list_notes" { return youngblood.mcp.answer(NoteList { notes: notes_of(viewer)? }) }
+        youngblood.mcp.answer(add_note(viewer, call.decode<NewNote>()?.title)?)
+    }
+
+    fn jobs() -> Vec<youngblood.jobs.Job> {
+        [youngblood.jobs.Job { name: "add_note", max_attempts: 2 }, youngblood.jobs.Job { name: "hourly_note", every_seconds: 3_600 }]
+    }
+
+    fn run_job(name: str, args: str) fails { Refusal, std.json.Bad, sql.Error } {
+        let job = if name == "hourly_note" { NoteJob { user_id: 1, title: "Hourly" } } else { std.json.decode<NoteJob>(args)? }
+        let _ = add_note(youngblood.accounts.find_active_user(job.user_id)? ?? fail missing("That user is gone."), job.title)?
+    }
+
+    fn admin_clean(_table: str, _column: str, value: str) -> str fails { Refusal } {
+        if value.contains("forbidden") { fail invalid("That word isn't allowed.") }
+        value.trim()
+    }
+}
+

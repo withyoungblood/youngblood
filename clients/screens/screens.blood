@@ -1,0 +1,238 @@
+/// Screens as descriptions, for a phone that shows them with its own controls. It works for any Blood app.
+///
+/// A description says what is on a screen and what each part does, and leaves the looks to the system. Nothing in it is
+/// particular to SwiftUI or to Jetpack Compose. The native side shows what `Screens.json` writes, and answers with the key of
+/// what the person used, which `Screens.used` looks up.
+///
+/// `Msg` is what the app does when something is pressed, and `Field` is how it names the things that hold a value.
+namespace native_screens
+
+pub struct Screens<Msg, Field> {
+    /// The places at the bottom, or none if there is only one.
+    pub tabs: Vec<Tab<Msg>> = [],
+    /// The screens that were opened from one another in the current tab. The last one is on top, and there is always one.
+    pub stack: Vec<Screen<Msg, Field>>,
+    /// What lies over all of that.
+    pub sheet: Option<Screen<Msg, Field>> = .None,
+}
+
+pub struct Tab<Msg> { pub key: str, pub label: str, pub symbol: Symbol, pub is_current: bool, pub press: Msg }
+
+@derive(Copy, Eq)
+pub enum Symbol { Records, Person, More }
+
+pub struct Screen<Msg, Field> {
+    /// Another key is another screen, which starts at the top.
+    pub key: str,
+    pub title: str,
+    /// Goes to the screen below this one in the stack. The first screen has none.
+    pub back: Option<Msg> = .None,
+    /// Closes a sheet.
+    pub close: Option<Button<Msg>> = .None,
+    /// The main thing to do here, for the corner of the screen.
+    pub action: Option<Button<Msg>> = .None,
+    /// Loads it again when the person pulls it down.
+    pub refresh: Option<Msg> = .None,
+    /// Shown above everything, unless it is empty. It stays in sight while the rest scrolls.
+    pub notice: str = "",
+    /// Shown in place of the sections while there are none, unless it is empty.
+    pub empty: str = "",
+    pub is_loading: bool = false,
+    pub sections: Vec<Section<Msg, Field>> = [],
+    /// Something to answer before anything else.
+    pub question: Option<Question<Msg>> = .None,
+    /// Whether closing it would lose something, so that a swipe doesn't.
+    pub has_changes: bool = false,
+    /// The field to write in next.
+    pub focus: Option<Focus> = .None,
+    /// The button that the keyboard's Return key presses in a field with one line, or empty.
+    pub submit: str = "",
+}
+
+/// Another `turn` asks for the same field again.
+@derive(Eq)
+pub struct Focus { pub key: str, pub turn: u64 }
+
+/// `footer` is smaller text below the items, unless it is empty.
+pub struct Section<Msg, Field> { pub key: str, pub items: Vec<Item<Msg, Field>>, pub footer: str = "" }
+
+pub struct Question<Msg> { pub words: str, pub answers: Vec<Button<Msg>> }
+
+pub struct Button<Msg> {
+    /// Unique on its screen, also among the items.
+    pub key: str,
+    pub label: str,
+    pub role: Role = Role.Plain,
+    pub press: Msg,
+    /// Whether what it started is still on its way.
+    pub is_busy: bool = false,
+}
+
+/// What a button is for. The system chooses how that looks.
+@derive(Copy, Eq)
+pub enum Role { Plain, Add, Confirm, Cancel, Destructive }
+
+pub struct Item<Msg, Field> { pub key: str, pub label: str, pub control: Control<Msg, Field> }
+
+pub enum Control<Msg, Field> {
+    /// Only the label, as text over the whole width.
+    Note,
+    /// A line of a list, which opens something. `about` is the smaller text below the label.
+    Row { about: str, press: Msg },
+    /// A button, called what the label says.
+    Press { role: Role, press: Msg, is_busy: bool },
+    /// Only to read. `is_long` needs the whole width.
+    Value { words: str, is_long: bool },
+    /// A view that the app has in its own native code, by the name it has there. `words` stands in for it where there is none.
+    Native { name: str, values: Vec<(str, std.json.Value)>, words: str },
+    Text { to: Field, value: str, hint: str, writes: Writes },
+    Switch { to: Field, on: bool },
+    /// Unix seconds.
+    Time { to: Field, seconds: Option<i64>, is_optional: bool },
+    Choice { to: Field, chosen: Option<i64>, options: Vec<(i64, str)>, is_optional: bool },
+}
+
+/// The keyboard for a text. The value of a `Password` is only as many bullets as it has characters, so the native side keeps
+/// what is typed, and empties it when the value is empty.
+@derive(Copy, Eq)
+pub enum Writes { Words, Lines, Number, Email, Password }
+
+/// What the person did.
+pub enum Used<Msg, Field> {
+    Pressed(Msg),
+    Wrote { to: Field, text: str },
+    Switched { to: Field, on: bool },
+    /// Unix seconds or the id of an option, or `.None` for no value.
+    Chose { to: Field, number: Option<i64> },
+}
+
+/// What the person did to the part with this key, and `.None` if it isn't on the screens any more. `value` is what a control
+/// holds now: a text as it is, `1` or `0` for a switch, and a number or nothing for a time or a choice. `back` and `refresh` are
+/// keys too, and so is each tab's.
+pub fn Screens.used<Msg: std.Clone, Field: std.Clone>(shown: Screens<Msg, Field>, key: str, value: str) -> Option<Used<Msg, Field>> {
+    // What lies over the rest is all that can be touched.
+    if shown.sheet is .Some(sheet) { return sheet.used(key, value) }
+    for tab in shown.tabs { if tab.key == key { return .Some(.Pressed(tab.press.clone())) } }
+    if shown.stack.is_empty() { return .None }
+    shown.stack[shown.stack.len() - 1].used(key, value)
+}
+
+priv fn Screen.used<Msg: std.Clone, Field: std.Clone>(screen: Screen<Msg, Field>, key: str, value: str) -> Option<Used<Msg, Field>> {
+    if screen.question is .Some(question) {
+        for b in question.answers { if b.key == key { return .Some(.Pressed(b.press.clone())) } }
+        return .None
+    }
+    if key == "back" { return .Some(.Pressed(screen.back.clone() ?? return .None)) }
+    if key == "refresh" { return .Some(.Pressed(screen.refresh.clone() ?? return .None)) }
+    if screen.close is .Some(b) && b.key == key { return .Some(.Pressed(b.press.clone())) }
+    if screen.action is .Some(b) && b.key == key { return .Some(.Pressed(b.press.clone())) }
+    for section in screen.sections { for item in section.items { if item.key == key { return item.clone().used(value) } } }
+    .None
+}
+
+priv fn Item.used<Msg: std.Clone, Field: std.Clone>(item: Item<Msg, Field>, value: str) -> Option<Used<Msg, Field>> {
+    let number: Option<i64> = .None
+    if item.control is .Time { .. } | .Choice { .. } && !value.is_empty() { number = .Some(std.num.parse_i64(value) ?? return .None) }
+    match item.control {
+        .Row { press, .. } | .Press { press, .. } => .Some(.Pressed(press.clone())),
+        .Note | .Value { .. } | .Native { .. } => .None,
+        .Text { to, .. } => .Some(.Wrote { to: to.clone(), text: value.clone() }),
+        .Switch { to, .. } => .Some(.Switched { to: to.clone(), on: value == "1" }),
+        .Time { to, .. } | .Choice { to, .. } => .Some(.Chose { to: to.clone(), number }),
+    }
+}
+
+// The JSON that the native side reads.
+
+pub fn Screens.json<Msg, Field>(shown: Screens<Msg, Field>) -> str {
+    json_object([
+        ("tabs", json_list([tab.json() for tab in shown.tabs])), ("stack", json_list([screen.json() for screen in shown.stack]))
+        ("sheet", if shown.sheet is .Some(sheet) { sheet.json() } else { .Null })
+    ]).encode()
+}
+
+priv fn Tab.json<Msg>(tab: Tab<Msg>) -> std.json.Value {
+    let symbol = match tab.symbol { .Records => "records", .Person => "person", .More => "more" }
+    json_object([("key", json_text(tab.key)), ("label", json_text(tab.label)), ("symbol", json_text(symbol)), ("is_current", json_flag(tab.is_current))])
+}
+
+priv fn Screen.json<Msg, Field>(screen: Screen<Msg, Field>) -> std.json.Value {
+    json_object([
+        ("key", json_text(screen.key)), ("title", json_text(screen.title)), ("notice", json_text(screen.notice)), ("empty", json_text(screen.empty))
+        ("close", if screen.close is .Some(b) { b.json() } else { .Null }), ("action", if screen.action is .Some(b) { b.json() } else { .Null })
+        ("can_go_back", json_flag(screen.back is .Some(_))), ("submit", json_text(screen.submit))
+        ("focus", if screen.focus is .Some(f) { json_object([("key", json_text(f.key)), ("turn", std.json.Value.from_i64(f.turn.to_i64()))]) } else { .Null })
+        ("can_refresh", json_flag(screen.refresh is .Some(_))), ("is_loading", json_flag(screen.is_loading)), ("has_changes", json_flag(screen.has_changes))
+        ("sections", json_list([json_object([("key", json_text(part.key)), ("footer", json_text(part.footer)), ("items", json_list([item.json() for item in part.items]))]) for part in screen.sections]))
+        ("question", if screen.question is .Some(q) {
+            json_object([("words", json_text(q.words)), ("answers", json_list([b.json() for b in q.answers]))])
+        } else { .Null })
+    ])
+}
+
+priv fn Button.json<Msg>(b: Button<Msg>) -> std.json.Value {
+    json_object([("key", json_text(b.key)), ("label", json_text(b.label)), ("role", json_text(b.role.name())), ("is_busy", json_flag(b.is_busy))])
+}
+
+priv fn Role.name(role: Role) -> str {
+    match role { .Plain => "plain", .Add => "add", .Confirm => "confirm", .Cancel => "cancel", .Destructive => "destructive" }
+}
+
+priv fn Item.json<Msg, Field>(item: Item<Msg, Field>) -> std.json.Value {
+    let made: Vec<(str, std.json.Value)> = [("key", json_text(item.key)), ("label", json_text(item.label))]
+    let kind = match item.control {
+        .Row { about, .. } => {
+            made.push(("text", json_text(about)))
+            "row"
+        }
+        .Note => "note",
+        .Press { role, is_busy, .. } => {
+            made.push(("role", json_text(role.name())))
+            made.push(("is_busy", json_flag(is_busy)))
+            "button"
+        }
+        .Value { words, is_long } => {
+            made.push(("text", json_text(words)))
+            if is_long { "long_value" } else { "value" }
+        }
+        // Still a value, so that a native side without this view shows it as one.
+        .Native { name, values, words } => {
+            made.push(("text", json_text(words)))
+            made.push(("view", json_object([("name", json_text(name)), ("values", json_object(values.clone()))])))
+            "value"
+        }
+        .Text { value, hint, writes, .. } => {
+            made.push(("text", json_text(value)))
+            made.push(("hint", json_text(hint)))
+            match writes { .Words => "text", .Lines => "lines", .Number => "number", .Email => "email", .Password => "password" }
+        }
+        .Switch { on, .. } => {
+            made.push(("on", json_flag(on)))
+            "switch"
+        }
+        .Time { seconds, is_optional, .. } => {
+            made.push(("number", json_number(seconds)))
+            made.push(("is_optional", json_flag(is_optional)))
+            "time"
+        }
+        .Choice { chosen, options, is_optional, .. } => {
+            made.push(("number", json_number(chosen)))
+            made.push(("is_optional", json_flag(is_optional)))
+            made.push(("options", json_list([json_object([("id", std.json.Value.from_i64(o.0)), ("label", json_text(o.1))]) for o in options])))
+            "choice"
+        }
+    }
+    made.push(("kind", json_text(kind)))
+    json_object(made)
+}
+
+priv fn json_object(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let made = std.json.object()
+    for (key, value) in members { made.push(key, value) }
+    std.json.ObjectBuilder.finish(move made)
+}
+
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: move items.items } }
+priv fn json_text(value: str) -> std.json.Value { std.json.Value.Str { value: value.clone() } }
+priv fn json_flag(value: bool) -> std.json.Value { std.json.Value.Bool { value } }
+priv fn json_number(value: Option<i64>) -> std.json.Value { if value is .Some(n) { std.json.Value.from_i64(n) } else { .Null } }

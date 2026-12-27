@@ -1,0 +1,126 @@
+/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace bookshelf.loans
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/loans" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/loans" },
+        youngblood.web.Page { action: "show", method: .Get, path: "/loans/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/loans/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/loans/{id}" },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/loans/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked where a form came from.
+pub fn show(action: str, req: http.Request) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, list_loans()?, LoanInput { borrower: "" }, "", choices()?),
+        "create" => {
+            let input = read_form(req)?
+            try {
+                let _ = create_loan(input)?
+                .Redirect { path: "/loans" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, list_loans()?, input, message, choices()?),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let loan = get_loan(youngblood.web.path_id(req)?)?
+            show_page(loan, choices()?)
+        }
+        "edit" => {
+            let loan = get_loan(youngblood.web.path_id(req)?)?
+            let input = LoanInput { borrower: loan.borrower, is_returned: loan.is_returned, book_id: .Some(loan.book_id) }
+            edit_page(200, loan.id, .Some(loan.updated_at), input, "", choices()?)?
+        }
+        "update" => {
+            let id = get_loan(youngblood.web.path_id(req)?)?.id
+            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)?
+            try {
+                let _ = update_loan(id, seen, input)?
+                .Redirect { path: "/loans" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(422, id, seen, input, message, choices()?)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_loan(youngblood.web.path_id(req)?)?
+            .Redirect { path: "/loans" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> LoanInput fails { youngblood.Refusal } {
+    LoanInput {
+        borrower: youngblood.web.field(req, "borrower"),
+        is_returned: youngblood.web.flag_field(req, "is_returned"),
+        book_id: youngblood.web.number_field(req, "book_id", "Book")?,
+    }
+}
+
+/// What a loan can point at.
+priv struct Choices { book: Vec<(str, str)> }
+
+priv fn choices() -> Choices needs { sql.Db } fails { sql.Error } {
+    let book_choices: Vec<(str, str)> = [("", "Choose a book")]
+    for b in bookshelf.books.list_books()? { book_choices.push(("${b.id}", b.title.clone())) }
+    Choices { book: book_choices }
+}
+
+priv fn list_page(status: u16, loans: Vec<Loan>, input: LoanInput, message: str, choices: Choices) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/loans/${l.id}">${l.borrower}</a><span class="muted">${if l.is_returned { "Returned" } else { "" }}</span><span class="muted">${youngblood.web.label_of(choices.book, "${l.book_id}")}</span></li>
+        """ for l in loans])
+    .Page { status, title: "Loans", content: html"""
+        <h1>Loans</h1>
+        <ul class="rows" data-live>$rows</ul>
+        <h2>Add a loan</h2>
+        ${form("/loans", .None, input, message, choices)}
+        """ }
+}
+
+priv fn show_page(l: Loan, choices: Choices) -> youngblood.web.Answer {
+    .Page { status: 200, title: "Loan", content: html"""
+        <h1 data-live>${l.borrower}</h1>
+        <dl class="record" data-live>
+            <dt>Returned</dt><dd>${if l.is_returned { "Yes" } else { "No" }}</dd>
+            <dt>Book</dt><dd>${youngblood.web.label_of(choices.book, "${l.book_id}")}</dd>
+        </dl>
+        <p><a class="button" href="/loans/${l.id}/edit">Edit</a></p>
+        """ }
+}
+
+priv fn edit_page(status: u16, id: i64, seen: Option<i64>, input: LoanInput, message: str, choices: Choices) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(youngblood.everyone(), "loans", id, "/loans/$id/delete")?
+    .Page { status, title: "Edit loan", content: html"""
+        <h1>Edit loan</h1>
+        ${form("/loans/$id", seen, input, message, choices)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: LoanInput, message: str, choices: Choices) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path">
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <label>Borrower<input name="borrower" value="${input.borrower}" maxlength="$MAX_CHARS" required></label>
+            <label>Returned${youngblood.web.select("is_returned", youngblood.web.yes_or_no(), if input.is_returned { "1" } else { "0" }, true)}</label>
+            <label>Book${youngblood.web.select("book_id", choices.book, youngblood.web.number_value(input.book_id), true)}</label>
+            <button>Save</button>
+        </form>
+        """
+}

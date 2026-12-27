@@ -1,0 +1,31 @@
+/// The script that adds Copy buttons on the Connect page. It is served as a file, because the page's policy
+/// refuses scripts written into the page. Without it, the commands are still there to copy by hand.
+namespace youngblood.mcp
+
+pub const SCRIPT_PATH: str = "/connect.js"
+
+pub const PAGE_SCRIPT: str = r##""use strict";
+(() => {
+  const addCopy = (sample) => {
+    const button = document.createElement("button");
+    button.textContent = "Copy";
+    button.className = "quiet copy";
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      const content = sample.querySelector("pre");
+      try {
+        await navigator.clipboard.writeText(content.textContent);
+        button.textContent = "Copied";
+      } catch {
+        // Browsers only allow copying over HTTPS or on this computer.
+        getSelection().selectAllChildren(content);
+        button.textContent = "Selected";
+      }
+      setTimeout(() => { button.textContent = "Copy"; }, 2000);
+    });
+    sample.querySelector("figcaption").append(button);
+  };
+
+  document.querySelectorAll(".sample").forEach(addCopy);
+})();
+"##

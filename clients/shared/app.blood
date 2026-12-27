@@ -1,0 +1,156 @@
+/// What an app tells the clients about itself: its resources, and the fields that each of them has.
+///
+/// `youngblood generate scaffold` writes these from the same fields as the server's code, and the screens are drawn from them.
+namespace youngblood.client
+
+pub struct App {
+    /// The app's id on the server, such as `bookshelf`. It also names the saved session.
+    pub id: str,
+    /// Such as `Bookshelf`.
+    pub name: str,
+    pub resources: Vec<Resource> = [],
+}
+
+pub struct Resource {
+    /// Its path in the API and the name of its list there, such as `reading_lists`.
+    pub path: str,
+    /// One of them in a sentence, such as `reading list`.
+    pub one: str,
+    /// Several of them, as a heading, such as `Reading lists`.
+    pub label: str,
+    pub fields: Vec<Field>,
+    /// The column that names a record, or empty if none does.
+    pub title: str = "",
+    /// What a record's page shows below its fields, with views of the app's own.
+    pub views: Vec<NativeView> = [],
+}
+
+/// A view that the app itself has in SwiftUI and Jetpack Compose, such as a map. A platform that has none of this name shows the
+/// label with the values as text.
+pub struct NativeView {
+    /// What the app's Swift and Kotlin code calls it, such as `map`.
+    pub name: str,
+    /// What it shows, for people, such as `Where it is`.
+    pub label: str,
+    /// The fields whose values it gets, by their columns. They reach it as they are in the API's JSON.
+    pub columns: Vec<str>,
+}
+
+pub struct Field {
+    /// Its name in the API's JSON, such as `due_at`.
+    pub column: str,
+    /// What forms call it, such as `Due`.
+    pub label: str,
+    pub kind: Kind,
+    pub is_optional: bool = false,
+}
+
+@derive(Eq)
+pub enum Kind {
+    Text,
+    LongText,
+    Number,
+    Flag,
+    /// Unix seconds.
+    Time,
+    /// The id of a record of the resource with this path.
+    Reference { path: str },
+    /// The id of an uploaded file. The apps say that there is one, and leave it to the web app to open or change it.
+    File,
+}
+
+/// `Empty` is null in JSON. Texts are never empty in this sense: a text without words is `""`.
+@derive(Eq)
+pub enum Value { Empty, Text(str), Number(i64), Flag(bool) }
+
+pub struct Record {
+    pub id: i64,
+    /// Grows with every change, so that the server can refuse an edit of an older copy. `.None` if it doesn't say.
+    pub updated_at: Option<i64> = .None,
+    /// In the order of the resource's fields.
+    pub values: Vec<Value>,
+}
+
+/// A field to send, and its new value.
+@derive(Eq)
+pub struct Change { pub column: str, pub value: Value }
+
+pub fn App.resource_at(app: App, path: str) -> Option<u64> {
+    for i in 0..app.resources.len() { if app.resources[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// The other resources that this one's records point at.
+pub fn App.references(app: App, resource: Resource) -> Vec<Resource> {
+    let found: Vec<Resource> = []
+    for f in resource.fields {
+        if f.kind is .Reference { path } && !found.any({ r => r.path == path }) {
+            if app.resource_at(path) is .Some(i) { found.push(app.resources[i].clone()) }
+        }
+    }
+    found
+}
+
+/// What a list calls the record. Every record has a name, even if its title is missing.
+pub fn Resource.title_of(r: Resource, record: Record) -> str {
+    for i in 0..r.fields.len() {
+        if r.fields[i].column != r.title { continue }
+        if record.values[i] is .Text(words) && !words.trim().is_empty() { return words.clone() }
+    }
+    "${capitalized(r.one)} ${record.id}"
+}
+
+priv fn capitalized(words: str) -> str {
+    if words.is_empty() { return "" }
+    "${std.text.upper(words[0..1])}${words[1..words.len()]}"
+}
+
+/// `a book` or `an invoice`, as in the command-line tool.
+fn with_article(words: str) -> str {
+    let starts_with_vowel = ["a", "e", "i", "o", "u"].any({ v => words.starts_with(v) })
+    if starts_with_vowel && !words.starts_with("uni") && !words.starts_with("use") { "an $words" } else { "a $words" }
+}
+
+/// Reads a record from the API's JSON, or returns `.None` if it isn't one. Fields that the app doesn't know are
+/// ignored, so that a newer server can add some.
+pub fn Resource.read(r: Resource, json: std.json.Value) -> Option<Record> {
+    let id = (json.get("id") ?? return .None).as_i64() ?? return .None
+    let values: Vec<Value> = []
+    for f in r.fields {
+        let found = json.get(f.column) ?? return .None
+        if found is .Null {
+            if !f.is_optional { return .None }
+            values.push(.Empty)
+            continue
+        }
+        values.push(match f.kind {
+            .Text | .LongText => .Text(found.as_str() ?? return .None),
+            .Flag => .Flag(found.as_bool() ?? return .None),
+            .Number | .Time | .File | .Reference { .. } => .Number(found.as_i64() ?? return .None),
+        })
+    }
+    let updated_at: Option<i64> = match try json.get("updated_at") {
+        .Ok(at) => .Some(at.as_i64() ?? return .None),
+        .Err(_) => .None,
+    }
+    .Some(Record { id, updated_at, values })
+}
+
+/// The JSON object that sets these fields.
+pub fn write_changes(changes: Vec<Change>) -> str {
+    let made = std.json.object()
+    for c in changes {
+        made.push(c.column, c.value.json())
+    }
+    std.json.ObjectBuilder.finish(move made).encode()
+}
+
+/// As the API writes it.
+pub fn Value.json(value: Value) -> std.json.Value {
+    match value {
+        .Empty => std.json.Value.Null,
+        .Text(words) => std.json.Value.Str { value: words.clone() },
+        .Number(n) => std.json.Value.from_i64(n),
+        .Flag(on) => std.json.Value.Bool { value: on },
+    }
+}

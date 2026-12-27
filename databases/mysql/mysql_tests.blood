@@ -1,0 +1,67 @@
+namespace youngblood.mysql
+
+priv fn hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+test "an address" {
+    let a = parse_address("mysql://an%40a:p%2Fw%25@db.example.com:3307/my%20shop?ssl-mode=REQUIRED")?
+    assert a.user == "an@a" && a.password == "p/w%" && a.host == "db.example.com" && a.port == 3307
+    assert a.database == "my shop" && a.encryption == .Required
+    let b = parse_address("mysql://root@[::1]/shop")?
+    assert b.host == "::1" && b.port == 3306 && b.password.is_empty() && b.encryption == .Automatic
+    for bad in ["postgres://a@b/c", "mysql://localhost/shop", "mysql://a@b/c?ssl-mode=VERIFY_CA", "mysql://a@b/c?ssl=1", "mysql://a%00b@c/d", "shop.db", ""] {
+        assert (try parse_address(bad)).is_err()
+    }
+}
+
+test "the explanation of an error leaves the password out" {
+    let url = "mysql://ana:secret@db.example.com/shop"
+    for e in [sql.Error.NotFound, sql.Error.Connection, sql.Error.Timeout, sql.Error.Busy] {
+        let text = explain(url, e)
+        assert text.contains("shop") && text.contains("db.example.com:3306") && !text.contains("secret")
+    }
+    assert explain(url, .Connection).contains("ssl-mode=DISABLED")
+    assert !explain("mysql://ana:secret@localhost/shop", .Connection).contains("ssl-mode")
+    assert !explain("mysql://ana:secret@localhost/shop?ssl=secret", .Usage).contains("secret")
+}
+
+test "a password is proven with the server's nonce" {
+    let nonce: Vec<u8> = [(i + 1).to_u8() for i in 0u64..20]
+    assert hex(scramble(NATIVE, "blood", nonce)?) == "61d87c789f5387583c2f1fc3a961e5be76119169"
+    assert hex(scramble(SHA2, "blood", nonce)?) == "09ac526cc88fdcac9f42634133e18a86f1fa7445a8b5de9da3a4bbf7e475a671"
+    assert scramble(SHA2, "", nonce)?.is_empty()
+    // It would send the password as it is.
+    assert (try scramble("mysql_clear_password", "blood", nonce)).is_err()
+}
+
+test "a payload of 16 MB takes a second packet, also when nothing is left" {
+    let out = std.bytes.Bytes.new()
+    let sequence: u8 = 255
+    push_packets(mut out, Vec.filled<u8>(PACKET_MAX, 7), mut sequence)
+    assert out.len() == PACKET_MAX + 8 && sequence == 1
+    assert hex(out.view_range(0, 5)) == "ffffffff07"
+    assert hex(out.view_range(PACKET_MAX + 4, PACKET_MAX + 8)) == "00000000"
+}
+
+test "numbers with their length, and packets that end too early" {
+    for n in [0u64, 250, 251, 65_535, 65_536, 0xff_ffff, 0x100_0000, 1u64 << 40] {
+        let out = std.bytes.Bytes.new()
+        push_length(mut out, n)
+        let at: u64 = 0
+        assert take_length(out, mut at)? == n && at == out.len()
+        let end: u64 = 0
+        assert (try take_length(out.view_range(0, out.len() - 1), mut end)).is_err()
+    }
+    let greeting: [u8; 9] = [10, 56, 46, 48, 0, 1, 0, 0, 0]
+    assert (try parse_greeting(greeting)).is_err()
+    assert (try parse_column(greeting)).is_err()
+    assert (try binary_row(greeting, [Column { name: "a", kind: Kind { code: VAR_STRING } }])).is_err()
+    let huge: [u8; 9] = [0xfe, 255, 255, 255, 255, 255, 255, 255, 255]
+    assert (try text_row(huge, [Column { name: "a", kind: Kind { code: VAR_STRING } }])).is_err()
+}
+
+test "the server's numbers" {
+    assert error_of(1062) == .UniqueViolation && error_of(1451) == .ForeignKeyViolation && error_of(3819) == .Constraint
+    assert error_of(1146) == .NotFound && error_of(1213) == .Busy && error_of(3024) == .Timeout && error_of(9999) == .Internal
+    assert error_of(1064) == .Syntax { at: 0 }
+    assert !server_failure(1062).broken && server_failure(1053).broken
+}

@@ -1,0 +1,81 @@
+/// The shell with host/stand_ins.c in place of Java. A saved session opens the app, and a list, news and a chosen time arrive as events.
+namespace youngblood.android
+
+extern service StandIns {
+    fn last_job() -> u64 = "youngblood_test_last_job"
+    fn picks() -> u64 = "youngblood_test_picks"
+    fn follows() -> u64 = "youngblood_test_follows"
+    fn last_news() -> u64 = "youngblood_test_last_news"
+}
+
+priv fn shop() -> youngblood.client.App {
+    youngblood.client.App { id: "shop", name: "Shop", resources: [youngblood.client.Resource {
+        path: "loans", one: "loan", label: "Loans", title: "title",
+        fields: [
+            youngblood.client.Field { column: "title", label: "Title", kind: .Text },
+            youngblood.client.Field { column: "due_at", label: "Due", kind: .Time, is_optional: true },
+        ],
+    }] }
+}
+
+priv fn external(handle: u64, code: i32, data: [u8]) needs { Bridge, std.sys.Stdio, ui.WindowHost, Phone, PhoneTimes, Vault } {
+    let _ = event(handle, ui.android.EV_EXTERNAL, 0, code, 0, 0, true, data)
+}
+
+priv fn send(handle: u64, msg: youngblood.client.Msg) {
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { assert false; return }
+    ui.dispatch(mut app.surface.inner.window, mut app.page, msg)
+    std.hot.box_put(handle, move app)
+}
+
+/// How many records are listed, and the time in the open form.
+priv fn look(handle: u64) -> (u64, Option<i64>) {
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return (0, .None) }
+    let time: Option<i64> = .None
+    if app.page.state.form is .Some(form) { time = form.drafts[1].number }
+    let seen = (app.page.state.records.len(), time)
+    std.hot.box_put(handle, move app)
+    seen
+}
+
+test "a list, news and a chosen time reach the app that asked, and no other" {
+    provide { Bridge, std.sys.Stdio.Null, ui.WindowHost, Vault, PhoneTimes, Phone, StandIns, youngblood.client.Web } {
+        let handle = open(shop())
+        let tick = ui.engine.EV_TICK
+        let _ = event(handle, ui.engine.EV_RESIZE, 0, 390 * 16, 700 * 16, 0, true, [])
+        let _ = event(handle, tick, 0, 0, 0, 0, true, [])
+
+        let .Some(Job { ticket, .. }) = std.hot.try_box_into_inner<Job>(StandIns.last_job()) else { assert false; return }
+        assert ticket.request is .List { .. }
+        let records: Vec<youngblood.client.Record> = [youngblood.client.Record { id: 1, values: [.Text("Emma"), .Empty] }]
+        for asker in [handle + 1, handle] {
+            let done = std.hot.box_new_shared(youngblood.client.Msg.Answered { number: ticket.number, answer: .Listed { records: records.clone(), others: [] } })
+            external(handle, ANSWERED, little_endian([asker.to_i64(), done.to_i64()]))
+            assert look(handle).0 == if asker == handle { 1 } else { 0 }
+        }
+
+        assert StandIns.follows() == 1 // once for the saved session, and not for each event
+        let before = StandIns.last_job()
+        assert listen(std.bytes.of_str("abc")) == AGAIN
+        external(handle, ANSWERED, little_endian([handle.to_i64(), StandIns.last_news().to_i64()]))
+        assert StandIns.last_job() != before // the list again
+
+        send(handle, .New)
+        send(handle, .PickTime(1))
+        for _ in 0..3u64 { let _ = event(handle, tick, 0, 0, 0, 0, true, []) }
+        assert StandIns.picks() == 1 // the dialogs open once
+        let chosen: Vec<u8> = little_endian([handle.to_i64()])
+        chosen.push(CHOSEN)
+        for b in little_endian([1_767_225_600]) { chosen.push(b) }
+        external(handle, PICKED, chosen)
+        assert look(handle).1 == .Some(1_767_225_600)
+
+        send(handle, .PickTime(1))
+        let _ = event(handle, tick, 0, 0, 0, 0, true, [])
+        assert StandIns.picks() == 2
+        chosen[8] = CLEARED
+        external(handle, PICKED, chosen)
+        assert look(handle).1 is .None
+        assert close(handle)
+    }
+}

@@ -1,0 +1,18 @@
+feature_name: bookshelf
+purpose: "The app itself: its resources, migrations and settings, and what Youngblood provides around them."
+
+entry_points:
+  - main.blood
+  - config/database.yml
+  - app.blood
+  - public/robots.txt
+  - apps/shared/app.blood
+
+apps:
+  - bookshelf
+
+user_flow:
+  primary: "youngblood serve → main.blood reads config/database.yml and BOOKSHELF_* settings → migrations run → Youngblood routes each request to a resource through app.blood"
+  error: "Wrong setting → message at startup; resource refuses → page, JSON error or tool error"
+
+notes: "Accounts, the admin, the JSON API's docs and the MCP server are in the youngblood package, not here. Static files are in public/, and everyone can read them."

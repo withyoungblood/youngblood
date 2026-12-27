@@ -1,0 +1,14 @@
+/// How the apps show photos. Every column here has to be in the JSON of `/api/v1/photos`.
+namespace kitchen_sink.client
+
+pub fn photos() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "photos", one: "photo", label: "Photos", title: "title",
+        fields: [
+            youngblood.client.Field { column: "title", label: "Title", kind: .Text },
+            youngblood.client.Field { column: "image_id", label: "Image", kind: .File },
+            youngblood.client.Field { column: "document_id", label: "Document", kind: .File, is_optional: true },
+            youngblood.client.Field { column: "item_id", label: "Item", kind: .Reference { path: "items" }, is_optional: true },
+        ],
+    }
+}

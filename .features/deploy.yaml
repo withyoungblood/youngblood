@@ -1,0 +1,22 @@
+feature_name: deploy
+purpose: "youngblood deploy: puts an app on a Linux server with Kamal, in a container behind HTTPS."
+
+entry_points:
+  - cli/deploy.blood
+  - cli/deploy_templates.blood
+
+apps:
+  - cli
+
+user_flow:
+  primary: "youngblood new writes Dockerfile, .dockerignore, config/deploy.yml and .kamal/ → youngblood deploy asks for the server and domain once → checks Docker, Kamal and that everything is in Git → kamal server bootstrap → kamal build push → kamal setup --skip-push → GET /up answers → the proxy sends people to the new version"
+  error: "No accounts → asks, and writes <ID>_ACCESS: everyone; no terminal → an error that says what to change; the new version doesn't start → with SQLite the old container is started again"
+
+related_features:
+  - backup (Litestream in the container, and a longer wait when an empty server gets its database first)
+  - command_line_tool (Changes, Step and the help)
+  - app_contract (<ID>_BIND, <ID>_URL and <ID>_DB)
+  - web (GET /up)
+  - email (<ID>_SMTP_HOST, because a container has no mail server)
+
+notes: "The image travels through Kamal's registry on localhost:5555 and an SSH tunnel, so no account is needed. The build stage runs on the computer's own processor and compiles for the server's with --target, so a Mac doesn't emulate one. GITHUB_TOKEN is a build secret, read by a Git credential helper, and never in a layer. BLOOD_INSTALLER_SHA256 has to match install.sh, and youngblood update moves the Dockerfile to a new Blood version. The hook pre-app-boot is only for SQLite: it stops the old container, and notes it in .kamal/SERVICE-stopped on the server. PostgreSQL and MySQL run as a Kamal accessory with a password from .kamal/database_password. deploy finds lines in config/deploy.yml by their text and doesn't parse YAML."

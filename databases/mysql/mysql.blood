@@ -1,0 +1,54 @@
+/// Opens a MySQL database for an app.
+namespace youngblood.mysql
+
+/// The database at `url`, as in `mysql://user:password@host:3306/name`, with up to 10 connections.
+///
+/// It connects right away, and fails with `NotFound` if the server has no such database, `Usage` if the address makes no
+/// sense, and `Connection` or `Timeout` if the server can't be reached or refuses. `explain` puts that in words.
+///
+/// - Connecting takes up to 5 seconds. A SELECT may take 30, and any other statement 35. `exec_script` may take 10 minutes.
+/// - A server on this computer is used without TLS, because its certificate is normally one that nobody signed. Any other
+///   has to use TLS 1.3, with a certificate for its name that this computer trusts. `ssl-mode` in the address changes that:
+///   `REQUIRED` always uses TLS, `PREFERRED` does if the server has it, and `DISABLED` sends everything unencrypted.
+/// - Decimals, dates and JSON come as text, and `true` and `false` are stored as 1 and 0, as SQLite does.
+/// - MySQL has no `RETURNING`. `LAST_INSERT_ID()` gives the id of a new row, in the same transaction.
+/// - Records that go because a foreign key says ON DELETE CASCADE don't fire triggers in MySQL, so live updates miss them.
+/// - MySQL saves a transaction when a statement in it creates or changes a table. What follows is saved on its own.
+pub layer Open(url: str): sql.Db
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let pool: Pool = open_pool(url)?
+    defer close_pool(move pool)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+}
+
+/// An empty database for one test, with `migrations` applied, which is dropped at the end.
+///
+/// `server` is its address, which `youngblood.test_database` finds. If it is empty, the server is the one in the setting
+/// TEST_DATABASE_URL, or else the one on this computer. Its user has to be allowed to
+/// create databases, whose names start with `youngblood_test_`. A test that stops halfway leaves its own behind, and one
+/// that starts an hour later or more removes it.
+pub layer Test(server: str, move migrations: Vec<sql.Migration>): sql.Db
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let name: str = new_test_name()?
+    let pool: Pool = open_test_database(name, migrations, server)?
+    defer drop_test_database(move pool, name)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+}

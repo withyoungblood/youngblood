@@ -1,0 +1,170 @@
+/// An app without accounts, and a resource that visitors can read in an app with them.
+namespace youngblood.web
+
+pub fn open_migrations() -> Vec<sql.Migration> {
+    let all = youngblood.test_migrations()
+    all.push(sql.Migration { version: 100, name: "create_open_notes", up: "CREATE TABLE open_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)" })
+    all
+}
+
+/// Notes that everyone can read. `has_accounts` decides whether changing them takes an account.
+pub layer OpenNotes(has_accounts: bool): youngblood.App needs { sql.Db } {
+    fn info() -> youngblood.AppInfo { youngblood.AppInfo { id: "open", name: "Open notes", about: "Notes for all.", has_accounts } }
+    fn migrations() -> Vec<sql.Migration> { open_migrations() }
+
+    fn resources(mut parts: youngblood.api.Components) -> Vec<youngblood.Resource> fails { mcp.Error } {
+        [
+            youngblood.Resource {
+                name: "notes", menu: .Some(("Notes", "/notes")), visitors_can_read: has_accounts,
+                pages: [
+                    Page { action: "list", method: .Get, path: "/notes" },
+                    Page { action: "edit", method: .Get, path: "/notes/edit", needs_account: true },
+                    Page { action: "create", method: .Post, path: "/notes" },
+                ],
+                endpoints: [
+                    youngblood.api.Endpoint { action: "list", method: .Get, path: "/notes", summary: "List notes", answer: youngblood.api.shape<youngblood.NoteList>(mut parts) },
+                    youngblood.api.Endpoint {
+                        action: "create", method: .Post, path: "/notes", summary: "Add a note",
+                        body: youngblood.api.shape<youngblood.NewNote>(mut parts), status: 201, answer: youngblood.api.shape<youngblood.NoteJson>(mut parts),
+                    },
+                ],
+                tools: [youngblood.mcp.describe("list_notes", "List notes", .Reads, "Lists the notes.", "", [])?],
+                live: [youngblood.live.Watched { table: "open_notes", everyone: true }],
+            },
+            youngblood.Resource { name: "diary", menu: .Some(("Diary", "/diary")), pages: [Page { action: "list", method: .Get, path: "/diary" }] },
+        ]
+    }
+    fn show(_resource: str, action: str, req: http.Request, viewer: youngblood.User) -> Answer fails { youngblood.Refusal, sql.Error } {
+        if action == "create" {
+            sql"INSERT INTO open_notes(title) VALUES(${field(req, "title")})".exec()?
+            return .Redirect { path: "/notes" }
+        }
+        .Page { status: 200, title: "Notes", content: html"<p>$action for ${viewer.id}</p>" }
+    }
+    fn answer(_resource: str, action: str, req: http.Request, _viewer: youngblood.User) -> http.Response fails { youngblood.Refusal, sql.Error } {
+        if action == "create" {
+            let title = youngblood.api.body<youngblood.NewNote>(req)?.title
+            return http.Response.json(201, sql"INSERT INTO open_notes(title) VALUES($title) RETURNING id, title".returning_one<youngblood.NoteJson>()?)
+        }
+        http.Response.json(200, youngblood.NoteList { notes: sql"SELECT id, title FROM open_notes ORDER BY id".query_as<youngblood.NoteJson>()? })
+    }
+    fn call_tool(_resource: str, _call: mcp.Tool.Call, _viewer: youngblood.User) -> mcp.Tool.Result fails { youngblood.Refusal, std.json.Bad, sql.Error } {
+        youngblood.mcp.answer(youngblood.NoteList { notes: sql"SELECT id, title FROM open_notes ORDER BY id".query_as<youngblood.NoteJson>()? })
+    }
+    fn jobs() -> Vec<youngblood.jobs.Job> { [] }
+    fn run_job(_name: str, _args: str) fails { youngblood.Refusal, std.json.Bad, sql.Error } { () }
+    fn admin_clean(_table: str, _column: str, value: str) -> str fails { youngblood.Refusal } { value.clone() }
+}
+
+priv const LIST_TOOLS: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_notes","arguments":{}}}"#
+
+priv fn call_notes(move request: http.ClientRequest) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    http.Call.execute((move request).with_header("MCP-Protocol-Version", "2025-11-25")?)?
+}
+
+test "without accounts, pages, API and tools work for everyone" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: open_migrations()), OpenNotes(false),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let home = text(get("/", "none=0")?)
+            assert home.contains("href=\"/notes\"") && home.contains("href=\"/diary\"")
+            assert !home.contains("sign-in") && !home.contains("Sign out")
+            assert text(get("/notes", "none=0")?).contains("list for 0")
+            assert post("/notes", "none=0", "title=Engine")?.status == 303
+            assert sql"SELECT title FROM open_notes".scalar<str>()? == "Engine"
+            assert http.Call.execute(http.ClientRequest.post("$SITE/api/v1/notes").with_json_body("{\"title\":\"Loom\"}"))?.status == 201
+            // A token that some app still has makes no difference.
+            assert text(http.Call.execute(http.ClientRequest.get("$SITE/api/v1/notes").with_bearer("old")?)?).contains("Loom")
+            assert text(call_notes(http.ClientRequest.post("$SITE/mcp").with_json_body(LIST_TOOLS))?).contains("Loom")
+            assert text(http.Call.execute(http.ClientRequest.get("$SITE/api/v1/app"))?).contains("\"has_accounts\":false")
+
+            for path in ["/sign-in", "/sign-up", "/forgot-password", "/files/1", "/api/v1/me"] { assert get(path, "none=0")?.status == 404 }
+            let connect = text(get("/connect", "none=0")?)
+            assert connect.contains("$SITE/mcp") && !connect.contains("Bearer")
+            assert connect.contains("claude mcp add --transport http open $SITE/mcp")
+            assert connect.contains("codex mcp add open --url $SITE/mcp")
+            assert connect.contains("grok mcp add --transport http open $SITE/mcp")
+            assert connect.contains(youngblood.mcp.SCRIPT_PATH)
+            assert get("/connect.js", "none=0")?.header("content-type") == .Some("text/javascript; charset=utf-8")
+            let docs = text(get("/api/v1/docs", "none=0")?)
+            assert docs.contains("need no token") && !docs.contains("token-form")
+            assert !youngblood.api.openapi(plan).contains("\"401\"")
+        }
+    }
+}
+
+test "without accounts, other sites can neither change nor read anything" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: open_migrations()), OpenNotes(false),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            assert post_from("https://evil.example", "/notes", "none=0", "title=Bad")?.status == 403
+            for path in ["/api/v1/notes", "/mcp"] {
+                let sent = call_notes(http.ClientRequest.post("$SITE$path").with_json_body(if path == "/mcp" { LIST_TOOLS } else { "{\"title\":\"Bad\"}" }).with_header("Origin", "https://evil.example")?)?
+                assert sent.status == 403
+            }
+            // A name that a hostile site points at this computer, and a tunnel that puts the app online.
+            for path in ["/", "/notes", "/api/v1/notes", "/admin", "/style.css"] {
+                assert http.Call.execute(http.ClientRequest.get("http://evil.example$path"))?.status == 403
+                assert http.Call.execute(http.ClientRequest.get("$SITE$path").with_header("X-Forwarded-For", "203.0.113.9")?)?.status == 403
+            }
+            // A proxy asks at an address of its own whether the app is up.
+            assert http.Call.execute(http.ClientRequest.get("http://172.18.0.3/up").with_header("X-Forwarded-For", "203.0.113.9")?)?.status == 200
+            assert http.Call.execute(http.ClientRequest.post("http://evil.example/notes").with_text_body("title=Bad").with_header("Origin", "http://evil.example")?)?.status == 403
+            assert call_notes(http.ClientRequest.post("http://evil.example/mcp").with_json_body(LIST_TOOLS))?.status == 403
+            assert sql"SELECT count(*) FROM open_notes".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "visitors read what a resource opens to them, and sign in for the rest" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: open_migrations()), OpenNotes(true),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let home = text(get("/", "none=0")?)
+            assert home.contains("href=\"/notes\"") && !home.contains("href=\"/diary\"") && home.contains("/sign-in")
+            let notes = text(get("/notes", "none=0")?)
+            assert notes.contains("list for -1") && notes.contains("href=\"/sign-in\"") && !notes.contains(youngblood.live.SCRIPT_PATH)
+            for path in ["/diary", "/notes/edit"] { assert get(path, "none=0")?.header("location") == .Some("/sign-in") }
+            assert post("/notes", "none=0", "title=Bad")?.header("location") == .Some("/sign-in")
+
+            let api = "$SITE/api/v1/notes"
+            assert text(http.Call.execute(http.ClientRequest.get("$SITE/api/v1/app"))?).contains("\"visitors_can_read\":[\"notes\"]")
+            assert http.Call.execute(http.ClientRequest.get(api))?.status == 200
+            assert http.Call.execute(http.ClientRequest.get(api).with_bearer("ended")?)?.status == 401
+            assert http.Call.execute(http.ClientRequest.post(api).with_json_body("{\"title\":\"Bad\"}"))?.status == 401
+            assert call_notes(http.ClientRequest.post("$SITE/mcp").with_json_body(LIST_TOOLS))?.status == 401
+            assert sql"SELECT count(*) FROM open_notes".scalar<i64>()? == 0
+
+            let ada = join("ada")?
+            assert text(get("/notes", ada)?).contains("list for 1")
+            assert post("/notes", ada, "title=Engine")?.header("location") == .Some("/notes")
+        }
+    }
+}

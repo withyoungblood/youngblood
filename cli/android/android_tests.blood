@@ -1,0 +1,23 @@
+namespace youngblood_cli.android
+
+test "no placeholder is left in the Android files" {
+    for file in files("my_shop", "0.0.23", ".Git { url: \"https://example.com/y.git\", branch: \"main\", path: \"clients/android\" }") {
+        assert file.path.starts_with("apps/android/")
+        for name in ["app", "APP", "label", "blood", "java_name", "kotlin_name", "android_source"] { assert !file.text.contains("<<$name>>") }
+        assert file.is_program == ["build-blood", "run", "gradlew"].any({ name => file.path == "apps/android/$name" })
+    }
+}
+
+test "an app named after a Java word gets another name on Android" {
+    assert java_name("new") == "new_app"
+    assert java_name("shop") == "shop"
+}
+
+test "the activity that the manifest and run name is in the app's own package" {
+    for (app, folder, package) in [("shop", "shop", "shop"), ("new", "new_app", "new_app"), ("object", "object", "`object`")] {
+        let made = files(app, "0.0.23", "")
+        assert made.any({ f => f.path == "apps/android/app/src/main/java/com/example/$folder/MainActivity.kt" && f.text.starts_with("package com.example.$package\n") })
+        assert made.any({ f => f.path.ends_with("AndroidManifest.xml") && f.text.contains("android:name=\".MainActivity\"") })
+        assert made.any({ f => f.path == "apps/android/run" && f.text.contains("\"$${id:-com.example.$folder}/com.example.$folder.MainActivity\"") })
+    }
+}

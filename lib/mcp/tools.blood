@@ -1,0 +1,44 @@
+/// What a resource uses to describe its tools, and how a call reaches it.
+namespace youngblood.mcp
+
+/// Each tool either finishes or changes nothing, so trying again is safe.
+priv const DATABASE_FAILED: str = "The app couldn't use its database, so nothing was done. Try again in a moment."
+
+/// What one tool does to the data, so that clients know when to ask before calling it.
+@derive(Copy, Eq, Show)
+pub enum Effect { Reads, Adds, Replaces }
+
+/// Describes a tool. `properties` is the JSON Schema of each argument, and `required` lists the ones that must be given.
+pub fn describe(name: str, title: str, effect: Effect, description: str, properties: str, required: Vec<str>) -> mcp.Tool
+    fails { mcp.Error }
+{
+    let schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$properties},\"required\":${std.json.encode<Vec<str>>(required)},\"additionalProperties\":false}")?
+    mcp.Tool.new(name.clone(), description.clone(), move schema)
+        .with_title(title.clone())
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(effect == Effect.Reads),
+            destructive_hint: .Some(effect == Effect.Replaces),
+            idempotent_hint: .Some(effect != Effect.Adds),
+            open_world_hint: .Some(false),
+        })
+}
+
+/// Answers a tool call with `value` as JSON text.
+pub fn answer<T: std.Json>(value: T) -> mcp.Tool.Result { mcp.Tool.Result.text(std.json.encode<T>(value)) }
+
+/// Runs a tool as `viewer`. A refusal that the assistant can act on comes back as a tool error.
+priv fn call_tool(plan: youngblood.Plan, viewer: youngblood.User, call: mcp.Tool.Call) -> mcp.Tool.Result
+    needs { youngblood.App, std.sys.Stdio }
+{
+    let .Some(resource) = plan.resource_of_tool(call.name) else { return mcp.Tool.Result.error("There is no tool called ${call.name}.") }
+    try {
+        youngblood.App.call_tool(resource, call, viewer)?
+    } catch {
+        youngblood.Refusal { message, .. } => mcp.Tool.Result.error(message),
+        std.json.Bad { at, field, expected, found } => mcp.Tool.Result.error("Invalid arguments: ${std.json.Bad { at, field, expected, found }.format()}"),
+        e => {
+            std.sys.Stdio.eprintln("error: database: $e")
+            mcp.Tool.Result.error(DATABASE_FAILED.clone())
+        }
+    }
+}

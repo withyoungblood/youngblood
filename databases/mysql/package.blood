@@ -1,0 +1,16 @@
+/// MySQL for apps built with Youngblood. An app that uses SQLite doesn't depend on it.
+///
+/// Blood has no client for MySQL, so this is one: just enough of its protocol for the service `sql.Db`. It uses Blood's
+/// cryptography and TLS, which nobody has audited yet, as Blood's documentation says.
+Package {
+    name: "youngblood.mysql"
+    version: "0.1.0"
+    // `youngblood` needs all of these. The client itself uses .Clock, .Env, .Fs, .Net and .Random.
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "youngblood", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

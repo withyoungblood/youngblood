@@ -1,0 +1,155 @@
+/// Against a real server, when TEST_DATABASE_URL has the address of one. Each test has a schema of its own.
+namespace youngblood.postgres
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "youngblood_1", up: MIGRATION_1 },
+        sql.Migration { version: 2, name: "youngblood_2", up: MIGRATION_2 },
+        sql.Migration { version: 3, name: "youngblood_3", up: MIGRATION_3 },
+        sql.Migration { version: 4, name: "youngblood_4", up: MIGRATION_4 },
+        sql.Migration { version: 5, name: "youngblood_5", up: MIGRATION_5 },
+        sql.Migration { version: 6, name: "youngblood_6", up: MIGRATION_6 },
+    ]
+}
+
+priv fn has_server(what: str) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let url = std.sys.Env.var(TEST_SERVER) ?? ""
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") { return true }
+    std.sys.Stdio.eprintln("skipped: $what. Set $TEST_SERVER to a postgres:// address to run it")
+    false
+}
+
+priv fn error_of(statement: str) -> Option<sql.Error> needs { sql.Db } {
+    try { let _ = sql.exec(statement, [])?; .None } catch { e => .Some(e) }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Row { id: i64, name: str, is_active: bool, created_at: i64 }
+
+test "the address decides how to connect" {
+    let local = config_of("postgres://young:se%40cret@localhost/shop")?
+    assert local.sslmode == .Disable && local.port == 5432 && local.connect_timeout_ms == 5_000
+    assert local.options == "-c statement_timeout=30000"
+    assert config_of("postgres://young@127.0.0.1/shop")?.sslmode == .Disable
+    assert config_of("postgres://young@localhost/shop?sslmode=require")?.sslmode == .Require
+    // Not on this computer, whatever the name looks like.
+    for host in ["db.example.com", "127.example.com", "localhost.example.com", "10.0.0.2"] {
+        assert config_of("postgres://young@$host/shop")?.sslmode == .Require
+        assert config_of("postgres://young@$host/shop?sslmode=prefer")?.sslmode == .Require
+    }
+    let own = config_of("postgres://young@db/shop?sslmode=disable&connect_timeout=9&options=-c%20statement_timeout%3D60000")?
+    assert own.sslmode == .Disable && own.connect_timeout_ms == 9_000
+    assert own.options == "-c statement_timeout=30000 -c statement_timeout=60000"
+}
+
+test "a failure is explained without the password" {
+    let url = "postgres://young:hunter2@db.example.com/shop"
+    for e in [sql.Error.NotFound, sql.Error.Connection, sql.Error.Timeout, sql.Error.Internal] {
+        assert explain(url, e).contains("shop") && !explain(url, e).contains("hunter2")
+    }
+    assert explain(url, .NotFound).contains("createdb shop")
+    assert !explain("mysql://young:hunter2@localhost/shop", .Usage).contains("hunter2")
+}
+
+test "a database that isn't there is NotFound, and a server that isn't there is Connection" {
+    provide { std.sys.Host } {
+        let missing: Option<sql.Error> = try { provide { Open("postgres://young@localhost:1/shop") } { .None } } catch { e => .Some(e) }
+        assert missing == .Some(sql.Error.Connection)
+        if !has_server("a database that isn't there") { return }
+        let server = std.sys.Env.var(TEST_SERVER) ?? ""
+        let url = "${server[0..std.text.rfind(server, "/")?]}/youngblood_no_such_database"
+        let found: Option<sql.Error> = try { provide { Open(url) } { .None } } catch { e => .Some(e) }
+        assert found == .Some(sql.Error.NotFound)
+    }
+}
+
+test "the framework's tables, values and errors" {
+    provide { std.sys.Host } {
+        if !has_server("the framework's tables, values and errors") { return }
+        provide { Test("", migrations()) } {
+            assert migrate(migrations())? == 0
+            let (email, off, nothing) = ("ada@example.com", false, sql.null())
+            let ada = sql"INSERT INTO users(email, name, is_active) VALUES($email, 'Ada ? Ö', $off) RETURNING id, name, is_active, created_at".returning_one<Row>()?
+            assert ada.id == 1 && ada.name == "Ada ? Ö" && !ada.is_active && ada.created_at > 1_700_000_000
+            assert sql"SELECT count(*) FROM users WHERE is_active = $off".scalar<i64>()? == 1
+            assert sql"UPDATE users SET is_active = ${true} WHERE id = ${ada.id}".exec()? == 1
+            assert sql.query_one<Row>("SELECT id, name, is_active, created_at FROM users WHERE is_active = ?", [sql.bool(true)])?.is_active
+
+            let _ = sql"INSERT INTO background_jobs(name, running_until) VALUES('a', $nothing)".exec()?
+            assert sql"SELECT running_until FROM background_jobs".scalar_opt<i64>()? is .None
+            assert sql"SELECT args FROM background_jobs WHERE running_until IS NULL".scalar<str>()? == "{}"
+
+            assert error_of("SELECT 1 FROM nothing_here") == .Some(sql.Error.NotFound)
+            assert error_of("ALTER TABLE nothing_here ADD COLUMN a BIGINT") == .Some(sql.Error.NotFound)
+            assert error_of("SELECT nothing_here FROM users") == .Some(sql.Error.NotFound)
+            assert error_of("SELECT u.nothing_here FROM users u") == .Some(sql.Error.NotFound)
+            assert error_of("SELECT nothing_here(1)") == .Some(sql.Error.Usage)
+            assert error_of("SELEC 1") is .Some(sql.Error.Syntax { .. })
+            assert error_of("INSERT INTO users(email, name) VALUES('ada@example.com', 'x')") == .Some(sql.Error.UniqueViolation)
+            assert error_of("INSERT INTO sessions(token_hash, user_id, expires_at) VALUES('x', 99, 0)") == .Some(sql.Error.ForeignKeyViolation)
+            assert error_of("INSERT INTO users(email, name, is_active) VALUES('b', 'b', 2)") == .Some(sql.Error.Constraint)
+        }
+    }
+}
+
+test "transactions, savepoints and batches" {
+    provide { std.sys.Host } {
+        if !has_server("transactions, savepoints and batches") { return }
+        provide { Test("", [sql.Migration { version: 1, name: "flags", up: "CREATE TABLE flags (is_on BIGINT NOT NULL)" }]) } {
+            let undone = try {
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    provide { sql.InTx(tx.id()) } {
+                        let _ = sql.exec("INSERT INTO flags VALUES(1)", [])?
+                        assert error_of("SELECT 1 FROM nothing_here") == .Some(sql.Error.NotFound)
+                        // PostgreSQL refuses everything after an error, until the transaction ends or a savepoint is restored.
+                        assert error_of("INSERT INTO flags VALUES(1)") == .Some(sql.Error.Transaction)
+                    }
+                })?
+                false
+            } catch { sql.Error.Transaction => true, _ => ? }
+            assert undone && sql.scalar<i64>("SELECT count(*) FROM flags", [])? == 0
+
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    let _ = sql.exec("INSERT INTO flags VALUES(1)", [])?
+                    let saved = sql.Db.begin(.Deferred)?
+                    assert error_of("INSERT INTO flags VALUES(NULL)") == .Some(sql.Error.Constraint)
+                    sql.Db.rollback(saved)?
+                    let _ = sql.Db.run_batch(.Auto, [
+                        sql.BatchOp { kind: .Exec, sql: "INSERT INTO flags VALUES($1)", params: [sql.bool(true)] },
+                        sql.BatchOp { kind: .Exec, sql: "INSERT INTO flags VALUES($1)", params: [sql.bool(false)] },
+                    ])?
+                }
+            })?
+            assert sql.scalar<i64>("SELECT count(*) FROM flags WHERE is_on = 1", [])? == 2
+            assert sql.scalar<i64>("SELECT count(*) FROM flags", [])? == 3
+        }
+    }
+}
+
+priv fn milliseconds(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
+
+test "a slow query holds up nobody, and a connection that the server closed is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !has_server("a slow query") { return }
+        provide { Open(std.sys.Env.var(TEST_SERVER) ?? "") } {
+            let start = std.sys.Clock.now()
+            scope {
+                let slow = fork { sql.exec("SELECT pg_sleep(2)", [])? }
+                defer { let _ = slow.join() }
+                std.tasks.sleep(std.time.millis(200))?
+                for _ in 0..5 { assert sql.scalar<i64>("SELECT 1", [])? == 1 }
+                assert milliseconds(start) < 1_500
+            }
+            assert milliseconds(start) >= 2_000
+
+            // One connection closes the other, as a server that restarts does.
+            sql.tx(|mut tx: sql.Tx| -> () {
+                let other = sql.scalar<i64>("SELECT pg_backend_pid()", [])?
+                assert tx.scalar<bool>(sql"SELECT pg_terminate_backend($other::int)")?
+            })?
+            std.tasks.sleep(std.time.millis(100))?
+            for _ in 0..3 { assert sql.scalar<i64>("SELECT 1", [])? == 1 }
+        }
+    }
+}

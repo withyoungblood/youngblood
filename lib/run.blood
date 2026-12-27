@@ -1,0 +1,176 @@
+/// Starts an app, or runs the command that it was started with.
+namespace youngblood
+
+/// Applies migrations, then serves the app or runs its command. Returns the exit status.
+pub fn run(settings: Settings) -> u8
+    needs {
+        App, youngblood.mail.Mailer, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.tasks.Tasks,
+    }
+{
+    provide { youngblood.files.Storage.Disk(settings.files) } { run_with_storage(settings) }
+}
+
+/// The same, for an app that provides its own `youngblood.files.Storage`.
+pub fn run_with_storage(settings: Settings) -> u8
+    needs {
+        App, youngblood.files.Storage, youngblood.mail.Mailer, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.tasks.Tasks,
+    }
+{
+    try {
+        // Before the migrations, because looking at an app's records shouldn't change its tables.
+        if settings.command is .Console { options } {
+            return try { console(settings, options)? } catch { std.sys.IoError { .. } => failed("cannot read the input or show the answer. Each line must be UTF-8 text of up to 1 MB."), _ => ? }
+        }
+        let applied = youngblood.live.migrate(App.migrations())?
+        if applied > 0 { std.sys.Stdio.eprintln("Ran $applied migration(s) on ${settings.database_name()}.") }
+        let plan = Plan.load()?
+        watch(plan)?
+        match settings.command {
+            .Serve => serve(settings, plan)?,
+            .CreateAdmin { email } => create_admin(plan, email)?,
+            .Mcp { token } => serve_stdio(settings, plan, token)?,
+            .Console { options } => console(settings, options)?,
+        }
+    } catch {
+        std.sys.IoError { .. } => failed("cannot use port ${settings.port}. Stop the program that uses it, or set ${std.text.upper(settings.id)}_PORT to a different port."),
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => failed("the paths of two pages or endpoints conflict. Change one of them."),
+        mcp.Error { message, .. } | mcp.stdio.Error { message, .. } => failed("MCP: $message"),
+        youngblood.live.BadMigration { message } => failed(message),
+        e => failed("cannot use the database ${settings.database_name()}: $e"),
+    }
+}
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+    1
+}
+
+/// MySQL lets only some accounts make triggers. Without them the app works, but open pages don't hear about changes.
+priv fn watch(plan: Plan) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    try { youngblood.live.watch(plan.resources)? } catch {
+        e => {
+            if sql.Db.dialect() != .Mysql { fail e }
+            std.sys.Stdio.eprintln("warning: open pages cannot update automatically, because the database refused the triggers: $e. In MySQL, give the account the TRIGGER privilege. Then set log_bin_trust_function_creators=1 on the server.")
+        }
+    }
+}
+
+/// Why the app can't be served like this, or `.None` if it can.
+fn problem_with(info: AppInfo, pages: Vec<PlannedPage>, site: youngblood.web.Site) -> Option<str> {
+    if info.has_accounts { return .None }
+    let setting = std.text.upper(info.id)
+    if site.behind_proxy && !site.open_to_everyone {
+        return .Some("${info.name} has no user accounts. Anyone who can reach ${site.origins[0]} could read, change and delete all data. Run youngblood generate authentication. If a proxy already controls access, set ${setting}_ACCESS=everyone instead.")
+    }
+    // A file belongs to the person who uploaded it.
+    if pages.any({ p => p.page.takes_files }) { return .Some("files need user accounts. Run youngblood generate authentication.") }
+    .None
+}
+
+/// Serves and runs background jobs until Ctrl-C or a stop signal, then lets open requests and a running job finish.
+priv fn serve(settings: Settings, plan: Plan) -> u8
+    needs { App, youngblood.files.Storage, youngblood.mail.Mailer, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, sql.Error }
+{
+    let site = settings.site
+    if problem_with(plan.info, plan.pages, site) is .Some(problem) { return failed(problem) }
+    if !plan.info.has_accounts && site.behind_proxy {
+        std.sys.Stdio.eprintln("warning: ${plan.info.name} has no user accounts. Anyone who can reach ${site.origins[0]} can read, change and delete all data.")
+    }
+    if plan.info.has_accounts && site.open_sign_up && site.secure_cookies {
+        std.sys.Stdio.eprintln("warning: anyone who can reach ${site.origins[0]} can create an account. To stop this, set ${std.text.upper(settings.id)}_SIGN_UP=closed.")
+    }
+    youngblood.files.clean_up()
+    let position = youngblood.live.last_change()?
+    if site.secure_cookies && settings.mail.route is .Folder { .. } {
+        std.sys.Stdio.eprintln("warning: mail goes to a folder and is not sent. To send mail, set ${std.text.upper(settings.id)}_SMTP_HOST. Ignore this if the app has its own mailer.")
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    // Made before the server, because it needs random bytes and that can fail.
+    provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: settings.bind, port: settings.port, tick_ms: .Some(youngblood.live.TICK_MS) })?
+        defer handle.release()
+        std.sys.Stdio.eprintln("${plan.info.name} is running at http://localhost:${settings.port}")
+        let cost = youngblood.accounts.HashCost.standard()
+        provide {
+            youngblood.accounts.Auth.Sessions(cost), AppAdmin(admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()),
+            youngblood.live.Streams.Memory(position), youngblood.live.Sender,
+            http.WorkerLane.None, http.PipeLane.None, http.Exchange.FromAppGated, youngblood.web.WithStreams(site.clone(), plan.clone()),
+            youngblood.web.WithPublicFiles(settings.public, site.clone(), plan.clone()),
+        } {
+            let stop = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            scope {
+                let worker = fork { youngblood.jobs.work_until(stop) }
+                defer worker.join_ok()
+                defer stop.notify_all()
+                server.run_on_signals(signals)?
+            }
+        }
+    }
+    0
+}
+
+/// Prints a new password for the admin. It needs access to the database file, so nobody can become an admin by
+/// reaching the web app.
+priv fn create_admin(plan: Plan, email: str) -> u8
+    needs { App, sql.Db, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, sql.Error }
+{
+    try {
+        provide { AppAdmin(admin_tables(plan), youngblood.accounts.HashCost.standard()) } {
+            let password = youngblood.admin.create_admin(email)?
+            std.sys.Stdio.write_out("Sign in at /admin with this password. You cannot see it again.\n$password\n")?
+        }
+        0
+    } catch {
+        youngblood.admin.Invalid { message } => failed(message),
+        youngblood.admin.Unavailable { .. } => failed("cannot create the password. Try again."),
+        _ => ?,
+    }
+}
+
+/// Serves MCP until the client disconnects. Only MCP messages may go to stdout.
+priv fn serve_stdio(settings: Settings, plan: Plan, token: str) -> u8
+    needs { App, sql.Db, std.sys.Stdio }
+    fails { mcp.Error, mcp.stdio.Error, sql.Error }
+{
+    if plan.info.has_accounts && youngblood.accounts.find_access_token_user(token)?.is_none() {
+        return failed("set ${std.text.upper(settings.id)}_TOKEN to an access token from the Connect page, for an account that isn't disabled")
+    }
+    youngblood.mcp.serve_stdio(plan, token)?
+    0
+}
+
+/// Runs the console. It leaves migrations to the server, so it stops if the database isn't up to date.
+priv fn console(settings: Settings, options: youngblood.console.Options) -> u8
+    needs { App, sql.Db, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty }
+    fails { std.sys.IoError, mcp.Error, sql.Error }
+{
+    let missing = youngblood.db.pending(App.migrations())?
+    if missing > 0 { return failed("the database needs $missing new migration(s). Start the app to run them.") }
+    let tables = admin_tables(Plan.load()?)
+    let cost = youngblood.accounts.HashCost.standard()
+    let (session, change) = provide { AppAdmin(tables.clone(), cost) } {
+        let session = youngblood.console.Session.open(settings.id, options)
+        let change = session.work(.None, options.sandbox)?
+        (session, change)
+    }
+    if change.is_some() {
+        // The sandbox is a transaction that is never committed. It starts this late because it stops the running app from saving.
+        let id = sql.Db.begin(.Immediate)?
+        defer { let _ = (try sql.Db.rollback(id)).ok() }
+        // The admin's layer goes inside, so that it uses the transaction too.
+        provide { sql.InTx(id) } { provide { AppAdmin(tables, cost) } { let _ = session.work(change, false)? } }
+    }
+    session.status()
+}

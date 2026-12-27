@@ -1,0 +1,122 @@
+/// The model. Every function takes the user it acts for, so that only the person who added a reading can change it.
+namespace kitchen_sink.readings
+
+pub const CREATE_READINGS: str = """
+CREATE TABLE readings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    value INTEGER NOT NULL,
+    taken_at INTEGER NOT NULL,
+    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX readings_by_owner ON readings(owner_id);
+CREATE INDEX readings_by_item ON readings(item_id)
+"""
+
+/// Whether everyone can read all readings, even without signing in. Only the person who added a reading can change it,
+/// either way.
+pub const ANYONE_CAN_READ: bool = false
+
+@derive(sql.Row)
+pub struct Reading { pub id: i64, pub updated_at: i64, pub value: i64, pub taken_at: i64, pub item_id: i64 }
+
+/// What a person can fill in.
+pub struct ReadingInput {
+    pub value: Option<i64> = .None,
+    pub taken_at: Option<i64> = .None,
+    pub item_id: Option<i64> = .None,
+}
+
+pub fn list_readings(viewer: youngblood.User) -> Vec<Reading> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, value, taken_at, item_id FROM readings WHERE ${readable_by(viewer)} ORDER BY id DESC".query_as<Reading>()?
+}
+
+pub fn get_reading(viewer: youngblood.User, id: i64) -> Reading
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, value, taken_at, item_id FROM readings WHERE id = $id AND ${readable_by(viewer)}".query_opt<Reading>()?)?
+}
+
+pub fn create_reading(viewer: youngblood.User, input: ReadingInput) -> Reading
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let reading = check(viewer, input)?
+    sql"""
+        INSERT INTO readings(owner_id, value, taken_at, item_id)
+        VALUES(${viewer.id}, ${reading.value}, ${reading.taken_at}, ${reading.item_id})
+        RETURNING id, updated_at, value, taken_at, item_id
+        """.returning_one<Reading>()?
+}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the reading has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_reading(viewer: youngblood.User, id: i64, seen: Option<i64>, input: ReadingInput) -> Reading
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    require_owner(viewer, id)?
+    let reading = check(viewer, input)?
+    // It grows with every change, even within a second.
+    let saved = sql"""
+        UPDATE readings SET value = ${reading.value}, taken_at = ${reading.taken_at}, item_id = ${reading.item_id}, updated_at = max(updated_at + 1, unixepoch())
+        WHERE id = $id AND owner_id = ${viewer.id} AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, value, taken_at, item_id
+        """.query_opt<Reading>()?
+    if saved.is_none() {
+        let _ = get_reading(viewer, id)?
+        fail youngblood.outdated("This reading was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_reading(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    require_owner(viewer, id)?
+    let deleted = sql"DELETE FROM readings WHERE id = $id AND owner_id = ${viewer.id}".exec()?
+    if deleted == 0 { fail youngblood.missing("That reading doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+priv fn check(viewer: youngblood.User, input: ReadingInput) -> ReadingInput
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let reading = ReadingInput { value: input.value, taken_at: input.taken_at, item_id: input.item_id }
+    if reading.value.is_none() { fail youngblood.invalid("Enter a number for Value.") }
+    if reading.taken_at.is_none() { fail youngblood.invalid("Enter a date and time for Taken.") }
+    if reading.item_id.is_none() { fail youngblood.invalid("Choose an item.") }
+    if reading.item_id is .Some(id) {
+        // Someone else's item gets the same answer as one that doesn't exist.
+        let _ = try { kitchen_sink.items.get_item(viewer, id)? } catch {
+            youngblood.Refusal { .. } => fail youngblood.invalid("Choose one of your items."),
+            _ => ?,
+        }
+    }
+    reading
+}
+
+priv fn readable_by(viewer: youngblood.User) -> sql.Query {
+    if ANYONE_CAN_READ { sql"1 = 1" } else { sql"owner_id = ${viewer.id}" }
+}
+
+/// Whether `viewer` added it, which lets them change it.
+pub fn is_owner(viewer: youngblood.User, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM readings WHERE id = $id AND owner_id = ${viewer.id}".scalar<i64>()? == 1
+}
+
+priv fn require_owner(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if is_owner(viewer, id)? { return }
+    let _ = get_reading(viewer, id)?
+    fail youngblood.forbidden("Only the person who added this reading can change it.")
+}
+
+/// The same answer for a reading that doesn't exist and one that the person can't read.
+priv fn found(move maybe: Option<Reading>) -> Reading fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(reading) => reading,
+        .None => fail youngblood.missing("That reading doesn't exist."),
+    }
+}

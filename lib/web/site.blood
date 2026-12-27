@@ -1,0 +1,58 @@
+/// Where browsers reach the app.
+namespace youngblood.web
+
+pub struct Site {
+    /// The origins that forms may be sent from, such as `http://localhost:12080`.
+    pub origins: Vec<str>,
+    /// Limits the session cookie to HTTPS. Turn it off only for a server on this computer.
+    pub secure_cookies: bool = true,
+    /// Whether a proxy in front of the app adds the client's address to `X-Forwarded-For`. Without a proxy,
+    /// anyone could write that header, so leave this off.
+    pub behind_proxy: bool = false,
+    /// Whether visitors can create their own accounts. If not, an admin creates them.
+    pub open_sign_up: bool = true,
+    /// Whether an app without accounts may be reached from elsewhere, because something in front of it decides who gets in.
+    pub open_to_everyone: bool = false,
+    /// Other websites whose pages may use the JSON API, such as `https://game.example`. They sign in with a token, never with the cookie.
+    pub api_origins: Vec<str> = [],
+}
+
+/// Whether browsers reach the app over HTTPS, so that they can be told to use nothing else.
+priv fn is_https(site: Site) -> bool { site.origins[0].starts_with("https://") }
+
+/// What proxies and tunnels add to the requests that they pass on.
+priv const PROXY_HEADERS: [str; 3] = ["forwarded", "x-forwarded-for", "x-forwarded-host"]
+
+/// Whether a request was sent to one of the app's own addresses. An app without accounts answers no other.
+///
+/// A hostile site can point its own name at this computer, and its pages can then read what the app answers. The `Host`
+/// header gives that away. It also catches a tunnel that puts the app online, and so do the headers that a proxy adds.
+priv fn is_for_site(req: http.Request, site: Site) -> bool {
+    let host = std.text.lower(req.header("host") ?? "")
+    if !site.behind_proxy && PROXY_HEADERS.any({ name => req.header(name).is_some() }) { return false }
+    site.origins.any({ origin => origin == "http://$host" || origin == "https://$host" })
+}
+
+/// The site for `public_url`, or for this computer only when it is empty. Returns `.None` if the address
+/// isn't one that a browser would send as an origin.
+pub fn Site.from_setting(public_url: str, port: u64) -> Option<Site> {
+    if public_url.is_empty() {
+        let suffix = if port == 80 { "" } else { ":$port" } // browsers leave out the default port
+        return .Some(Site { origins: ["http://localhost$suffix", "http://127.0.0.1$suffix"], secure_cookies: false })
+    }
+    let https = "https://"
+    if !public_url.starts_with(https) || public_url.len() == https.len() { return .None }
+    let host = public_url[https.len()..public_url.len()]
+    if !is_host(host) || host.ends_with(":443") { return .None }
+    .Some(Site { origins: [public_url.clone()], secure_cookies: true, behind_proxy: true })
+}
+
+/// Whether this could be a host as browsers write it, with or without a port: only small letters, digits, dashes, dots and a colon.
+priv fn is_host(host: str) -> bool {
+    if host.is_empty() || host.starts_with(":") || host.ends_with(":") { return false }
+    for b in std.bytes.of_str(host) {
+        let allowed = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 58
+        if !allowed { return false }
+    }
+    true
+}

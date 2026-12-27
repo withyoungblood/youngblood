@@ -1,0 +1,129 @@
+/// The page that shows the whiteboard. Its script is in script.blood.
+namespace youngblood_cli.whiteboard
+
+pub const PAGE_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Whiteboard</title>
+  <link rel="stylesheet" href="/whiteboard.css">
+  <script src="/whiteboard.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1 id="title">Whiteboard</h1>
+    <div role="toolbar" aria-label="Whiteboard">
+      <button id="add" class="main">Add box</button>
+      <button id="connect" disabled title="Then choose the box that the arrow goes to">Connect</button>
+      <button id="edit" disabled>Edit</button>
+      <button id="delete" disabled>Delete</button>
+      <button id="undo" disabled>Undo</button>
+      <button id="tidy">Tidy up</button>
+      <button id="features" hidden></button>
+    </div>
+    <p id="status" role="status"></p>
+  </header>
+  <main id="view">
+    <div id="world">
+      <svg id="arrows" aria-label="Arrows">
+        <defs>
+          <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z"/></marker>
+          <marker id="head-selected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z"/></marker>
+        </defs>
+      </svg>
+      <div id="labels"></div>
+      <div id="boxes"></div>
+      <form id="editor" hidden>
+        <input id="name" autocomplete="off">
+        <textarea id="text" rows="6" aria-label="Description" placeholder="Describe it. Start a line with - for a list, or 1. for steps."></textarea>
+        <div><button class="main">Save</button><button type="button" id="cancel">Cancel</button></div>
+      </form>
+    </div>
+    <p id="empty" hidden>Double-click anywhere to add a box, or ask your agent to draw in whiteboard.html.</p>
+  </main>
+  <div id="zoom" role="group" aria-label="Zoom">
+    <button id="out" aria-label="Zoom out">&minus;</button>
+    <button id="level" title="Zoom to 100%">100%</button>
+    <button id="in" aria-label="Zoom in">+</button>
+    <button id="fit">Fit</button>
+  </div>
+</body>
+</html>
+"##
+
+pub const PAGE_STYLE: str = r##":root {
+  color-scheme: dark;
+  --bg: #0d0d0f; --dot: #26262a; --surface: #161618; --line: #38383e; --text: #f2f2f3; --muted: #a0a0a8;
+  --accent: #ff4b45; --button: #d42a25; --button-hover: #b8211d; --arrow: #77777f;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #faf9f8; --dot: #e2dfdc; --surface: #ffffff; --line: #d3cfcb; --text: #1b1a1a; --muted: #66625f;
+    --accent: #c4201b; --button: #c4201b; --button-hover: #a31713; --arrow: #8d8782;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  display: flex; flex-direction: column; margin: 0; overflow: hidden; background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--line); }
+h1 { margin: 0; font-size: 16px; letter-spacing: -0.01em; }
+header div { display: flex; flex-wrap: wrap; gap: 6px; }
+#status { margin: 0 0 0 auto; color: var(--muted); }
+#status.problem { color: var(--accent); }
+button { min-height: 32px; padding: 4px 12px; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 7px; font: inherit; cursor: pointer; }
+button:hover:enabled { border-color: var(--muted); }
+button:disabled { color: var(--muted); opacity: 0.55; cursor: default; }
+button.main { color: #fff; background: var(--button); border-color: transparent; font-weight: 600; }
+button.main:hover { background: var(--button-hover); }
+button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#view { position: relative; flex: 1; min-height: 0; overflow: hidden; cursor: grab; touch-action: none; background-image: radial-gradient(var(--dot) 1px, transparent 1px); }
+#view.panning { cursor: grabbing; }
+#view.connecting, #view.connecting .box { cursor: crosshair; }
+#world { position: absolute; top: 0; left: 0; width: 0; height: 0; transform-origin: 0 0; }
+#arrows { position: absolute; width: 1px; height: 1px; overflow: visible; }
+#arrows path.line { fill: none; stroke: var(--arrow); stroke-width: 1.6; marker-end: url(#head); pointer-events: none; }
+#arrows path.hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; outline: none; }
+#arrows path.hit:hover + path.line { stroke: var(--text); }
+#arrows .selected path.line, #arrows path.hit:focus-visible + path.line { stroke: var(--accent); stroke-width: 2.4; marker-end: url(#head-selected); }
+#head path { fill: var(--arrow); }
+#head-selected path { fill: var(--accent); }
+.label {
+  position: absolute; width: max-content; max-width: 150px; padding: 1px 6px; transform: translate(-50%, -50%); background: var(--bg); color: var(--muted);
+  border-radius: 5px; font-size: 12px; line-height: 1.35; text-align: center; cursor: pointer; overflow-wrap: anywhere; user-select: none; -webkit-user-select: none;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.label.selected { color: var(--accent); }
+.box {
+  position: absolute; width: 260px; padding: 12px 14px; background: var(--surface); border: 1.5px solid var(--line); border-radius: 10px;
+  cursor: grab; user-select: none; -webkit-user-select: none; overflow-wrap: anywhere;
+}
+.box.planned { border-style: dashed; border-color: var(--muted); }
+.box:hover { border-color: var(--muted); }
+.box.selected, .box.target { border-color: var(--accent); }
+.box.dragged { z-index: 1; cursor: grabbing; box-shadow: 0 8px 24px #0004; }
+.box h2 { margin: 0; font-size: 16px; line-height: 1.3; }
+.box p, .box ul, .box ol { margin: 6px 0 0; }
+.box ul, .box ol { padding-left: 20px; color: var(--muted); }
+.box small { display: block; margin-top: 8px; color: var(--muted); font-size: 12px; }
+.join { position: absolute; top: 50%; right: -13px; width: 24px; height: 24px; margin-top: -12px; border: 7px solid transparent; border-radius: 50%; background: var(--accent) padding-box; opacity: 0; cursor: crosshair; }
+.box:hover .join, .box.selected .join { opacity: 1; }
+@keyframes changed { from { box-shadow: 0 0 0 5px var(--accent); } }
+.box.changed { animation: changed 1.6s ease-out; }
+@media (prefers-reduced-motion: reduce) { .box.changed { animation: none; outline: 2px solid var(--accent); } }
+#editor { position: absolute; z-index: 2; transform-origin: 0 0; display: grid; gap: 8px; width: 300px; padding: 12px; background: var(--surface); border: 1.5px solid var(--accent); border-radius: 10px; box-shadow: 0 8px 24px #0004; cursor: default; }
+#editor div { display: flex; gap: 6px; }
+input, textarea { width: 100%; padding: 7px 9px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+input { font-weight: 600; }
+textarea { resize: vertical; }
+#empty { position: absolute; top: 45%; width: 100%; padding: 0 24px; text-align: center; color: var(--muted); font-size: 16px; pointer-events: none; }
+#zoom { position: fixed; right: 16px; bottom: 16px; display: flex; gap: 4px; padding: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+#zoom button { border-color: transparent; }
+#level { min-width: 58px; }
+"##

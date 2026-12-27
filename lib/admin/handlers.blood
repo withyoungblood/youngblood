@@ -1,0 +1,236 @@
+/// Routes and answers for the admin.
+namespace youngblood.admin
+
+// The framework's own routes come before these, and the app's after them. See web/server.blood.
+priv const STYLE: u32 = 500
+priv const SIGN_IN: u32 = 501
+priv const SIGN_IN_POST: u32 = 502
+priv const SIGN_OUT_POST: u32 = 503
+priv const HOME: u32 = 504
+priv const LIST: u32 = 505
+priv const NEW: u32 = 506
+priv const NEW_POST: u32 = 507
+priv const RECORD: u32 = 508
+priv const RECORD_POST: u32 = 509
+priv const DELETE: u32 = 510
+priv const DELETE_POST: u32 = 511
+priv const ATTEND_POST: u32 = 512
+
+pub fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let small_form = http.BodyPlan.Buffer { max_bytes: .Some(youngblood.limits.MAX_SIGN_IN_BYTES) }
+    b.add(.Get, "/admin", HOME)?
+    b.add(.Get, "/admin/style.css", STYLE)?
+    b.add(.Get, "/admin/sign-in", SIGN_IN)?
+    b.add_with_plan(.Post, "/admin/sign-in", SIGN_IN_POST, small_form)?
+    b.add_with_plan(.Post, "/admin/sign-out", SIGN_OUT_POST, small_form)?
+    b.add(.Get, "/admin/{table}", LIST)?
+    b.add(.Get, "/admin/{table}/new", NEW)?
+    b.add(.Post, "/admin/{table}/new", NEW_POST)?
+    b.add(.Get, "/admin/{table}/{id}", RECORD)?
+    b.add(.Post, "/admin/{table}/{id}", RECORD_POST)?
+    b.add(.Get, "/admin/{table}/{id}/delete", DELETE)?
+    b.add(.Post, "/admin/{table}/{id}/delete", DELETE_POST)?
+    b.add(.Post, "/admin/{table}/{id}/attend", ATTEND_POST)?
+}
+
+pub fn is_admin_route(route: u32) -> bool { route >= STYLE && route <= ATTEND_POST }
+
+/// Whether to read a large body that comes with this request. If not, `respond` refuses it without one.
+pub fn accepts_body(req: http.Request, app_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    match req.route_id() {
+        SIGN_IN_POST | SIGN_OUT_POST => true, // their routes allow only a small one
+        _ => current_admin(session_token(req, app_id))?.is_some(),
+    }
+}
+
+/// Cookies are shared between ports on one computer, so the name includes the app's.
+priv fn cookie_name(app_id: str) -> str { "${app_id}_admin" }
+
+priv fn session_token(req: http.Request, app_id: str) -> str { http.Cookie.get(req.header("cookie") ?? "", cookie_name(app_id)) ?? "" }
+
+/// Answers an admin request. The app checks where a form came from before it calls this. `client` is the
+/// address that the request came from, or empty when that isn't known.
+pub fn respond(req: http.Request, app_id: str, client: str, secure_cookies: bool) -> http.Response
+    needs { AdminSite, sql.Db, std.sys.Random, std.sys.Stdio }
+{
+    try {
+        answer(req, app_id, client, secure_cookies)?
+    } catch {
+        Missing { .. } => http.Response.html(404, message_page("Nothing here", "This record or page doesn't exist.")),
+        Unavailable { .. } => {
+            std.sys.Stdio.eprintln("error: admin could not hash a password or read random bytes")
+            http.Response.html(500, message_page("Something went wrong", "Try again in a moment."))
+        }
+        e => {
+            std.sys.Stdio.eprintln("error: admin database: $e")
+            http.Response.html(500, message_page("Something went wrong", "Try again in a moment."))
+        }
+    }
+}
+
+priv fn answer(req: http.Request, app_id: str, client: str, secure: bool) -> http.Response
+    needs { AdminSite, sql.Db, std.sys.Random }
+    fails { Missing, Unavailable, sql.Error }
+{
+    let route = req.route_id()
+    if route == STYLE { return http.Response.text(200, STYLESHEET.clone()).with_content_type("text/css; charset=utf-8") }
+    let token = session_token(req, app_id)
+    let form = http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "")
+    match route {
+        SIGN_IN => return http.Response.html(200, sign_in_page("", "")),
+        SIGN_IN_POST => {
+            let email = http.Form.get_cloned(form, "email") ?? ""
+            let signed_in = try { sign_in(email, http.Form.get_cloned(form, "password") ?? "", client)? } catch {
+                youngblood.limits.TooManyAttempts { retry_seconds } => {
+                    let message = youngblood.limits.TooManyAttempts { retry_seconds }.message()
+                    return http.Response.html(429, sign_in_page(email, message)).with_header("Retry-After", "$retry_seconds")
+                }
+                _ => ?,
+            }
+            let .Some(fresh) = signed_in else {
+                return http.Response.html(401, sign_in_page(email, "That email and password don't match an admin account."))
+            }
+            sign_out(token)?
+            return go("/admin").with_header("Set-Cookie", cookie(app_id, fresh, SESSION_SECONDS.to_u64(), secure))
+        }
+        SIGN_OUT_POST => {
+            sign_out(token)?
+            return go("/admin/sign-in").with_header("Set-Cookie", cookie(app_id, "", 0, secure))
+        }
+        _ => (),
+    }
+    let .Some(admin) = current_admin(token)? else { return go("/admin/sign-in") }
+    if route == HOME { return http.Response.html(200, home_page(admin, load_summaries()?, recent_changes()?)) }
+
+    let .Some(resource) = find_table(req.param(0) ?? "") else { fail Missing {} }
+    let columns = load_columns(resource)?
+    match route {
+        LIST => {
+            let query = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+            let search = (http.Form.get_cloned(query, "q") ?? "").trim()
+            let page = std.num.clamp(std.num.parse_i64(http.Form.get_cloned(query, "page") ?? "1") ?? 1, 1, 1_000_000)
+            let shown = list_columns(resource, columns)
+            // Search every column, but load only the ones that the table shows.
+            let listing = list_entries(resource, shown, matching(columns, search), page)?
+            http.Response.html(200, list_page(admin, resource, columns, shown, listing, search, page))
+        }
+        NEW => {
+            if !resource.can_create { fail Missing {} }
+            http.Response.html(200, form_page(admin, resource, columns, .None, blank(resource, columns), load_inputs(columns)?, false, ""))
+        }
+        NEW_POST => {
+            if !resource.can_create { fail Missing {} }
+            submit(admin, resource, columns, .None, form)?
+        }
+        RECORD => {
+            let id = record_id(req)?
+            http.Response.html(200, form_page(admin, resource, columns, .Some(id), load_entry(resource, columns, id)?, load_inputs(columns)?, needs_attention(resource, id)?, ""))
+        }
+        RECORD_POST => {
+            if !resource.can_edit { fail Missing {} }
+            submit(admin, resource, columns, .Some(record_id(req)?), form)?
+        }
+        ATTEND_POST => {
+            attend(admin, resource, record_id(req)?)?
+            go("/admin/${resource.table}")
+        }
+        DELETE | DELETE_POST => {
+            if !resource.can_delete { fail Missing {} }
+            let id = record_id(req)?
+            let entry = load_entry(resource, [], id)?
+            if route == DELETE { return http.Response.html(200, delete_page(admin, resource, entry, load_related(resource, id)?)) }
+            try {
+                delete(admin, resource, id)?
+                go("/admin/${resource.table}")
+            } catch {
+                sql.Error.ForeignKeyViolation => http.Response.html(409, delete_page(admin, resource, entry, load_related(resource, id)?)),
+                _ => ?,
+            }
+        }
+        _ => fail Missing {},
+    }
+}
+
+/// Saves a form, or shows it again with what was typed and the reason it was refused.
+priv fn submit(admin: Admin, resource: Table, columns: Vec<Column>, id: Option<i64>, form: [(str, str)]) -> http.Response
+    needs { AdminSite, sql.Db }
+    fails { Missing, Unavailable, sql.Error }
+{
+    let is_conflict = false
+    let problem = try {
+        let _ = save(admin, resource, columns, id, form)?
+        return go("/admin/${resource.table}")
+    } catch {
+        Invalid { message } => message,
+        Conflict { labels } => {
+            is_conflict = true
+            "Someone else changed $labels while you had this open. Save again to replace their change with what you see here."
+        }
+        sql.Error.UniqueViolation => "Another ${resource.singular} already has one of these values.",
+        sql.Error.ForeignKeyViolation => "One of the linked records doesn't exist.",
+        sql.Error.Constraint => "The database refused one of these values.",
+        _ => ?,
+    }
+    let entry = match id { .Some(value) => load_entry(resource, columns, value)?, .None => blank(resource, columns) }
+    for i in 0..columns.len() {
+        if columns[i].read_only { continue }
+        let .Some(typed) = sent_value(form, columns[i]) else { continue }
+        // Fields the person left alone show the current value. After a conflict they have seen the warning,
+        // so the next save starts from what is stored now.
+        if !was_edited(form, columns[i], typed) { continue }
+        let earlier = http.Form.get_cloned(form, fingerprint_name(columns[i]))
+        if !is_conflict && earlier.is_some() { entry.prints[i] = earlier ?? "" }
+        entry.cells[i] = .Some(typed)
+        entry.too_big[i] = false // what was typed fitted in a form, so it can be corrected
+    }
+    http.Response.html(422, form_page(admin, resource, columns, id, entry, load_inputs(columns)?, false, problem))
+}
+
+priv fn blank(resource: Table, columns: Vec<Column>) -> Entry {
+    Entry { id: 0, label: "New ${resource.singular}", cells: [Option<str>.None for _ in columns], prints: ["" for _ in columns], too_big: [false for _ in columns] }
+}
+
+/// The options for each column that points at another table. Other columns have none.
+priv fn load_inputs(columns: Vec<Column>) -> Vec<Option<Vec<Choice>>> needs { AdminSite, sql.Db } fails { sql.Error } {
+    let inputs: Vec<Option<Vec<Choice>>> = []
+    for c in columns {
+        inputs.push(match c.kind { .Reference { table } => load_choices(table)?, _ => .None })
+    }
+    inputs
+}
+
+/// The first few short columns, without the one that already names the record.
+priv fn list_columns(resource: Table, columns: Vec<Column>) -> Vec<Column> {
+    let shown: Vec<Column> = []
+    for c in columns {
+        if shown.len() < 5 && c.kind != .Id && c.kind != .LongText && c.name != resource.title { shown.push(c.clone()) }
+    }
+    shown
+}
+
+/// `waiting` is how many of the records need attention.
+priv struct Summary { resource: Table, count: i64, waiting: i64 }
+
+priv fn load_summaries() -> Vec<Summary> needs { AdminSite, sql.Db } fails { sql.Error } {
+    let summaries: Vec<Summary> = []
+    for r in all_tables() { summaries.push(Summary { count: count_records(r)?, waiting: count_attention(r)?, resource: r.clone() }) }
+    summaries
+}
+
+@derive(sql.Row)
+priv struct Change { admin: Option<str>, action: str, resource: str, record: str, fields: str, created_at: i64 }
+
+priv fn recent_changes() -> Vec<Change> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT a.email AS admin, l.action, l.resource, l.record, l.fields, l.created_at FROM admin_log l LEFT JOIN admin_users a ON a.id = l.admin_id ORDER BY l.id DESC LIMIT 10".query_as<Change>()?
+}
+
+priv fn record_id(req: http.Request) -> i64 fails { Missing } {
+    std.num.parse_i64(req.param(1) ?? "") ?? fail Missing {}
+}
+
+priv fn go(path: str) -> http.Response { http.Response.empty(303).with_header("Location", path) }
+
+/// Browsers send this cookie only to admin pages.
+priv fn cookie(app_id: str, value: str, max_age: u64, secure: bool) -> str {
+    http.Cookie.format(cookie_name(app_id), value, http.CookieOptions { secure, max_age: .Some(max_age), path: "/admin" }) ?? ""
+}

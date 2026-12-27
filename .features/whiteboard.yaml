@@ -1,0 +1,24 @@
+feature_name: whiteboard
+purpose: "A drawing of an app's features as boxes and arrows, which a person changes in the browser and a coding agent changes in whiteboard.html."
+
+entry_points:
+  - cli/whiteboard/whiteboard.blood
+  - cli/whiteboard/drawing.blood
+  - cli/whiteboard/server.blood
+  - cli/whiteboard/page.blood
+  - cli/whiteboard/script.blood
+  - cli/skill.blood
+  - bin/test-whiteboard
+
+apps:
+  - cli
+
+user_flow:
+  primary: "youngblood whiteboard → whiteboard.html written from .features/ if it is missing → server started in the background → browser opens → a change on the page is saved in the file, and an edit of the file shows on the page"
+  alt: "The file changed since the page read it → 409 with the new text → the page makes the person's change again in that and saves"
+  error: "Another website asks → 403; server stopped or file gone → the page says so and keeps unsaved changes"
+
+related_features:
+  - command_line_tool (whiteboard is one of its commands)
+
+notes: "cli/skill.blood has the skills that tell agents how to draw and how to build the drawing. new writes them, and update replaces them. The whiteboard skill starts with one command that opens the whiteboard and appends boxes to the file, so that nothing has to be read before the first box shows. That is why the file has no closing tags. A section is a box and a link in it is an arrow, so there is no format besides HTML. The server doesn't parse the file. The page reads it with DOMParser, which runs nothing, and shows only text. A save replaces the file in one step, and then looks for what others still wrote to the old one, because >> opens the file a moment before it writes. The page asks for the file every 0.4 seconds, and the server stops after 30 minutes without a request, on POST /stop, which youngblood whiteboard stop sends, or when its folder is deleted. whiteboard-server is the hidden command that runs in the background. It looks its folder up each time it is asked for its name, so one whose folder was deleted or renamed isn't taken for the whiteboard of a new folder there. The Blood tests cover the file and the server, not the page's script, which bin/test-whiteboard tries in a browser. It sends Safari's pinch events and a Mac's Ctrl-click itself, so neither shows that they work on a Mac."

@@ -1,0 +1,125 @@
+/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace kitchen_sink.articles
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct ArticleJson {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the article since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+    @youngblood.api.Schema(example: "Middlemarch")
+    pub title: str,
+    @youngblood.api.Schema(example: "Some body")
+    pub body: str,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub picture_id: Option<i64>,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct ArticleList { pub articles: Vec<ArticleJson> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewArticle {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: str,
+    @youngblood.api.Schema(min_length: 1, max_length: 50000, example: "Some body")
+    pub body: str,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub picture_id: Option<i64> = .None,
+}
+
+/// Leave a field out to keep its current value. Null empties an optional number, time, file or reference.
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct ArticleUpdate {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: Option<str>,
+    @youngblood.api.Schema(min_length: 1, max_length: 50000, example: "Some body")
+    pub body: Option<str>,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub picture_id: youngblood.api.Change<i64> = .Keep,
+    /// What it was when you read the article. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/articles", summary: "List articles",
+            answer: youngblood.api.shape<ArticleList>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/articles", summary: "Create an article",
+            body: youngblood.api.shape<NewArticle>(mut parts),
+            status: 201, answer: youngblood.api.shape<ArticleJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/articles/{id}", summary: "Get an article",
+            answer: youngblood.api.shape<ArticleJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/articles/{id}", summary: "Update an article",
+            body: youngblood.api.shape<ArticleUpdate>(mut parts),
+            answer: youngblood.api.shape<ArticleJson>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/articles/{id}", summary: "Delete an article",
+            detail: "Records that need this article are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, article_list(list_articles(viewer)?)),
+        "create" => {
+            let sent = youngblood.api.body<NewArticle>(req)?
+            let input = ArticleInput { title: sent.title, body: sent.body, picture_id: sent.picture_id }
+            http.Response.json(201, article_json(create_article(viewer, input)?))
+        }
+        "get" => http.Response.json(200, article_json(get_article(viewer, youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<ArticleUpdate>(req)?
+            let old = get_article(viewer, youngblood.web.path_id(req)?)?
+            http.Response.json(200, article_json(update_article(viewer, old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_article(viewer, youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what an article already has for the fields that were left out.
+priv fn merged(move old: Article, move sent: ArticleUpdate) -> ArticleInput {
+    ArticleInput {
+        title: sent.title ?? old.title,
+        body: sent.body ?? old.body,
+        picture_id: sent.picture_id.applied_to(old.picture_id),
+    }
+}
+
+priv fn article_list(articles: Vec<Article>) -> ArticleList {
+    ArticleList { articles: [article_json(a) for a in articles] }
+}
+
+priv fn article_json(a: Article) -> ArticleJson {
+    ArticleJson {
+        id: a.id,
+        updated_at: a.updated_at,
+        title: a.title.clone(),
+        body: a.body.clone(),
+        picture_id: a.picture_id,
+    }
+}

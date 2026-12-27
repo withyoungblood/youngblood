@@ -1,0 +1,420 @@
+/// Draws the screens: signing in, and the list, the details and the form of any resource. The colours are those of the
+/// web pages' dark theme, in `lib/web/layout.blood`.
+///
+/// A shell decides where each of them goes. The parent has the key `main` inside `root`, so that `cmds.focus` finds the
+/// fields. Each fills the space that it gets there.
+namespace youngblood.client
+
+pub const BG: u32 = 0x0d0d0f
+pub const SURFACE: u32 = 0x161618
+pub const LINE: u32 = 0x2a2a2e
+pub const TEXT: u32 = 0xf2f2f3
+pub const MUTED: u32 = 0xa0a0a8
+/// BloodViewController.m has ACCENT and BUTTON too, for the native screens, and Colours.kt goes with them.
+pub const ACCENT: u32 = 0xff4b45
+priv const BUTTON: u32 = 0xd42a25
+priv const BUTTON_HOVER: u32 = 0xb8211d
+priv const NOTICE: u32 = 0x2b1416
+
+/// How much of a long text the details show, in bytes. The form has it all.
+priv const MAX_SHOWN: u64 = 20_000
+
+pub fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+
+/// The parent of every screen.
+pub fn home() -> ui.Id { ui.key("root").child("main") }
+pub fn name_field() -> ui.Id { home().child("sign-in").child("form").child("name") }
+pub fn email_field() -> ui.Id { home().child("sign-in").child("form").child("email") }
+pub fn password_field() -> ui.Id { home().child("sign-in").child("form").child("password") }
+/// The list, which scrolls. Its rows are `list_id().index(i)`.
+pub fn list_id() -> ui.Id { home().child("list") }
+pub fn details_id() -> ui.Id { home().child("details") }
+/// The field at this place in the form.
+pub fn form_field(field: u64) -> ui.Id { home().child("form").child("page").child("fields").child("field-$field") }
+
+/// What stands in for the sign-in form until the server has said whether people sign in.
+priv fn draw_connecting(s: State, mut v: ui.View<Msg>, pad: ui.Insets) {
+    v.col("sign-in", ui.Box { h: .Fill, align: .Center, justify: .Center, pad }) { mut v =>
+        v.col("connecting", ui.Box { max_w: 320.0, gap: 8.0 }) { mut v =>
+            v.text("app", s.app.name, v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: ink(TEXT) }))
+            v.describe_heading()
+            if !s.notice.is_empty() { draw_notice(mut v, s.notice) }
+            if s.asking { text(mut v, "wait", "Connecting…", 14.0, MUTED) } else { quiet_button(mut v, "connect", "Try again", .Connect) }
+            text(mut v, "server", s.server, 12.0, MUTED)
+        }
+    }
+}
+
+pub fn draw_sign_in(s: State, mut v: ui.View<Msg>, pad: ui.Insets) {
+    if s.about is .None {
+        draw_connecting(s, mut v, pad)
+        return
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, if s.signing_up { .SignUp } else { .SignIn })
+    v.col("sign-in", ui.Box { h: .Fill, align: .Center, justify: .Center, pad }) { mut v =>
+        v.col("form", ui.Box { max_w: 320.0, gap: 8.0 }) { mut v =>
+            v.text("app", s.app.name, v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: ink(TEXT) }))
+            v.describe_heading()
+            text(mut v, "lead", if s.signing_up { "Create an account." } else { "Sign in to see what you keep here." }, 14.0, MUTED)
+            gap(mut v, "gap", 12.0)
+            if !s.notice.is_empty() {
+                draw_notice(mut v, s.notice)
+                gap(mut v, "gap-notice", 4.0)
+            }
+            if s.signing_up {
+                label(mut v, "name-label", "Name")
+                v.text_field("name", "Name", s.name, field_spec(mut v, "name", s.name)) { move change => .NameChanged(change) }
+                gap(mut v, "gap-1", 4.0)
+            }
+            label(mut v, "email-label", "Email")
+            v.text_field("email", "Email", s.email, field_spec(mut v, "email", s.email)) { move change => .EmailChanged(change) }
+            gap(mut v, "gap-2", 4.0)
+            label(mut v, "password-label", "Password")
+            v.text_field("password", "Password", s.password.shown, field_spec(mut v, "password", s.password.shown)) { move change => .PasswordChanged(change) }
+            if s.signing_up { text(mut v, "rule", "At least 12 characters", 12.0, MUTED) }
+            gap(mut v, "gap-3", 8.0)
+            if s.signing_up {
+                main_button(mut v, "enter", if s.entering { "Creating the account…" } else { "Create account" }, .SignUp)
+                gap(mut v, "gap-4", 8.0)
+                quiet_button(mut v, "switch", "I have an account", .ShowSignUp(false))
+            } else {
+                main_button(mut v, "enter", if s.entering { "Signing in…" } else { "Sign in" }, .SignIn)
+                gap(mut v, "gap-4", 8.0)
+                if s.offers_sign_up() { quiet_button(mut v, "switch", "Create an account", .ShowSignUp(true)) }
+            }
+            if s.offers_visit() { quiet_button(mut v, "visit", "Look around without signing in", .Visit) }
+            text(mut v, "server", s.server, 12.0, MUTED)
+        }
+    }
+}
+
+/// The records of the resource on show, with a button to add one.
+pub fn draw_list(s: State, mut v: ui.View<Msg>, pad: ui.Insets) {
+    let .Some(r) = s.current() else {
+        v.col("list", ui.Box { h: .Fill, pad }) { mut v => text(mut v, "none", "This app has no resources yet. Add one with youngblood generate scaffold.", 14.0, MUTED) }
+        return
+    }
+    v.scroll("list", ui.Box { h: .Fill, pad }) { mut v =>
+        title_row(mut v, r.label, if s.can_edit() { "New" } else { "" }, .New)
+        gap(mut v, "gap", 16.0)
+        if !s.message.is_empty() {
+            draw_notice(mut v, s.message)
+            gap(mut v, "gap-message", 12.0)
+        }
+        match s.content {
+            .Loading => text(mut v, "loading", "Loading…", 14.0, MUTED),
+            .Failed(failure) => {
+                draw_notice(mut v, failure.message())
+                gap(mut v, "gap-retry", 12.0)
+                quiet_button(mut v, "retry", "Try again", .Reload)
+            }
+            .Ready => {
+                if s.records.is_empty() { text(mut v, "none", "Nothing here yet.", 14.0, MUTED) }
+                for i in 0..s.records.len() {
+                    line(mut v, i)
+                    draw_row(s, r, i, mut v)
+                }
+                if !s.records.is_empty() { line(mut v, s.records.len()) }
+            }
+        }
+    }
+}
+
+priv fn draw_row(s: State, r: Resource, i: u64, mut v: ui.View<Msg>) {
+    let record = s.records[i]
+    let is_selected = s.selected == .Some(record.id)
+    let row = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 12.0), radius: 6.0, bg: if is_selected { ink(LINE) } else { .Some(ui.Color.clear()) }
+        hover_bg: ink(SURFACE), pressed_bg: ink(LINE)
+    })
+    v.col_ix(i, ui.Box { gap: 3.0, style: row }) { mut v =>
+        v.on_click(.Select(record.id))
+        strong(mut v, "title", r.title_of(record), 14.0)
+        let about = summary(s, r, record)
+        if !about.is_empty() { text(mut v, "about", about, 13.0, MUTED) }
+    }
+}
+
+/// The first two short fields besides the title, as on the web page.
+fn summary(s: State, r: Resource, record: Record) -> str {
+    let parts: Vec<str> = []
+    let seen: u64 = 0
+    for i in 0..r.fields.len() {
+        let f = r.fields[i]
+        if f.kind is .LongText | .File || f.column == r.title { continue }
+        seen += 1
+        if seen > 2 { break }
+        let words = if f.kind == .Flag { if record.values[i] == .Flag(true) { f.label.clone() } else { "" } } else { s.shown(f, record.values[i]) }
+        if !words.is_empty() { parts.push(words) }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Every field of the selected record, with buttons to edit and delete it. `back` names a link to the list, or is empty
+/// where the list stands beside this.
+pub fn draw_details(s: State, mut v: ui.View<Msg>, pad: ui.Insets, back: str) {
+    let .Some((r, record)) = s.selection() else {
+        v.col("details", ui.Box { h: .Fill, pad }) { mut v =>
+            if s.content is .Ready && !s.records.is_empty() { text(mut v, "none", "Choose one from the list.", 14.0, MUTED) }
+        }
+        return
+    }
+    v.scroll("details", ui.Box { h: .Fill, pad }) { mut v =>
+        // Each record has a key of its own, so that it doesn't take the focus or the motion of the one before.
+        v.col("record-${record.id}", ui.Box {}) { mut v =>
+            if !back.is_empty() {
+                back_link(mut v, back, .CloseRecord)
+                gap(mut v, "gap", 12.0)
+            }
+            title_row(mut v, r.title_of(record), if s.can_edit() { "Edit" } else { "" }, .Edit)
+            gap(mut v, "gap-1", 16.0)
+            if !s.message.is_empty() {
+                draw_notice(mut v, s.message)
+                gap(mut v, "gap-message", 12.0)
+            }
+            for i in 0..r.fields.len() {
+                let f = r.fields[i]
+                if f.column == r.title { continue }
+                let words = s.shown(f, record.values[i])
+                v.col("value-$i", ui.Box { gap: 3.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                    text(mut v, "label", f.label, 12.0, MUTED)
+                    if words.is_empty() { text(mut v, "empty", "–", 14.0, MUTED) } else { text(mut v, "words", cut(words), 14.0, TEXT) }
+                }
+            }
+            if !s.can_edit() { return }
+            gap(mut v, "gap-2", 20.0)
+            draw_deletion(s, r, mut v)
+        }
+    }
+}
+
+priv fn draw_deletion(s: State, r: Resource, mut v: ui.View<Msg>) {
+    let .Some(d) = s.deletion else {
+        quiet_button(mut v, "delete", "Delete", .AskToDelete)
+        return
+    }
+    draw_notice(mut v, if d.problem.is_empty() { "Delete this ${r.one}? This can't be undone." } else { d.problem })
+    gap(mut v, "gap-asks", 10.0)
+    v.row("asks", ui.Box { gap: 10.0 }) { mut v =>
+        quiet_button(mut v, "sure", if d.sending is .Some(_) { "Deleting…" } else { "Delete" }, .Delete)
+        quiet_button(mut v, "keep", "Keep it", .KeepRecord)
+    }
+}
+
+fn cut(words: str) -> str {
+    if words.len() <= MAX_SHOWN { return words.clone() }
+    "${words[0..words.floor_char_boundary(MAX_SHOWN)]}…"
+}
+
+/// The open form. Draws nothing without one.
+pub fn draw_form(s: State, mut v: ui.View<Msg>, pad: ui.Insets) {
+    let .Some(form) = s.form else { return }
+    let asks = s.leaving is .Some(_)
+    v.col("form", ui.Box { h: .Fill }) { mut v =>
+        // Above the fields and not among them, so that it is in sight wherever a long form is scrolled to.
+        if asks || !form.problem.is_empty() {
+            v.col("asks", ui.Box { gap: 8.0, pad: ui.Insets { left: pad.left, top: pad.top, right: pad.right, bottom: 0.0 } }) { mut v =>
+                draw_notice(mut v, if asks { "This has changes that aren't saved." } else { form.problem })
+                if asks {
+                    v.row("leave", ui.Box { gap: 10.0 }) { mut v =>
+                        quiet_button(mut v, "drop", "Discard changes", .DiscardForm)
+                        quiet_button(mut v, "keep", "Keep editing", .KeepEditing)
+                    }
+                }
+            }
+        }
+        v.scroll("page", ui.Box { h: .Fill, pad }) { mut v =>
+            heading(mut v, "${if form.id is .None { "New" } else { "Edit" }} ${form.resource.one}")
+            gap(mut v, "gap", 20.0)
+            v.col("fields", ui.Box { w: .Fill, max_w: 560.0, gap: 8.0 }) { mut v =>
+                for i in 0..form.drafts.len() {
+                    draw_field(s, form, i, mut v)
+                    gap(mut v, "gap-$i", 6.0)
+                }
+                if asks { return }
+                main_button(mut v, "save", if form.sending is .Some(_) { "Saving…" } else { "Save" }, .Save)
+                quiet_button(mut v, "cancel", "Cancel", .CloseForm)
+            }
+        }
+    }
+}
+
+priv fn draw_field(s: State, form: Form, i: u64, mut v: ui.View<Msg>) {
+    let f = form.resource.fields[i]
+    let d = form.drafts[i]
+    let key = "field-$i"
+    if f.kind == .Flag {
+        draw_flag(key, f.label, d.flag, .FlagSet { field: i, on: !d.flag }, mut v)
+        return
+    }
+    let zone = if f.kind == .Time && s.zone.changes.is_empty() { " (UTC)" } else { "" }
+    label(mut v, "label-$i", "${f.label}$zone${if f.is_optional { ", optional" } else { "" }}")
+    match f.kind {
+        .LongText if s.controls.edits_long_text => {
+            let words = d.long_text()
+            let end = words.len()
+            let spec = ui.FieldSpec { h: .Fixed { pt: 160.0 }, style: field_style(mut v, key, words.is_empty()) }
+            v.platform_field_with_hint(key, f.label, f.label, words, ui.FieldSelection { anchor: end, caret: end }, d.revision, true, spec)
+        }
+        .LongText => {
+            if d.lines is .Some(lines) { draw_lines(i, f.label, f.label, lines, mut v) }
+                else { text(mut v, key, "This is too long to edit here. The web app can do it.", 12.0, MUTED) }
+        }
+        .Time if s.controls.picks_times => {
+            choice_button(mut v, key, if d.number is .Some(n) { s.zone.text(n) } else { "Choose a date and time" }, .PickTime(i))
+        }
+        .File => text(mut v, key, if d.number is .None { "None. The web app can add one." } else { "A file, which the web app can open or change" }, 14.0, MUTED),
+        .Reference { path } => {
+            let choices = s.choices(path)
+            let shown = "Choose ${with_article(std.text.lower(f.label))}"
+            if d.number is .None && f.is_optional { shown = "None" }
+            for c in choices { if d.number == .Some(c.0) { shown = c.1.clone() } }
+            choice_button(mut v, key, shown, .ToggleChoices(i))
+            if form.choosing == .Some(i) { draw_choices(i, f, d.number, choices, mut v) }
+        }
+        _ => {
+            let hint = if f.kind == .Time { "2026-03-01 14:05" } else { f.label.clone() }
+            v.text_field(key, hint, d.text, field_spec(mut v, key, d.text)) { move change => .FieldChanged { field: i, change } }
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Save)
+        }
+    }
+}
+
+priv fn draw_choices(field: u64, f: Field, current: Option<i64>, choices: Vec<(i64, str)>, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: ink(SURFACE), border_w: 1.0, border: ink(LINE), radius: 8.0, pad: ui.Insets.all(4.0) })
+    v.col("choices-$field", ui.Box { style: card }) { mut v =>
+        if f.is_optional { side_link(mut v, "none", "None", current is .None, .Choose { field, id: .None }) }
+        for c in choices { side_link(mut v, "choice-${c.0}", c.1, current == .Some(c.0), .Choose { field, id: .Some(c.0) }) }
+        if choices.is_empty() { text(mut v, "empty", "There is nothing to choose from yet.", 13.0, MUTED) }
+    }
+}
+
+/// A button over the whole row takes the clicks and has the name for screen readers. Its own words are invisible,
+/// because a button cuts off a long name and text wraps it.
+priv fn draw_flag(key: str, name: str, on: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    v.stack("$key-row", ui.Box {}) { mut v =>
+        v.row("shown", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+            v.decorative()
+            let square = v.style(ui.Style {
+                radius: 4.0, border_w: 1.5, border: ink(if on { BUTTON } else { MUTED })
+                bg: if on { ink(BUTTON) } else { .Some(ui.Color.clear()) }
+            })
+            v.stack("square", ui.Box { style: square, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 } }) { mut v =>
+                if on { v.system_symbol("mark", "checkmark", 18.0, 12.0, 2, .Color { color: ui.Color.from_rgb(0xffffff, 1.0) }) }
+            }
+            v.col("words", ui.Box {}) { mut v => text(mut v, "name", name, 14.0, TEXT) }
+        }
+        let st = v.style(ui.Style { color: .Some(ui.Color.clear()), radius: 6.0, bg: .Some(ui.Color.clear()), focus_for: v.scope_id().child(key) })
+        v.button_box(key, name, .Fill, .Fill, st, move msg)
+        v.describe_switch(on)
+    }
+}
+
+pub fn text(mut v: ui.View<Msg>, key: str, words: str, size: f32, rgb: u32) {
+    v.text(key, words, v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: ink(rgb) }))
+}
+
+pub fn strong(mut v: ui.View<Msg>, key: str, words: str, size: f32) {
+    v.text(key, words, v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: ink(TEXT) }))
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, words: str) {
+    v.text(key, words, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: ink(TEXT) }))
+}
+
+pub fn heading(mut v: ui.View<Msg>, words: str) {
+    v.text("heading", words, v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: ink(TEXT) }))
+    v.describe_heading()
+}
+
+/// A heading with a button at the end, unless `action` is empty.
+priv fn title_row(mut v: ui.View<Msg>, words: str, action: str, move msg: Msg) {
+    v.row("title", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box {}) { mut v => heading(mut v, words) }
+        if !action.is_empty() { quiet_button(mut v, "action", action, move msg) }
+    }
+}
+
+pub fn gap(mut v: ui.View<Msg>, key: str, points: f32) {
+    v.spacer(key, .Fixed { pt: 1.0 }, .Fixed { pt: points })
+}
+
+/// Who uses the app, with a way to sign in or out. Nothing in an app without accounts.
+pub fn draw_person(s: State, mut v: ui.View<Msg>) {
+    if s.session is .Some(session) {
+        text(mut v, "name", session.user.name, 14.0, TEXT)
+        text(mut v, "email", session.user.email, 12.0, MUTED)
+        gap(mut v, "gap-person", 8.0)
+        quiet_button(mut v, "sign-out", if s.signing_out { "Signing out…" } else { "Sign out" }, .SignOut)
+    } else if s.guest == .Visitor {
+        text(mut v, "visitor", "You aren't signed in.", 12.0, MUTED)
+        gap(mut v, "gap-person", 8.0)
+        quiet_button(mut v, "sign-in", "Sign in", .StopVisiting)
+    }
+}
+
+/// A line above row `i`.
+fn line(mut v: ui.View<Msg>, i: u64) {
+    v.rect("line-$i", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: ink(LINE) }) })
+}
+
+pub fn draw_notice(mut v: ui.View<Msg>, message: str) {
+    let box = v.style(ui.Style { bg: ink(NOTICE), radius: 6.0, pad: ui.Insets.xy(12.0, 10.0) })
+    v.col("notice", ui.Box { style: box }) { mut v => text(mut v, "message", message, 13.0, TEXT) }
+}
+
+/// An empty field shows its own name, in grey so that it doesn't look filled in.
+priv fn field_spec(mut v: ui.View<Msg>, key: str, field: ui.TextField) -> ui.FieldSpec {
+    ui.FieldSpec { h: .Fixed { pt: 40.0 }, style: field_style(mut v, key, field.value.is_empty()) }
+}
+
+priv fn field_style(mut v: ui.View<Msg>, key: str, is_empty: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 10.0), radius: 8.0, focus_for: v.scope_id().child(key), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        bg: ink(SURFACE), color: ink(if is_empty { MUTED } else { TEXT }), caret_ink: ink(TEXT), border_w: 1.0, border: ink(LINE)
+    })
+}
+
+pub fn main_button(mut v: ui.View<Msg>, key: str, words: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center), color: ink(0xffffff), radius: 8.0
+        bg: ink(BUTTON), hover_bg: ink(BUTTON_HOVER), pressed_bg: ink(BUTTON_HOVER)
+        pad: ui.Insets.xy(16.0, 12.0), focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, words, .Fill, .Fixed { pt: 44.0 }, st, move msg)
+}
+
+pub fn quiet_button(mut v: ui.View<Msg>, key: str, words: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: ink(MUTED), radius: 8.0
+        border_w: 1.0, border: ink(LINE), hover_bg: ink(LINE), pressed_bg: ink(LINE)
+        pad: ui.Insets.xy(14.0, 9.0), focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, words, .Hug, .Fixed { pt: 36.0 }, st, move msg)
+}
+
+/// Looks like a field, and opens something to choose from.
+priv fn choice_button(mut v: ui.View<Msg>, key: str, words: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: ink(TEXT), radius: 8.0, bg: ink(SURFACE), border_w: 1.0, border: ink(LINE)
+        hover_bg: ink(LINE), pressed_bg: ink(LINE), pad: ui.Insets.xy(12.0, 10.0), focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, words, .Fill, .Fixed { pt: 40.0 }, st, move msg)
+}
+
+pub fn side_link(mut v: ui.View<Msg>, key: str, words: str, current: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: ink(if current { TEXT } else { MUTED }), radius: 6.0
+        bg: if current { ink(LINE) } else { .Some(ui.Color.clear()) }, hover_bg: ink(LINE), pressed_bg: ink(LINE)
+        pad: ui.Insets.xy(10.0, 10.0), focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, words, .Fill, .Hug, st, move msg)
+}
+
+priv fn back_link(mut v: ui.View<Msg>, words: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: ink(ACCENT), hover_color: ink(TEXT)
+        bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 10.0), focus_for: v.scope_id().child("back")
+    })
+    v.button_box("back", "‹ $words", .Hug, .Hug, st, move msg)
+}

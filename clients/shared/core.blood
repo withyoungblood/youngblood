@@ -1,0 +1,159 @@
+/// What a client asks of the app's server, through the JSON API that `/api/v1/docs` there describes.
+///
+/// Screens never build a URL or read JSON. They ask `Core`, and tests answer in its place.
+namespace youngblood.client
+
+/// `token` is what `State.token` returns. An empty one asks as someone who isn't signed in.
+pub shareable service Core {
+    /// What to know before anyone has signed in.
+    fn about() -> About fails { Failure }
+    fn sign_in(email: str, password: str) -> Session fails { Failure }
+    /// Creates an account and signs it in.
+    fn sign_up(name: str, email: str, password: str) -> Session fails { Failure }
+    /// Ends the session on the server.
+    fn sign_out(token: str) fails { Failure }
+    fn list(token: str, resource: Resource) -> Vec<Record> fails { Failure }
+    fn create(token: str, resource: Resource, changes: Vec<Change>) -> Record fails { Failure }
+    fn update(token: str, resource: Resource, id: i64, changes: Vec<Change>) -> Record fails { Failure }
+    fn delete(token: str, resource: Resource, id: i64) fails { Failure }
+}
+
+@derive(Eq, Show)
+pub enum Failure {
+    WrongPassword,
+    /// The session has expired, was ended elsewhere, or belongs to a disabled account.
+    SignedOut,
+    /// It doesn't exist, or belongs to someone else.
+    NotFound,
+    Unreachable,
+    /// The server refused, and said why.
+    /// The record has changed since the copy that the edit is based on.
+    Outdated,
+    Refused { why: str },
+    /// The answer wasn't what this version of the app expects.
+    Unexpected,
+}
+
+pub fn Failure.message(f: Failure) -> str {
+    match f {
+        .WrongPassword => "That email and password don't match an account.",
+        .SignedOut => "Your session has ended. Sign in again.",
+        .NotFound => "This doesn't exist any more.",
+        .Unreachable => "Can't reach the server. Check that it's running, then try again.",
+        .Outdated => "This was changed somewhere else after you opened it.",
+        .Refused { why } => why.clone(),
+        .Unexpected => "The server gave an answer this app doesn't understand. They may be different versions.",
+    }
+}
+
+/// A signed-in user, and the token that proves it. It has no `Show`, so it can't end up in a log by accident.
+@derive(std.Json)
+pub struct Session { pub token: str, pub user: User }
+
+@derive(std.Json)
+pub struct User { pub id: i64, pub name: str, pub email: str }
+
+@derive(std.Json)
+pub struct About {
+    pub id: str,
+    pub name: str,
+    pub open_sign_up: bool,
+    /// The servers of version 0.1.0 don't say, and always have accounts.
+    pub has_accounts: bool = true,
+    /// The paths of the resources that people can read without signing in.
+    pub visitors_can_read: Vec<str> = [],
+}
+
+priv const ROOT: str = "/api/v1"
+priv const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 }
+
+/// The server's address without a trailing slash, or `.None` if it isn't safe or valid.
+///
+/// Passwords cross this connection, so plain HTTP is accepted only for this computer.
+pub fn server_address(setting: str) -> Option<str> {
+    let address = setting.trim().clone()
+    if address.ends_with("/") { address = address[0..address.len() - 1].clone() }
+    let url = http.parse_url(address) catch { http.BadUrl { .. } => return .None }
+    if url.target != "/" || address.contains("?") || address.contains("#") || address.contains("@") { return .None }
+    let local = url.host == "localhost" || url.host == "127.0.0.1"
+    if !(url.scheme is .Https) && !local { return .None }
+    .Some(address)
+}
+
+@derive(std.Json)
+priv struct Credentials { email: str, password: str }
+
+@derive(std.Json)
+priv struct NewUser { name: str, email: str, password: str }
+
+/// How the server explains a refusal.
+@derive(std.Json)
+priv struct Problem { detail: str }
+
+pub layer Core.Http(move server: str): Core needs { http.Client } {
+    fn about() -> About fails { Failure } {
+        ask(http.ClientRequest.get("$server$ROOT/app"), "")?.json<About>() ?? fail Failure.Unexpected
+    }
+
+    fn sign_in(email: str, password: str) -> Session fails { Failure } {
+        let body = Credentials { email: email.clone(), password: password.clone() }
+        try {
+            ask(http.ClientRequest.post("$server$ROOT/sessions").with_json(body), "")?.json<Session>() ?? fail Failure.Unexpected
+        } catch {
+            Failure.SignedOut => fail Failure.WrongPassword, // a 401 has another meaning here
+            e => fail e,
+        }
+    }
+
+    fn sign_up(name: str, email: str, password: str) -> Session fails { Failure } {
+        let body = NewUser { name: name.clone(), email: email.clone(), password: password.clone() }
+        ask(http.ClientRequest.post("$server$ROOT/users").with_json(body), "")?.json<Session>() ?? fail Failure.Unexpected
+    }
+
+    fn sign_out(token: str) fails { Failure } {
+        let _ = ask(http.ClientRequest.delete("$server$ROOT/session"), token)?
+    }
+
+    fn list(token: str, resource: Resource) -> Vec<Record> fails { Failure } {
+        let answer = read_json(ask(http.ClientRequest.get("$server$ROOT/${resource.path}"), token)?)?
+        let .List { items } = answer.get(resource.path) ?? fail Failure.Unexpected else { fail Failure.Unexpected }
+        let records: Vec<Record> = []
+        for i in 0..items.len() { records.push(resource.read(items[i]) ?? fail Failure.Unexpected) }
+        records
+    }
+
+    fn create(token: str, resource: Resource, changes: Vec<Change>) -> Record fails { Failure } {
+        let request = http.ClientRequest.post("$server$ROOT/${resource.path}").with_json_body(write_changes(changes))
+        resource.read(read_json(ask(move request, token)?)?) ?? fail Failure.Unexpected
+    }
+
+    fn update(token: str, resource: Resource, id: i64, changes: Vec<Change>) -> Record fails { Failure } {
+        let request = http.ClientRequest.new(.Patch, "$server$ROOT/${resource.path}/$id").with_json_body(write_changes(changes))
+        resource.read(read_json(ask(move request, token)?)?) ?? fail Failure.Unexpected
+    }
+
+    fn delete(token: str, resource: Resource, id: i64) fails { Failure } {
+        let _ = ask(http.ClientRequest.delete("$server$ROOT/${resource.path}/$id"), token)?
+    }
+}
+
+priv fn read_json(answer: http.ClientResponse) -> std.json.Value fails { Failure } {
+    std.json.Value.parse(std.bytes.to_str(answer.body) ?? fail Failure.Unexpected) ?? fail Failure.Unexpected
+}
+
+priv fn ask(move request: http.ClientRequest, token: str) -> http.ClientResponse
+    needs { http.Client }
+    fails { Failure }
+{
+    let ready = request.with_timeout(TIMEOUT)
+    if !token.is_empty() { ready = ready.with_bearer(token) ?? fail Failure.SignedOut }
+    let answer = http.Client.execute(ready) ?? fail Failure.Unreachable
+    if answer.is_ok() { return answer }
+    match answer.status {
+        401 => fail Failure.SignedOut,
+        404 => fail Failure.NotFound,
+        412 => fail Failure.Outdated,
+        _ => (),
+    }
+    fail Failure.Refused { why: (answer.json<Problem>() ?? fail Failure.Unexpected).detail.clone() }
+}

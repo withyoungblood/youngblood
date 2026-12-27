@@ -1,0 +1,21 @@
+/// `youngblood console`: builds the app, and gives its console the person's own terminal. What an expression means is up
+/// to the app, in the library's `lib/console/`.
+namespace youngblood_cli
+
+/// The words that the app's own program gets.
+priv fn console_words(expression: Option<str>, sandbox: bool, json: bool) -> Vec<str> {
+    let words = ["console"]
+    if sandbox { words.push("--sandbox") }
+    if json { words.push("--json") }
+    if expression is .Some(text) { words.push(text.clone()) }
+    words
+}
+
+/// Building prints nothing on standard output, because a script or an assistant reads the answer from it.
+priv fn open_console(expression: Option<str>, sandbox: bool, json: bool) -> u8
+    needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Problem }
+{
+    let program = build_app(.Err)?
+    run_app(program, console_words(expression, sandbox, json))?
+}

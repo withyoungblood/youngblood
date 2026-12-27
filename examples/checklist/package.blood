@@ -1,0 +1,18 @@
+/// A to-do list for iPhone and Android, without Youngblood. Its only package besides Blood's `std` is `native_screens`.
+Package {
+    name: "checklist"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    caps: []
+    deps: [
+        Dep {
+            name: "native_screens"
+            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/screens" }
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["checklist_open", "checklist_use", "checklist_read", "checklist_close", "JNI_OnLoad", "checklist_load", "tzset", "localtime_r"]
+        // It is empty on other systems than Android.
+        common: Link { c_sources: ["android/bridge.c"], c_flags: ["-std=c23"] }
+    }
+}

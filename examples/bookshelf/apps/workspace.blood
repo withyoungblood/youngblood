@@ -1,0 +1,14 @@
+/// The iPhone, Mac and Android apps. They are apart from the server, so that it builds without their code.
+Workspace {
+    members: ["shared", "desktop", "android", "ios"]
+    toolchain: "0.0.23"
+    // What the packages behind Youngblood's may access. Blood refuses to build the apps without these lines.
+    grants: [
+        Grant { via: ["youngblood.client", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["youngblood.client", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["youngblood.client", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["youngblood.client", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["youngblood.desktop", "ui.app"], allow_ffi: true }
+        Grant { via: ["youngblood.android", "ui.android"], allow_ffi: true }
+    ]
+}

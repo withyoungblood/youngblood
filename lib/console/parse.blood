@@ -1,0 +1,356 @@
+/// Reads one line. Whether the table and its columns exist is checked later, by `run`.
+namespace youngblood.console
+
+priv const MOST_RECORDS: i64 = 1_000_000
+
+priv const SQL_VERBS: [str; 24] = [
+    "select", "with", "values", "insert", "update", "delete", "replace", "explain", "create", "drop", "alter", "pragma",
+    "begin", "commit", "end", "rollback", "savepoint", "release", "attach", "detach", "vacuum", "analyze", "reindex", "truncate",
+]
+
+pub fn parse(line: str) -> Request fails { Problem } {
+    let text = line.trim()
+    if text.starts_with("//") || text.starts_with("#") { return .Nothing }
+    if is_sql(text) { return .Sql { text } }
+    let tokens = Tokens { items: tokens_of(text)?, at: 0 }
+    let table = match tokens.next() {
+        .End => return .Nothing,
+        .Word(word) => word,
+        other => fail problem("a line cannot start with ${other.shown()}. Start with a table, such as books.count, or type help."),
+    }
+    if tokens.peek() is .End {
+        match table {
+            "help" => return .Help,
+            "exit" | "quit" => return .Exit,
+            "tables" => return .Tables,
+            _ => (),
+        }
+    }
+    parse_methods(mut tokens, table)?
+}
+
+/// A table can be called `values` or `delete`, so a dot after the word means that it isn't SQL.
+priv fn is_sql(text: str) -> bool {
+    let end = std.text.skip_bytes(text, 0, { b => is_word_byte(b) })
+    if end < text.len() && text.byte(end) == '.' { return false }
+    let word = std.text.ascii_lower_str(text[0..end].clone())
+    for verb in SQL_VERBS { if word == verb { return true } }
+    false
+}
+
+priv fn parse_methods(mut tokens: Tokens, table: str) -> Request fails { Problem } {
+    let filters: Vec<Filter> = []
+    let order: Vec<Order> = []
+    let limit: Option<i64> = .None
+    let offset: Option<i64> = .None
+    let last_part = table.clone()
+    let is_first = true
+    while tokens.takes(".") {
+        let method = match tokens.next() {
+            .Word(word) => word,
+            other => fail problem("expected a method after the dot, but found ${other.shown()}. $METHODS"),
+        }
+        match method {
+            "where" => {
+                tokens.open(table, method)?
+                while true {
+                    filters.push(tokens.filter()?)
+                    if !tokens.has_more()? { break }
+                }
+            }
+            "order" => {
+                tokens.open(table, method)?
+                while true {
+                    order.push(tokens.order()?)
+                    if !tokens.has_more()? { break }
+                }
+            }
+            "limit" => { limit = .Some(tokens.amount(table, method, 1, MOST_RECORDS)?) }
+            "offset" => { offset = .Some(tokens.amount(table, method, 0, std.i64.MAX)?) }
+            "all" => tokens.no_arguments(method)?,
+            "count" | "first" | "last" => {
+                tokens.no_arguments(method)?
+                if limit.is_some() || offset.is_some() { fail problem("$method cannot be used with limit or offset. Leave them out.") }
+                tokens.finish(method)?
+                if method == "count" { return .Count { table: table.clone(), filters } }
+                return .One { table: table.clone(), filters, order, last: method == "last" }
+            }
+            "columns" | "find" | "create" | "update" | "delete" => {
+                if !is_first { fail problem("$method must be directly after the table: ${example(table, method)}") }
+                let request = tokens.on_table(table, method)?
+                tokens.finish(method)?
+                return request
+            }
+            _ => fail problem("there is no method $method. $METHODS"),
+        }
+        is_first = false
+        last_part = method
+    }
+    tokens.finish(last_part)?
+    .List { table: table.clone(), filters, order, limit: limit ?? LIMIT, offset: offset ?? 0 }
+}
+
+priv const METHODS: str = "Use where, order, limit, offset, all, first, last, count, columns, find, create, update or delete."
+
+/// The right way to write a method, for messages.
+priv fn example(table: str, method: str) -> str {
+    let arguments = match method {
+        "where" => "(author: \"George Eliot\", rating >= 4)",
+        "order" => "(title, id: desc)",
+        "limit" => "(5)",
+        "offset" => "(10)",
+        "find" | "delete" => "(3)",
+        "create" => "(title: \"Middlemarch\")",
+        "update" => "(3, title: \"Emma\")",
+        _ => "",
+    }
+    "$table.$method$arguments"
+}
+
+priv struct Tokens { items: Vec<Token>, at: u64 }
+
+priv fn Tokens.peek(t: Tokens) -> Token { t.items.get_cloned(t.at) ?? .End }
+
+priv fn Tokens.next(mut t: Tokens) -> Token {
+    let token = t.peek()
+    if t.at < t.items.len() { t.at = t.at + 1 }
+    token
+}
+
+/// Steps over `mark` if it is next.
+priv fn Tokens.takes(mut t: Tokens, mark: str) -> bool {
+    let found = t.peek() is .Mark(m) && m == mark
+    if found { t.at = t.at + 1 }
+    found
+}
+
+priv fn Tokens.open(mut t: Tokens, table: str, method: str) fails { Problem } {
+    if !t.takes("(") { fail problem("$method needs parentheses: ${example(table, method)}") }
+    if t.peek() is .Mark(m) && m == ")" && method != "create" { fail problem("$method needs a value in its parentheses: ${example(table, method)}") }
+}
+
+/// Whether a comma follows. Otherwise the parentheses have to close.
+priv fn Tokens.has_more(mut t: Tokens) -> bool fails { Problem } {
+    if t.takes(",") { return true }
+    if t.takes(")") { return false }
+    fail problem("expected a comma or ), but found ${t.peek().shown()}. Put text in quotes.")
+}
+
+priv fn Tokens.close(mut t: Tokens, table: str, method: str) fails { Problem } {
+    if !t.takes(")") { fail problem("expected ), but found ${t.peek().shown()}. Use this form: ${example(table, method)}") }
+}
+
+priv fn Tokens.no_arguments(mut t: Tokens, method: str) fails { Problem } {
+    if t.takes("(") && !t.takes(")") {
+        fail problem("$method must have nothing in its parentheses. Use where() to filter records, and limit() to set how many.")
+    }
+}
+
+priv fn Tokens.finish(t: Tokens, after: str) fails { Problem } {
+    match t.peek() {
+        .End => (),
+        .Mark(m) if m == "." => fail problem("nothing can follow $after. Put it last."),
+        other => fail problem("${other.shown()} cannot follow $after. Type help for examples."),
+    }
+}
+
+priv fn Tokens.amount(mut t: Tokens, table: str, method: str, least: i64, most: i64) -> i64 fails { Problem } {
+    t.open(table, method)?
+    let amount = match t.next() {
+        .Number(n) => n,
+        other => fail problem("$method needs a whole number, not ${other.shown()}: ${example(table, method)}"),
+    }
+    if amount < least { fail problem("$method must be at least $least.") }
+    if amount > most { fail problem("$method must be at most $most.") }
+    t.close(table, method)?
+    amount
+}
+
+/// The methods that work on the table itself and not on a choice of its records.
+priv fn Tokens.on_table(mut t: Tokens, name: str, method: str) -> Request fails { Problem } {
+    let table = name.clone()
+    if method == "columns" {
+        t.no_arguments(method)?
+        return .Columns { table }
+    }
+    t.open(name, method)?
+    if method == "create" { return .Create { table, values: if t.takes(")") { [] } else { t.values()? } } }
+    let id = match t.next() {
+        .Number(n) => n,
+        .Word(column) if method == "find" => fail problem("find needs an id, such as $table.find(3). To find records by $column, use $table.where($column: ...)"),
+        other => fail problem("$method needs an id first, not ${other.shown()}: ${example(name, method)}"),
+    }
+    if method == "update" {
+        if !t.takes(",") { fail problem("update needs an id, then the new values: ${example(name, method)}") }
+        return .Update { table, id, values: t.values()? }
+    }
+    t.close(name, method)?
+    if method == "find" { .Find { table, id } } else { .Delete { table, id } }
+}
+
+/// `title: "Emma", is_read: true)`, with the closing parenthesis.
+priv fn Tokens.values(mut t: Tokens) -> Vec<(str, Value)> fails { Problem } {
+    let values: Vec<(str, Value)> = []
+    while true {
+        let column = t.column()?
+        if !t.takes(":") { fail problem("expected : after $column, but found ${t.peek().shown()}. Use this form: $column: \"text\"") }
+        for earlier in values { if earlier.0 == column { fail problem("$column is there twice.") } }
+        values.push((column, t.value()?))
+        if !t.has_more()? { break }
+    }
+    values
+}
+
+priv fn Tokens.column(mut t: Tokens) -> str fails { Problem } {
+    match t.next() {
+        .Word(word) => word,
+        other => fail problem("expected the name of a column, but found ${other.shown()}."),
+    }
+}
+
+priv fn Tokens.value(mut t: Tokens) -> Value fails { Problem } {
+    match t.next() {
+        .Number(n) => .Number(n),
+        .Text(text) => .Text(text.clone()),
+        .Word(word) if word == "null" => .Null,
+        .Word(word) if word == "true" => .Flag(true),
+        .Word(word) if word == "false" => .Flag(false),
+        other => fail problem("${other.shown()} is not a value. Use a whole number, true, false, null, or text in quotes."),
+    }
+}
+
+priv fn Tokens.filter(mut t: Tokens) -> Filter fails { Problem } {
+    let column = t.column()?
+    let mark = match t.next() {
+        .Mark(m) => m,
+        other => fail problem("expected an operator after $column, but found ${other.shown()}. $TESTS"),
+    }
+    let how = match mark {
+        ":" | "=" | "==" => Match.Is,
+        "!=" => Match.IsNot,
+        "<" => Match.Less,
+        "<=" => Match.AtMost,
+        ">" => Match.More,
+        ">=" => Match.AtLeast,
+        "~" => Match.Contains,
+        _ => fail problem("expected an operator after $column, but found $mark. $TESTS"),
+    }
+    let value = t.value()?
+    match how {
+        .Is | .IsNot => (),
+        .Contains => if !(value is .Text(_)) { fail problem("~ needs text in quotes: $column ~ \"mid\"") },
+        .Less | .AtMost | .More | .AtLeast => if value is .Null | .Flag(_) {
+            fail problem("$mark needs a number or text. For true, false or null, use = or !=.")
+        },
+    }
+    Filter { column, how, value }
+}
+
+priv const TESTS: str = "Use : = != < <= > >= or ~"
+
+priv fn Tokens.order(mut t: Tokens) -> Order fails { Problem } {
+    let column = t.column()?
+    if !t.takes(":") { return Order { column } }
+    match t.next() {
+        .Word(word) if word == "asc" => Order { column },
+        .Word(word) if word == "desc" => Order { column, descending: true },
+        other => fail problem("expected asc or desc after $column:, but found ${other.shown()}."),
+    }
+}
+
+@derive(Eq)
+priv enum Token { Word(str), Number(i64), Text(str), Mark(str), End }
+
+/// How a message names it.
+priv fn Token.shown(t: Token) -> str {
+    match t {
+        .Word(word) => word.clone(),
+        .Number(n) => "$n",
+        .Text(text) => std.text.fmt_quoted(text),
+        .Mark(mark) => mark.clone(),
+        .End => "the end of the line",
+    }
+}
+
+/// Splits a line. A `;` at the very end is left out, because people are used to it from SQL.
+priv fn tokens_of(text: str) -> Vec<Token> fails { Problem } {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if std.text.is_ascii_space(b) {
+            at = at + 1
+        } else if b == '"' || b == '\'' {
+            tokens.push(.Text(quoted(text, mut at)?))
+        } else if std.text.is_ascii_digit(b) || b == '-' {
+            tokens.push(.Number(whole_number(text, mut at)?))
+        } else if is_word_byte(b) {
+            let end = std.text.skip_bytes(text, at, { c => is_word_byte(c) })
+            tokens.push(.Word(text[at..end].clone()))
+            at = end
+        } else if b == ';' && at + 1 == text.len() {
+            break
+        } else {
+            let mark = mark_at(text, at)?
+            at = at + mark.len()
+            tokens.push(.Mark(mark))
+        }
+    }
+    tokens
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn mark_at(text: str, at: u64) -> str fails { Problem } {
+    // The longer ones come first, so that <= isn't read as <.
+    for mark in ["==", "!=", "<=", ">=", "=", "<", ">", "~", ":", ",", ".", "(", ")"] {
+        if std.text.matches_at(text, at, mark) { return mark.clone() }
+    }
+    let end = at + std.text.decode_char(text, at).len
+    fail problem("${text[at..end]} means nothing here. Put text in plain quotes, such as \"Emma\".")
+}
+
+/// Reads a whole number at `at` and moves past it.
+priv fn whole_number(text: str, mut at: u64) -> i64 fails { Problem } {
+    let start = at
+    at = std.text.skip_bytes(text, at + 1, { b => is_word_byte(b) })
+    if at + 1 < text.len() && text.byte(at) == '.' && std.text.is_ascii_digit(text.byte(at + 1)) {
+        at = std.text.skip_bytes(text, at + 1, { b => is_word_byte(b) })
+        fail problem("${text[start..at]} has decimals. Use a whole number, or use SQL.")
+    }
+    let digits = text[start..at]
+    try { std.num.parse_i64(digits)? } catch {
+        std.Overflow { .. } => fail problem("$digits is too large."),
+        std.Malformed { .. } => fail problem("$digits is not a whole number. Put text and dates in quotes."),
+    }
+}
+
+/// Reads the text in quotes at `at` and moves past the closing quote.
+priv fn quoted(text: str, mut at: u64) -> str fails { Problem } {
+    let quote = text.byte(at)
+    let out = std.bytes.Bytes.new()
+    at = at + 1
+    while at < text.len() {
+        let b = text.byte(at)
+        at = at + 1
+        if b == quote { return out.to_str() ?? "" } // whole characters were copied, so it is always valid
+        if b != '\\' {
+            out.push_byte(b)
+            continue
+        }
+        if at == text.len() { break }
+        match text.byte(at) {
+            'n' => out.push_byte('\n'),
+            't' => out.push_byte('\t'),
+            '"' => out.push_byte('"'),
+            '\'' => out.push_byte('\''),
+            '\\' => out.push_byte('\\'),
+            _ => {
+                let end = at + std.text.decode_char(text, at).len
+                fail problem("\\${text[at..end]} means nothing in quotes. Use \\\" \\' \\n \\t, or \\\\ for a backslash.")
+            }
+        }
+        at = at + 1
+    }
+    fail problem("the text in quotes never ends. At the end, add ${if quote == '"' { "\"" } else { "'" }}")
+}

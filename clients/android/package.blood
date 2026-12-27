@@ -1,0 +1,25 @@
+/// The Android part of an app that uses `youngblood.client`: Blood's view in an activity, requests with the
+/// certificates that Android trusts, an encrypted session, and Android's own keyboard and time picker.
+///
+/// New apps use compose/ instead, where Jetpack Compose shows the screens. Apps from before that still have Blood's view.
+///
+/// An app's own android/ folder has the functions that Android calls, because a fetched package can't export any.
+Package {
+    name: "youngblood.android"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "youngblood.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["youngblood_load", "youngblood_server", "youngblood_send", "youngblood_live_follow", "youngblood_live_deliver"
+            "youngblood_vault_get", "youngblood_vault_set", "youngblood_vault_delete", "youngblood_time_zone", "youngblood_time_pick"
+            "youngblood_test_last_job", "youngblood_test_picks", "youngblood_test_follows", "youngblood_test_last_news"]
+        // The app links Android's own libraries.
+        common: Link { c_sources: ["host/bridge.c", "host/stand_ins.c"], c_flags: ["-std=c23"] }
+    }
+}

@@ -1,0 +1,20 @@
+namespace kitchen_sink.people
+
+test "only the person who added a person can change it" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()) } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        let person = create_person(ada, PersonInput { name: "  Ada Lovelace " })?
+        assert person.name == "Ada Lovelace"
+        assert list_people(grace)?.is_empty() != ANYONE_CAN_READ
+
+        let refused = try { delete_person(grace, person.id)?; false } catch {
+            youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
+            _ => ?,
+        }
+        assert refused
+        assert list_people(ada)?.len() == 1
+    }
+}

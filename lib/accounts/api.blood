@@ -1,0 +1,124 @@
+/// The JSON for signing up and in from other apps, and for the signed-in user.
+namespace youngblood.accounts
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct Me {
+    pub id: i64,
+    @youngblood.api.Schema(example: "Ada Lovelace")
+    pub name: str,
+    @youngblood.api.Schema(example: "ada@example.com")
+    pub email: str,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewSession {
+    @youngblood.api.Schema(example: "ada@example.com")
+    pub email: str,
+    @youngblood.api.Schema(example: "correct horse battery")
+    pub password: str,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewUser {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Ada Lovelace")
+    pub name: str,
+    @youngblood.api.Schema(example: "ada@example.com")
+    pub email: str,
+    @youngblood.api.Schema(min_length: 12, example: "correct horse battery")
+    pub password: str,
+}
+
+/// What an app needs to know before anyone has signed in.
+@derive(std.Json, youngblood.api.Schema)
+pub struct About {
+    /// Tells this app's server from another one at the same address.
+    @youngblood.api.Schema(example: "bookshelf")
+    pub id: str,
+    @youngblood.api.Schema(example: "Bookshelf")
+    pub name: str,
+    pub about: str,
+    /// Whether people sign in. If not, everyone who can reach the app can use all of it, without a token.
+    pub has_accounts: bool,
+    /// The resources that people can read without signing in, by their paths. It only matters in an app with accounts.
+    pub visitors_can_read: Vec<str>,
+    /// Whether people can create their own accounts.
+    pub open_sign_up: bool,
+    @youngblood.api.Schema(example: "12")
+    pub min_password_chars: i64,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct Session {
+    /// Send this as `Authorization: Bearer TOKEN`. It works for 30 days. Store it like a password.
+    @youngblood.api.Schema(example: "a-long-random-token")
+    pub token: str,
+    pub user: Me,
+}
+
+priv fn me_json(user: youngblood.User) -> Me {
+    Me { id: user.id, name: user.name.clone(), email: user.email.clone() }
+}
+
+pub fn answer_about(info: youngblood.AppInfo, visitors_can_read: Vec<str>, open_sign_up: bool) -> http.Response {
+    http.Response.json(200, About {
+        id: info.id.clone(), name: info.name.clone(), about: info.about.clone(), has_accounts: info.has_accounts, visitors_can_read: visitors_can_read.clone(), open_sign_up,
+        min_password_chars: MIN_PASSWORD_CHARS.to_i64(),
+    })
+}
+
+/// Creates an account and signs it in, unless sign-up is closed. `client` is the address that the request came from,
+/// or empty when that isn't known.
+pub fn answer_sign_up(input: NewUser, client: str, open_sign_up: bool) -> http.Response
+    needs { Auth, sql.Db }
+    fails { AuthUnavailable, sql.Error }
+{
+    if !open_sign_up { return youngblood.api.problem(403, "Sign-up is closed. Ask whoever runs this app for an account.") }
+    try {
+        youngblood.limits.count_request(.SignUp, client)?
+        let token = Auth.sign_up(input.email, input.name, input.password)?
+        match Auth.current_user(token.value)? {
+            .Some(user) => http.Response.json(201, Session { token: token.value.clone(), user: me_json(user) }),
+            .None => youngblood.api.signed_out("The account was created. Sign in to use it."),
+        }
+    } catch {
+        youngblood.limits.TooManyRequests { retry_seconds } => {
+            youngblood.api.problem(429, youngblood.limits.TooManyRequests { retry_seconds }.message()).with_header("Retry-After", "$retry_seconds")
+        }
+        UserError.EmailTaken => youngblood.api.problem(409, UserError.EmailTaken.message()),
+        UserError.InvalidEmail => youngblood.api.problem(422, UserError.InvalidEmail.message()),
+        UserError.InvalidName => youngblood.api.problem(422, UserError.InvalidName.message()),
+        PasswordError.TooShort => youngblood.api.problem(422, PasswordError.TooShort.message()),
+        PasswordError.TooLong => youngblood.api.problem(422, PasswordError.TooLong.message()),
+        _ => ?,
+    }
+}
+
+pub fn answer_me(viewer: youngblood.User) -> http.Response { http.Response.json(200, me_json(viewer)) }
+
+/// `client` is the address that the request came from, or empty when that isn't known.
+pub fn answer_sign_in(input: NewSession, client: str) -> http.Response
+    needs { Auth }
+    fails { AuthUnavailable, sql.Error }
+{
+    try {
+        if Auth.sign_in(input.email, input.password, client)? is .Some(token) {
+            if Auth.current_user(token.value)? is .Some(user) {
+                return http.Response.json(201, Session { token: token.value.clone(), user: me_json(user) })
+            }
+        }
+        youngblood.api.signed_out("That email and password don't match an account.")
+    } catch {
+        AccountDisabled { .. } => youngblood.api.problem(403, "This account is disabled."),
+        youngblood.limits.TooManyAttempts { retry_seconds } => {
+            youngblood.api.problem(429, youngblood.limits.TooManyAttempts { retry_seconds }.message()).with_header("Retry-After", "$retry_seconds")
+        }
+        _ => ?,
+    }
+}
+
+pub fn answer_sign_out(token: str) -> http.Response needs { Auth } fails { sql.Error } {
+    Auth.sign_out(token)?
+    http.Response.no_content()
+}

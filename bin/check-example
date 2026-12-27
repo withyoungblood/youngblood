@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Generates the apps in examples/ with the tool and library in this folder, and runs their tests.
+# It also updates Bookshelf to a newer library. It fails if an app differs from its folder in examples/.
+# Use --update to replace the folders instead. What is written by hand in the kitchen sink is kept.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+if [ $# -gt 0 ] && [ "$1" != --update ]; then echo "usage: bin/check-example [--update]" >&2; exit 2; fi
+mode=${1:-}
+
+commit() { git -C "$1" add -A; git -C "$1" -c user.name=check -c user.email=check@example.com -c commit.gpgsign=false commit -qm "$2"; }
+
+# Compares the app in this folder with its folder in examples/, without what isn't generated, and with the address
+# that apps normally get the library from.
+compare() {
+  local name=$1 library=$2 address file
+  rm -rf .git .blood package.lock apps/.blood apps/package.lock
+  address=$(sed -n 's/^pub const LIBRARY: str = "\(.*\)#.*"$/\1/p' "$root/cli/new.blood")
+  for file in package.blood apps/*/package.blood; do
+    sed -i.bak "s|file://$library|$address|" "$file"
+    rm "$file.bak"
+  done
+  if [ "$mode" = --update ]; then
+    rm -rf "$root/examples/$name"
+    cp -r . "$root/examples/$name"
+    echo "examples/$name/ is up to date."
+  elif ! diff -r "$root/examples/$name" .; then
+    echo "error: examples/$name/ differs from what the tool writes. Run bin/check-example --update" >&2
+    return 1
+  fi
+}
+
+bookshelf() {
+  "$work/youngblood" new bookshelf --library "file://$work/library#main"
+  cd bookshelf
+  "$work/youngblood" generate scaffold book title:text author:text:optional
+  "$work/youngblood" generate scaffold loan borrower:text returned:flag book:reference
+  "$work/youngblood" generate job send_reminder
+  if "$work/youngblood" generate scaffold photo image:file; then echo "error: a file was allowed without accounts" >&2; exit 1; fi
+  blood test
+
+  # A new app has every framework migration, and `update` adds one that a newer library brings.
+  "$work/youngblood" update | grep "up to date"
+  cp -r . "$work/updated"
+  printf '\npub const MIGRATION_999: str = "CREATE INDEX from_update ON users(name)"\n' >> "$work/library/lib/migration.blood"
+  commit "$work/library" newer
+  (
+    cd "$work/updated"
+    "$work/youngblood" update --dry-run
+    cmp app.blood "$work/bookshelf/app.blood"
+    cmp package.lock "$work/bookshelf/package.lock"
+    cmp apps/package.lock "$work/bookshelf/apps/package.lock"
+    "$work/youngblood" update
+    grep -Eq 'version: [0-9]+, name: "youngblood_999", up: youngblood.MIGRATION_999' app.blood
+    ! cmp -s apps/package.lock "$work/bookshelf/apps/package.lock"
+    # Older apps have their resources in the root. New ones can refer to those, and the old ones can be moved.
+    mv features/books features/loans .
+    if "$work/youngblood" generate scaffold book title:text; then echo "error: a second books was written" >&2; exit 1; fi
+    "$work/youngblood" generate scaffold review text:text book:reference | tee review.log
+    # Bookshelf has no accounts, so they are added here. Books have no owner, and a person's records can refer to them.
+    "$work/youngblood" generate authentication --dry-run
+    grep -q "has_accounts: false" app.blood
+    "$work/youngblood" generate authentication | grep "These stay shared"
+    if "$work/youngblood" generate authentication; then echo "error: accounts were added twice" >&2; exit 1; fi
+    "$work/youngblood" generate scaffold note title:text book:reference
+    grep -q "owner_id" features/notes/notes.blood
+    sed -i.bak 's/ANYONE_CAN_READ: bool = false/ANYONE_CAN_READ: bool = true/' features/notes/notes.blood
+    rm features/notes/notes.blood.bak
+    blood test
+    git add -A
+    eval "$(grep '^ *mkdir -p features && git mv ' review.log)"
+    [ -f features/books/books.blood ]
+    [ -f features/loans/loans.blood ]
+    blood test
+  )
+  compare bookshelf "$work/library"
+}
+
+# Puts TEXT on a line above the one line in FILE that contains MARK, with the same indentation.
+add_above() {
+  local file=$1 mark=$2 text=$3
+  if [ "$(grep -cF -- "$mark" "$file")" != 1 ]; then
+    echo "error: $file should have one line with: $mark. Correct kitchen_sink in bin/check-example" >&2
+    return 1
+  fi
+  MARK=$mark TEXT=$text awk '
+    index($0, ENVIRON["MARK"]) { match($0, /^ */); print substr($0, 1, RLENGTH) ENVIRON["TEXT"] }
+    { print }' "$file" > "$file.new"
+  mv "$file.new" "$file"
+}
+
+# An app with every field type, and with code of its own.
+kitchen_sink() {
+  "$work/youngblood" new kitchen_sink --library "file://$work/library2#main"
+  cd kitchen_sink
+  "$work/youngblood" generate authentication
+  "$work/youngblood" generate scaffold category name:text
+  "$work/youngblood" generate scaffold person name:text email:text:optional --plural people
+  "$work/youngblood" generate scaffold item title:text subtitle:text:optional description:longtext notes:longtext:optional \
+    quantity:number rating:number:optional featured:flag starts:time ends:time:optional \
+    category:reference person:reference:optional
+  "$work/youngblood" generate scaffold reading value:number taken:time item:reference # has no text to be named by
+  "$work/youngblood" generate scaffold photo title:text image:file document:file:optional item:reference:optional
+  "$work/youngblood" generate scaffold article title:text body:longtext picture:file:optional
+  "$work/youngblood" generate job add_readings
+  "$work/youngblood" generate job unfeature_ended
+
+  # From here on, what a developer does by hand.
+  local own
+  for own in features/overview .features/overview.yaml background TESTING.md; do
+    rm -rf "$own"
+    cp -r "$root/examples/kitchen_sink/$own" "$own"
+  done
+  # The README opens with how to run the example, up to MARK. After it comes what every app's README says.
+  local mark="## What every app's README says"
+  if ! grep -qxF "$mark" "$root/examples/kitchen_sink/README.md" || ! grep -q "^## Native apps$" README.md; then
+    echo "error: a heading in the README has changed. Correct kitchen_sink in bin/check-example" >&2
+    return 1
+  fi
+  {
+    awk -v mark="$mark" '{ print } $0 == mark { exit }' "$root/examples/kitchen_sink/README.md"
+    printf '\nThis is for an app of your own. In this example, use the commands above.\n\n'
+    sed -n '/^## Native apps$/,$p' README.md | sed 's/^## /### /'
+  } > README.new
+  mv README.new README.md
+  add_above app.blood "// youngblood:resources" 'kitchen_sink.overview.resource(mut parts)?,'
+  add_above app.blood "// youngblood:show" '"overview" => kitchen_sink.overview.show(action, req, viewer)?,'
+  add_above app.blood "// youngblood:answer" '"overview" => kitchen_sink.overview.answer(action, req, viewer)?,'
+  add_above app.blood "// youngblood:call_tool" '"overview" => kitchen_sink.overview.call_tool(call, viewer)?,'
+  add_above features/items/items.blood "if item.category_id is .Some(id) {" \
+    'if (item.rating ?? 1) < 1 || (item.rating ?? 1) > 5 { fail youngblood.invalid("Rating must be from 1 to 5.") }'
+  add_above features/items/items.blood "if item.category_id is .Some(id) {" \
+    'if (item.ends_at ?? std.i64.MAX) < (item.starts_at ?? 0) { fail youngblood.invalid("An item can'"'"'t end before it starts.") }'
+  # The one line that lets visitors read a resource.
+  sed -i.bak 's/ANYONE_CAN_READ: bool = false/ANYONE_CAN_READ: bool = true/' features/articles/articles.blood
+  rm features/articles/articles.blood.bak
+  grep -q "ANYONE_CAN_READ: bool = true" features/articles/articles.blood
+  sed -i.bak 's/Job { name: "unfeature_ended" }/Job { name: "unfeature_ended", every_seconds: 3_600 }/' app.blood
+  grep -q "every_seconds: 3_600" app.blood
+  # A view of its own on an item's page, in SwiftUI and in Jetpack Compose. The Mac app shows only the fields.
+  add_above apps/shared/items.blood "fields: [" \
+    'views: [youngblood.client.NativeView { name: "stars", label: "Stars", columns: ["rating"] }],'
+  sed -i.bak 's|\[:\] // such as ||' apps/ios/App/Views.swift # which registers its example
+  rm apps/ios/App/Views.swift.bak
+  grep -q '^ *\["stars"' apps/ios/App/Views.swift
+  cat > apps/ios/App/Stars.swift <<'SWIFT'
+import SwiftUI
+
+struct Stars: View {
+    let rating: Int
+
+    var body: some View { Label("\(rating) of 5", systemImage: "star.fill") }
+}
+SWIFT
+  local kotlin=apps/android/app/src/main/java/com/example/kitchen_sink
+  sed -i.bak 's|// "stars"|"stars"|' "$kotlin/MainActivity.kt"
+  rm "$kotlin/MainActivity.kt.bak"
+  grep -q '^ *"stars"' "$kotlin/MainActivity.kt"
+  { printf 'package com.example.kitchen_sink\n\n'; sed -n '/^import androidx/,/^```$/p' README.md | sed '$d'; } > "$kotlin/Stars.kt"
+  grep -q "fun Stars" "$kotlin/Stars.kt"
+  "$work/youngblood" generate migration index_items_by_start
+  sed -i.bak 's/"write the SQL here"/"CREATE INDEX items_by_start ON items(owner_id, starts_at)"/' app.blood
+  rm app.blood.bak
+  grep -q "CREATE INDEX items_by_start" app.blood
+  blood test
+  compare kitchen_sink "$work/library2"
+}
+
+(cd "$root" && blood build youngblood_cli.main -o "$work/youngblood")
+
+# Apps get the library from a Git repository, so this puts the current code in one. Bookshelf's is changed later.
+# Without the setting, Blood refuses a package from a file:// address that has a neighbour from there.
+export BLOOD_PKG_ALLOW_LOCAL=1
+for library in library library2; do
+  mkdir "$work/$library"
+  (cd "$root" && git ls-files -z --cached --others --exclude-standard lib databases cli clients workspace.blood | tar -c --null -T -) | tar -x -C "$work/$library"
+  git -C "$work/$library" init -q -b main
+  commit "$work/$library" library
+done
+
+# Both at once, and then what each one printed.
+cd "$work"
+failed=0
+(set -e; bookshelf) > bookshelf.log 2>&1 & first=$!
+(set -e; kitchen_sink) > kitchen_sink.log 2>&1 & second=$!
+wait $first || { failed=1; echo "error: Bookshelf failed. See its output below" >&2; }
+wait $second || { failed=1; echo "error: the kitchen sink failed. See its output below" >&2; }
+cat bookshelf.log kitchen_sink.log
+exit $failed

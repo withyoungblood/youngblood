@@ -1,0 +1,50 @@
+namespace youngblood.client
+
+const KEYCHAIN_SERVER: str = "https://shop.example"
+
+priv fn ada() -> Session {
+    Session { token: "abc", user: User { id: 1, name: "Ada", email: "ada@example.com" } }
+}
+
+test "a session can be read again until it is erased, and only for its own server" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        provide { SavedSession.Keychain("shop", KEYCHAIN_SERVER) } {
+            assert SavedSession.read() is .None && SavedSession.erase()
+            assert SavedSession.write(ada())
+            assert SavedSession.read() is .Some(session) && session.token == "abc" && session.user.name == "Ada"
+        }
+        provide { SavedSession.Keychain("shop", "https://other.example") } { assert SavedSession.read() is .None }
+        provide { SavedSession.Keychain("shop", KEYCHAIN_SERVER) } {
+            assert SavedSession.erase()
+            assert SavedSession.read() is .None
+        }
+    }
+}
+
+test "a Keychain that refuses is not an error, but a session it keeps is reported" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, SavedSession.Keychain("shop", KEYCHAIN_SERVER) } {
+        assert SavedSession.write(ada())
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert !SavedSession.write(ada())
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert SavedSession.read() is .None
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert !SavedSession.erase()
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.Unsupported))
+        assert SavedSession.erase()
+        let _ = try ui.desktop.CredentialHost.set(service_name("shop"), KEYCHAIN_SERVER, "{}")
+        assert SavedSession.read() is .None
+    }
+}
+
+test "the real Keychain keeps a session on macOS, and other systems keep nothing" {
+    provide { std.sys.Host, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, SavedSession.Keychain("shop", "shop.test") } {
+        assert SavedSession.erase()
+        assert SavedSession.write(ada()) == (std.os.target() is .MacOs)
+        if std.os.target() is .MacOs {
+            assert SavedSession.read() is .Some(session) && session.token == "abc"
+        }
+        assert SavedSession.erase()
+        assert SavedSession.read() is .None
+    }
+}

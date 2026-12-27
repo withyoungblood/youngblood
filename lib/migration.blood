@@ -1,0 +1,148 @@
+/// The framework's own tables. An app places this in its one ordered list of migrations.
+///
+/// Never edit a migration once an app may have run it, because Blood stores a checksum of each. Add another.
+namespace youngblood
+
+/// An empty `client` in `sign_in_failures` counts an account's failures from anywhere, and an empty `email`
+/// counts one address across accounts. See `limits/sign_in.blood`.
+pub const MIGRATION_1: str = """
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE credentials (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    password_hash TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX sessions_by_user ON sessions(user_id);
+CREATE INDEX sessions_by_expiry ON sessions(expires_at);
+CREATE TABLE access_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    last_used_at INTEGER
+);
+CREATE INDEX access_tokens_by_user ON access_tokens(user_id);
+CREATE TABLE sign_in_failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site TEXT NOT NULL CHECK (site IN ('app', 'admin')),
+    email TEXT NOT NULL,
+    client TEXT NOT NULL,
+    failures INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    UNIQUE (site, email, client)
+);
+CREATE INDEX sign_in_failures_by_expiry ON sign_in_failures(expires_at);
+CREATE TABLE admin_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    admin_id INTEGER NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX admin_sessions_by_admin ON admin_sessions(admin_id);
+CREATE TABLE admin_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER REFERENCES admin_users(id) ON DELETE RESTRICT,
+    action TEXT NOT NULL CHECK (action IN ('created', 'edited', 'deleted')),
+    resource TEXT NOT NULL,
+    record_id INTEGER NOT NULL,
+    record TEXT NOT NULL,
+    fields TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+)
+"""
+
+/// Nothing uses these tables any more. Early apps could have teams, and dropping the tables would delete what is in them.
+pub const MIGRATION_2: str = """
+CREATE TABLE teams (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE team_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'member', 'viewer')),
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    UNIQUE (team_id, user_id)
+);
+CREATE INDEX team_members_by_user ON team_members(user_id)
+"""
+
+/// One row for each person who can read a record that changed. See `live/changes.blood`. The numbers have to keep
+/// rising after old rows are deleted, and there is no foreign key, because deleting a user changes their records.
+pub const MIGRATION_3: str = """
+CREATE TABLE record_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    resource TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+)
+"""
+
+/// Files that people upload. See `files/files.blood`.
+///
+/// It has no trigger, because Blood's SQLite can't rename or drop a column in any table while there is one.
+pub const MIGRATION_4: str = """
+CREATE TABLE files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    storage_key TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX files_by_owner ON files(owner_id)
+"""
+
+/// Background jobs. `args` is JSON. A row disappears when its job succeeds.
+pub const MIGRATION_5: str = """
+CREATE TABLE background_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    args TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting', 'running', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    is_scheduled INTEGER NOT NULL DEFAULT 0 CHECK (is_scheduled IN (0, 1)),
+    run_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    running_until INTEGER,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX background_jobs_by_state ON background_jobs(state, run_at);
+CREATE TABLE job_schedules (
+    name TEXT PRIMARY KEY,
+    every_seconds INTEGER NOT NULL,
+    next_at INTEGER NOT NULL
+)
+"""
+
+/// The link that was last sent to a user for choosing a new password. See `accounts/password_reset.blood`.
+pub const MIGRATION_6: str = """
+CREATE TABLE password_resets (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    expires_at INTEGER NOT NULL
+)
+"""

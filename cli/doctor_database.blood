@@ -1,0 +1,143 @@
+/// The part of `youngblood doctor` about the app's database.
+///
+/// It finds and opens the database with the code that the app uses, so the two can't disagree. It never creates the
+/// database, and no text has the address in it, because that can have a password.
+namespace youngblood_cli
+
+priv const DATABASE_SECONDS: u64 = 5
+
+/// Where a server is, without the password.
+priv struct ServerPlace { host: str, port: u16, user: str, name: str }
+
+priv fn check_database() -> Vec<Finding>
+    needs {
+        Screen, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks,
+    }
+{
+    let kind = app_database()
+    let app = quoted_after(std.sys.Fs.read_text("package.blood") ?? "", "name:") ?? return [bad(true, "package.blood has no name.", "")]
+    let kind_of_app = match kind { .Sqlite => youngblood.Database.Sqlite, .Postgres => youngblood.Database.Postgres, .Mysql => youngblood.Database.Mysql }
+    try {
+        let found = youngblood.find_database(app, kind_of_app)?
+        [if kind == .Sqlite { check_file(found.address) } else { check_server(kind, found) }]
+    } catch { youngblood.BadSettings { message } => [bad(true, if message.starts_with("config/") { message } else { capitalize(message) }, "")] }
+}
+
+/// SQLite also writes files next to the database, so it needs the folder too.
+priv fn check_file(file: str) -> Finding needs { Screen, std.sys.Process, std.sys.Stdio } {
+    let folder = std.path.parent(file) ?? "."
+    if folder.is_empty() { folder = "." }
+    if !passes("-d", folder) { return bad(true, "The folder of the SQLite file $file does not exist.", "mkdir -p ${quoted(folder)}") }
+    if !passes("-w", folder) || !passes("-x", folder) { return bad(true, "You cannot write in the folder of the SQLite file $file.", "chmod u+wx ${quoted(folder)}") }
+    if !passes("-e", file) { return good("SQLite. The app creates $file when it starts.") }
+    if !passes("-f", file) { return bad(true, "$file is not a file, so SQLite cannot use it.", "") }
+    if !passes("-r", file) || !passes("-w", file) { return bad(true, "You cannot read and write the SQLite file $file.", "chmod u+rw ${quoted(file)}") }
+    good("SQLite, in $file")
+}
+
+/// The system answers this, because only it knows about owners, groups and disks that nobody can write to.
+priv fn passes(question: str, path: str) -> bool needs { Screen, std.sys.Process, std.sys.Stdio } { quick_answer("test", [question.clone(), path.clone()]).is_some() }
+
+priv fn check_server(kind: Database, found: youngblood.FoundDatabase) -> Finding
+    needs {
+        Screen, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        std.sys.TlsRoots, std.tasks.Tasks,
+    }
+{
+    let setting = if found.setting.is_empty() { youngblood.DATABASE_FILE.clone() } else { found.setting.clone() }
+    let place = server_of(kind, found.address)
+    let answer = try { with_timeout(std.time.seconds(DATABASE_SECONDS.to_i64())) { problem_at(kind, found.address) } }
+    let error = match answer { .Ok(.None) => return good(match place {
+        .Some(at) => "${kind.label()}, with the database ${at.name} at ${at.host}:${at.port}", .None => kind.label(),
+    }), .Ok(.Some(e)) => e, .Err(_) => sql.Error.Timeout }
+    let is_there = match place { .Some(at) => error == .Connection && accepts(at), .None => false }
+    server_finding(kind, place, setting, error, is_there, is_mac())
+}
+
+/// Why the app can't use the database, or `.None` if it can.
+priv fn problem_at(kind: Database, address: str) -> Option<sql.Error>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    try {
+        if kind == .Mysql { provide { youngblood.mysql.Open(address) } { let _ = sql"SELECT 1".exec()? } } else {
+            provide { youngblood.postgres.Open(address) } { let _ = sql"SELECT 1".exec()? }
+        }
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// Whether anything answers there. After a failed login, that tells a wrong password from a server that isn't running.
+priv fn accepts(at: ServerPlace) -> bool needs { std.sys.Dns, std.sys.Net } {
+    let found = std.sys.Dns.resolve(at.host) catch { _ => return false }
+    let addresses = std.sys.SocketAddr.from_dns(found, at.port) catch { _ => return false }
+    for address in addresses {
+        let connected = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 1, nsec: 0 }))
+        if move connected is .Ok(socket) { std.sys.Net.close_quiet(move socket); return true }
+    }
+    false
+}
+
+/// `.None` if the address isn't valid. An @ after the server means that the password has a character such as / in it, and then
+/// what looks like a port or a name can be a part of the password.
+pub fn server_of(kind: Database, address: str) -> Option<ServerPlace> {
+    let parts = std.url.parse_view(address) catch { _ => return .None }
+    if parts.path.contains("@") || (parts.query ?? "").contains("@") || parts.fragment.is_some() { return .None }
+    let user = decoded("${parts.userinfo}".split(":")[0]) ?? return .None
+    let name = decoded("${parts.path}".replace("/", "")) ?? return .None
+    let host = "${parts.host}".replace("[", "").replace("]", "")
+    if user.is_empty() || host.is_empty() { return .None }
+    .Some(ServerPlace { host, port: parts.port ?? if kind == .Mysql { 3306 } else { 5432 }, name: if name.is_empty() { user.clone() } else { name }, user })
+}
+
+priv fn decoded(part: str) -> Option<str> {
+    let text = ""
+    std.enc.push_percent_decode(mut text, part) catch { _ => return .None }
+    .Some(text)
+}
+
+/// `setting` is what names the database, and `is_there` says that something answers at its port.
+pub fn server_finding(kind: Database, place: Option<ServerPlace>, setting: str, error: sql.Error, is_there: bool, on_mac: bool) -> Finding {
+    let label = kind.label()
+    let .Some(at) = place else {
+        return bad(true, "The address of the database is not valid. Change $setting. Special characters in a password need percent-encoding, such as %40 for @.", "")
+    }
+    let is_local = ["localhost", "127.0.0.1", "::1"].any({ h => h == at.host })
+    let where_it_is = "${at.host}:${at.port}"
+    match error {
+        .Usage => bad(true, "The address of the database is not valid. Change $setting.", ""),
+        .NotFound => bad(true, "$label at $where_it_is has no database ${at.name}.", create_at(kind, at, is_local)),
+        .Connection if is_there => {
+            let or_tls = if is_local { "" } else { " The server must also have TLS 1.3 and a certificate that this computer trusts." }
+            bad(true, "$label at $where_it_is refuses the user ${at.user}. Correct the user name or the password. The setting is $setting.$or_tls", "")
+        }
+        .Connection | .Timeout => {
+            let service = if kind == .Mysql { "mysql" } else { "postgresql" }
+            let start = if !is_local { "" } else if on_mac { "brew services start $service" } else { "sudo systemctl start $service" }
+            bad(true, "$label does not answer at $where_it_is.${if is_local { "" } else { " Check the host and the port. The setting is $setting." }}", start)
+        }
+        .Internal if kind == .Mysql => bad(true, "Youngblood cannot use the server at $where_it_is. It must be MySQL, because MariaDB is not supported.", ""),
+        e => bad(true, "$label at $where_it_is has a problem: $e.", ""),
+    }
+}
+
+/// create_command, with the server and the user if they aren't the usual ones.
+priv fn create_at(kind: Database, at: ServerPlace, is_local: bool) -> str {
+    let name = quoted(at.name)
+    if kind == .Mysql {
+        if is_local && at.port == 3306 { return create_command(kind, name) }
+        return "mysqladmin -h ${quoted(at.host)} -P ${at.port} -u ${quoted(at.user)} -p create $name"
+    }
+    if is_local && at.port == 5432 { return create_command(kind, name) }
+    "createdb -h ${quoted(at.host)} -p ${at.port} -U ${quoted(at.user)} $name"
+}
+
+/// For a shell. A usual name stays as it is.
+priv fn quoted(word: str) -> str {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        let is_plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || (c == '-' && i > 0)
+        if !is_plain { return "'${word.replace("'", "'\\''")}'" }
+    }
+    word.clone()
+}

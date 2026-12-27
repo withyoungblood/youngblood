@@ -1,0 +1,106 @@
+/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace kitchen_sink.people
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct PersonJson {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the person since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+    @youngblood.api.Schema(example: "Ada Lovelace")
+    pub name: str,
+    @youngblood.api.Schema(example: "Some email")
+    pub email: str,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct PersonList { pub people: Vec<PersonJson> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewPerson {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Ada Lovelace")
+    pub name: str,
+    @youngblood.api.Schema(max_length: 200, example: "Some email")
+    pub email: str = "",
+}
+
+/// Leave a field out to keep its current value.
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct PersonUpdate {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Ada Lovelace")
+    pub name: Option<str>,
+    @youngblood.api.Schema(max_length: 200, example: "Some email")
+    pub email: Option<str>,
+    /// What it was when you read the person. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/people", summary: "List people",
+            answer: youngblood.api.shape<PersonList>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/people", summary: "Create a person",
+            body: youngblood.api.shape<NewPerson>(mut parts),
+            status: 201, answer: youngblood.api.shape<PersonJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/people/{id}", summary: "Get a person",
+            answer: youngblood.api.shape<PersonJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/people/{id}", summary: "Update a person",
+            body: youngblood.api.shape<PersonUpdate>(mut parts),
+            answer: youngblood.api.shape<PersonJson>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/people/{id}", summary: "Delete a person",
+            detail: "Records that need this person are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, person_list(list_people(viewer)?)),
+        "create" => {
+            let sent = youngblood.api.body<NewPerson>(req)?
+            let input = PersonInput { name: sent.name, email: sent.email }
+            http.Response.json(201, person_json(create_person(viewer, input)?))
+        }
+        "get" => http.Response.json(200, person_json(get_person(viewer, youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<PersonUpdate>(req)?
+            let old = get_person(viewer, youngblood.web.path_id(req)?)?
+            http.Response.json(200, person_json(update_person(viewer, old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_person(viewer, youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what a person already has for the fields that were left out.
+priv fn merged(move old: Person, move sent: PersonUpdate) -> PersonInput {
+    PersonInput { name: sent.name ?? old.name, email: sent.email ?? old.email }
+}
+
+priv fn person_list(people: Vec<Person>) -> PersonList {
+    PersonList { people: [person_json(p) for p in people] }
+}
+
+priv fn person_json(p: Person) -> PersonJson {
+    PersonJson { id: p.id, updated_at: p.updated_at, name: p.name.clone(), email: p.email.clone() }
+}

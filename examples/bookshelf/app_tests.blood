@@ -1,0 +1,7 @@
+namespace bookshelf
+
+test "every table is in the admin, or hidden from it on purpose" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: migrations()), Bookshelf } {
+        assert youngblood.unlisted_tables()?.is_empty()
+    }
+}

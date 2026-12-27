@@ -1,0 +1,119 @@
+/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace kitchen_sink.categories
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/categories" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/categories" },
+        youngblood.web.Page { action: "show", method: .Get, path: "/categories/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/categories/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/categories/{id}" },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/categories/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked who is signed in and where a form came from.
+pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, viewer, list_categories(viewer)?, CategoryInput { name: "" }, ""),
+        "create" => {
+            let input = read_form(req)
+            try {
+                let _ = create_category(viewer, input)?
+                .Redirect { path: "/categories" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, viewer, list_categories(viewer)?, input, message),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let category = get_category(viewer, youngblood.web.path_id(req)?)?
+            show_page(category, is_owner(viewer, category.id)?)
+        }
+        "edit" => {
+            let category = get_category(viewer, youngblood.web.path_id(req)?)?
+            require_owner(viewer, category.id)?
+            let input = CategoryInput { name: category.name }
+            edit_page(viewer, 200, category.id, .Some(category.updated_at), input, "")?
+        }
+        "update" => {
+            let id = get_category(viewer, youngblood.web.path_id(req)?)?.id
+            require_owner(viewer, id)?
+            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)
+            try {
+                let _ = update_category(viewer, id, seen, input)?
+                .Redirect { path: "/categories" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(viewer, 422, id, seen, input, message)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_category(viewer, youngblood.web.path_id(req)?)?
+            .Redirect { path: "/categories" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> CategoryInput {
+    CategoryInput { name: youngblood.web.field(req, "name") }
+}
+
+priv fn list_page(status: u16, viewer: youngblood.User, categories: Vec<Category>, input: CategoryInput, message: str) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/categories/${c.id}">${c.name}</a></li>
+        """ for c in categories])
+    let add = if viewer.is_visitor() { html"" } else {
+        html"""
+            <h2>Add a category</h2>
+            ${form("/categories", .None, input, message)}
+            """
+    }
+    .Page { status, title: "Categories", content: html"""
+        <h1>Categories</h1>
+        <ul class="rows" data-live>$rows</ul>
+        $add
+        """ }
+}
+
+priv fn show_page(c: Category, can_change: bool) -> youngblood.web.Answer {
+    let edit = if !can_change { html"" } else {
+        html"""
+            <p><a class="button" href="/categories/${c.id}/edit">Edit</a></p>
+            """
+    }
+    .Page { status: 200, title: "Category", content: html"""
+        <h1 data-live>${c.name}</h1>
+        $edit
+        """ }
+}
+
+priv fn edit_page(viewer: youngblood.User, status: u16, id: i64, seen: Option<i64>, input: CategoryInput, message: str) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(viewer, "categories", id, "/categories/$id/delete")?
+    .Page { status, title: "Edit category", content: html"""
+        <h1>Edit category</h1>
+        ${form("/categories/$id", seen, input, message)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: CategoryInput, message: str) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path">
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <label>Name<input name="name" value="${input.name}" maxlength="$MAX_CHARS" required></label>
+            <button>Save</button>
+        </form>
+        """
+}

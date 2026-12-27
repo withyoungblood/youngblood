@@ -1,0 +1,66 @@
+/// The app's own files, from a real folder, because links are part of it.
+namespace youngblood.web
+
+test "files in public are served where the app has nothing, and nothing outside it is" {
+    provide {
+        std.sys.Host, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+        http.SseHub.Memory(http.SseHubConfig {}), youngblood.live.Streams.Memory(0),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        let temp = std.r#test.TempDir.with_prefix("yb-public")?
+        let root = temp.path()
+        defer temp.close() ?? ()
+        std.sys.Fs.make_dir_all("$root/public/game/.git")?
+        for (name, text) in [
+            ("game.js", "let a = 1"), ("game/a b.png", "png"), ("game/a.wasm", "wasm"), ("game/a.glb", "glb"), ("game/a.data", "?"), ("game/.git/config", "secret"), (".env", "secret"), ("sign-in", "secret"), ("notes", "secret"),
+        ] { std.sys.write_text("$root/public/$name", text)? }
+        std.sys.write_text("$root/outside.txt", "secret")?
+        for (target, name) in [("$root/outside.txt", "link.txt"), (root.clone(), "up"), ("game.js", "inside.js")] {
+            let link = std.sys.command("ln")
+            link.args = ["-s", target.clone(), "$root/public/$name"]
+            let _ = std.sys.Process.run(link)?
+        }
+        provide {
+            youngblood.files.Storage.Disk("$root/files"), youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()),
+            http.Exchange.FromAppGated, WithStreams(site.clone(), plan.clone()), WithPublicFiles("$root/public", site.clone(), plan.clone()),
+        } {
+            let server = http.TestServer.new()?
+            let first = server.get("/game.js?v=2")
+            assert first.status == 200 && first.body_text()? == "let a = 1"
+            assert first.header("content-type") == .Some("text/javascript; charset=utf-8")
+            assert first.header("cache-control") == .Some("no-cache") && first.header("x-content-type-options") == .Some("nosniff")
+            assert (first.header("content-security-policy") ?? "").contains("'wasm-unsafe-eval'") // the app has a page with runs_wasm
+            let tag: str = "${first.header("etag") ?? ""}"
+            let again = server.call(http.TestReq.get("/game.js").header("If-None-Match", tag))
+            assert again.status == 304 && again.body_text()?.is_empty() && again.header("cache-control") == .Some("no-cache")
+            std.sys.write_text("$root/public/game.js", "let a = 22")?
+            assert server.call(http.TestReq.get("/game.js").header("If-None-Match", tag)).body_text()? == "let a = 22"
+
+            assert server.get("/game/a%20b.png").header("content-type") == .Some("image/png")
+            for (path, kind) in [("/game/a.wasm", "application/wasm"), ("/game/a.glb", "model/gltf-binary"), ("/game/a.data", "application/octet-stream")] {
+                assert server.get(path).header("content-type") == .Some(kind)
+            }
+            assert !(server.get("/game/a.wasm").header("content-security-policy") ?? "").contains("script-src")
+            assert server.get("/inside.js").status == 200
+            assert server.call(http.TestReq.new(.Head, "/game.js")).status == 200
+            assert server.call(http.TestReq.new(.Post, "/game.js")).status == 404
+
+            // Routes come first.
+            assert !server.get("/sign-in").body_text()?.contains("secret")
+            assert server.get("/notes").status == 303
+            assert server.get("/style.css").header("cache-control") == .Some("no-store")
+
+            for path in [
+                "/../outside.txt", "/%2e%2e/outside.txt", "/game/..%2f..%2foutside.txt", "/..%5coutside.txt", "/game%2fa.wasm", "//game.js", "/game//a.wasm", "/game.js/",
+                "/game.js%00", "/%2Fetc/passwd", "/.env", "/%2eenv", "/game/.git/config", "/game", "/game/", "/link.txt", "/up/outside.txt", "/nowhere.js", "/%zz",
+            ] {
+                let answer = server.get(path)
+                assert answer.status == 404 || answer.status == 400
+                assert !answer.body_text()?.contains("secret")
+            }
+        }
+    }
+}

@@ -1,0 +1,21 @@
+feature_name: mysql
+purpose: "Opens a MySQL database for an app. Blood has no client for MySQL, so this is one, with settings that are safe without anyone choosing them."
+
+entry_points:
+  - databases/mysql/mysql.blood
+  - databases/mysql/migration.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "App's main → youngblood.mysql.Open(settings.database) → connects once, so a wrong address stops the app → a pool of up to 10 connections as sql.Db"
+  sign_in: "Greeting → TLS for any other computer → caching_sha2_password or mysql_native_password → session settings, such as strict mode and UTC"
+  tests: "App's test → youngblood.mysql.Test(youngblood.test_database(.Mysql)?, migrations) → a database of its own on that server → dropped at the end"
+  error: "Open fails → youngblood.mysql.explain(url, error) says why, without the password"
+
+related_features:
+  - databases (the library's queries, which ask sql.Db.dialect() where the SQL differs, and youngblood.db.migrate)
+  - app_contract (prepare_for reads the address)
+
+notes: "MySQL 8.0.19 or newer, not MariaDB. Without TLS a password is only sent sealed with the server's RSA key, and only to this computer or with ssl-mode=DISABLED. Don't keep prepared statements: MySQL works out UNIX_TIMESTAMP() in a comparison when it prepares one, so sessions would never expire. MIGRATION_N has the same tables as lib/migration.blood, so add each new one to both. MySQL saves a transaction when a statement in it changes a table. Records that a foreign key deletes don't fire triggers, so live updates miss them. A person can't be deleted while a record points at their file without ON DELETE CASCADE or SET NULL. A test's server needs the right to create databases."

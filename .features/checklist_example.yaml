@@ -1,0 +1,24 @@
+feature_name: checklist_example
+purpose: "A to-do list for iPhone and Android without Youngblood, which shows that the package native_screens works for any Blood app."
+
+entry_points:
+  - examples/checklist/checklist.blood
+  - examples/checklist/exports.blood
+  - examples/checklist/ios/App/main.m
+  - examples/checklist/android/src/main/kotlin/checklist/MainActivity.kt
+  - examples/checklist/android/bridge.c
+  - bin/copy-checklist
+  - bin/test-checklist-iphone
+  - bin/test-checklist-android
+
+apps:
+  - clients
+
+user_flow:
+  primary: "ios/run or android/run → build-blood gets native_screens and compiles its Swift or Kotlin code and the app's Blood code → checklist_open → checklist_read gives the JSON of State.screens → the phone shows it → checklist_use with the key and value of what was used → State.on → checklist_read again"
+  error: "Saving without a title → a notice in the sheet; an error in the Blood code → the app closes, and the list is gone"
+
+related_features:
+  - native_clients (Youngblood's apps describe their screens with the same package)
+
+notes: "It depends on no package named youngblood.*, and the list is only in memory. The package comes from GitHub, as in an app of its own; bin/copy-checklist makes a copy that uses clients/screens from this checkout, for bin/check and the two bin/test-checklist scripts. The build scripts expect ios/Screens.swift, ios/Screens.h and android/nativescreens/Screens.kt in the package. Android has bridge.c because Kotlin can't call C, and JNI_OnLoad is in exports.blood because a Blood library exports only what is written in Blood."

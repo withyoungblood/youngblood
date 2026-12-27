@@ -1,0 +1,21 @@
+/// What loans add to the app: a menu entry, pages, JSON endpoints, MCP tools and an admin table.
+namespace bookshelf.loans
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "loans",
+        menu: .Some(("Loans", "/loans")),
+        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+        // Open pages and apps hear when loans change.
+        live: [youngblood.live.Watched { table: "loans", everyone: true }],
+        // The admin finds the other columns by itself.
+        admin: [youngblood.admin.Table {
+            table: "loans", singular: "loan", plural: "loans", title: "borrower",
+            fields: [
+                youngblood.admin.Field { column: "borrower", max_chars: MAX_CHARS },
+            ],
+        }],
+    }
+}

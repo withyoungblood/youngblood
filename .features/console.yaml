@@ -1,0 +1,28 @@
+feature_name: console
+purpose: "youngblood console: a prompt, or one line for a script or an assistant, that reads and changes an app's records."
+
+entry_points:
+  - cli/console.blood
+  - lib/console/console.blood
+  - lib/console/parse.blood
+  - lib/console/run.blood
+  - lib/console/guard.blood
+  - lib/console/print.blood
+  - lib/console/editor.blood
+  - lib/admin/operator.blood
+
+apps:
+  - cli
+  - library
+
+user_flow:
+  primary: "youngblood console → release build → build/APP console → editor reads a line → parse → run → print as text; SQL that is pasted in several lines runs as one statement, and lines that arrive while another runs are kept"
+  alt: "youngblood console 'EXPRESSION' --json → one answer as JSON on standard output, and everything else on standard error; --sandbox → every change is undone when the console closes"
+  error: "Line that can't be read or run → message, and nothing is changed; an app with an older library → unknown command console, until youngblood update; a request to stop the program at the prompt → the terminal gets its own mode back, and the console closes"
+
+related_features:
+  - command_line_tool (builds the app and passes the words on)
+  - admin (create, update and delete use its checks and admin_log, and its hidden columns stay hidden)
+  - app_contract (resources describe their tables; App.admin_clean checks values)
+
+notes: "It reaches everyone's records and bypasses who owns them. Checks in a resource's own model, such as check in books.blood, don't run. Changes made with SQL are not in admin_log. In --sandbox the first change holds SQLite's one write lock until the console closes. The words of the command are read in cli/command.blood."

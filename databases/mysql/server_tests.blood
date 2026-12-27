@@ -1,0 +1,234 @@
+/// Against a real server: `TEST_DATABASE_URL=mysql://user:password@127.0.0.1:3306/name blood test -k "a MySQL server"`.
+/// The user has to be allowed to create databases and users. Without that setting each test says that it does nothing.
+namespace youngblood.mysql
+
+priv fn has_server() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let is_set = (std.sys.Env.var(TEST_SERVER) ?? "").starts_with("mysql://")
+    if !is_set { std.sys.Stdio.eprintln("Skipped: set $TEST_SERVER to the mysql:// address of a server.") }
+    is_set
+}
+
+priv fn things() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "things", up: "CREATE TABLE things (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20) UNIQUE); -- a comment; and more" }]
+}
+
+priv fn row(statement: str, params: [sql.Val]) -> Vec<sql.Val> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, statement, params, 0)? else { fail sql.Error.Internal }
+    assert rows.items.len() == 1
+    rows.items[0].vals.clone()
+}
+
+priv fn number(statement: str) -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>(statement, [])? }
+
+test "a MySQL server gives the same values with and without parameters" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Test("", []) } {
+            sql.Db.exec_script("CREATE TABLE t (a TINYINT, b INT UNSIGNED, c BIGINT, d DOUBLE, e DECIMAL(10,2), f VARCHAR(20), g JSON, h DATE, i DATETIME(3), j TIME, k BLOB, l BIT(9), m FLOAT, n SMALLINT, o YEAR, p MEDIUMTEXT, q VARBINARY(9))")?
+            let _ = sql.exec("INSERT INTO t VALUES (-5, 4000000000, ?, ?, '12.50', ?, ?, '2026-12-27', '2026-12-27 09:05:00.120', '-26:00:01', ?, b'100000001', 1.5, -300, 2026, ?, ?)",
+                [sql.int(std.i64.MIN), sql.real(-0.25), sql.text("blod ö 'x' \\ 🩸"), sql.text("{\"a\": 1}"), sql.bytes([0, 255, 39]), sql.text(""), sql.bytes([])])?
+            let expected: Vec<sql.Val> = [
+                .Int(-5), .Int(4_000_000_000), .Int(std.i64.MIN), .Real(-0.25), .Text("12.50"), .Text("blod ö 'x' \\ 🩸"), .Text("{\"a\": 1}"), .Text("2026-12-27"),
+                .Text("2026-12-27 09:05:00.120"), .Text("-26:00:01"), .Bytes([0, 255, 39]), .Int(257), .Real(1.5), .Int(-300), .Int(2026), .Text(""), .Bytes([]),
+            ]
+            assert row("SELECT * FROM t", [])? == expected
+            assert row("SELECT * FROM t WHERE 1 = ?", [sql.bool(true)])? == expected
+            let _ = sql.exec("UPDATE t SET a=?, b=?, c=?, d=?, e=?, f=?, g=?, h=?, i=?, j=?, k=?, l=?, m=?, n=?, o=?, p=?, q=?", [sql.null() for _ in 0u64..17])?
+            assert row("SELECT * FROM t WHERE 1 = ?", [sql.int(1)])?.all({ v => v is .Null })
+            assert row("SELECT * FROM t", [])?.all({ v => v is .Null })
+            // Too large for an `Int`.
+            assert (try row("SELECT 18446744073709551615", [])) is .Err(.Decode)
+            assert (try row("SELECT CAST(18446744073709551615 AS UNSIGNED) WHERE 1 = ?", [sql.int(1)])) is .Err(.Decode)
+            assert number("SELECT 1")? == 1
+            let long = std.text.join(["0123456789abcdef" for _ in 0u64..1_100_000], "")
+            assert row("SELECT ?, 1", [sql.text(long)])?[0] == .Text(long)
+        }
+    }
+}
+
+test "a MySQL server says what is wrong" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Test("", things()) } {
+            sql.Db.exec_script("CREATE TABLE parts (thing_id BIGINT NOT NULL, FOREIGN KEY (thing_id) REFERENCES things(id)); CREATE TRIGGER t BEFORE INSERT ON things FOR EACH ROW BEGIN SET NEW.name = LOWER(NEW.name); SET NEW.name = CONCAT(NEW.name, '!'); END;")?
+            let _ = sql.exec("INSERT INTO things(name) VALUES (?)", [sql.text("Red")])?
+            assert row("SELECT name FROM things", [])? == [sql.text("red!")]
+            assert (try sql.exec("INSERT INTO things(name) VALUES ('red')", [])) is .Err(.UniqueViolation)
+            assert (try sql.exec("INSERT INTO parts VALUES (?)", [sql.int(9)])) is .Err(.ForeignKeyViolation)
+            assert (try sql.exec("INSERT INTO parts VALUES (?)", [sql.null()])) is .Err(.Constraint)
+            assert (try sql.exec("INSERT INTO things(name) VALUES (?)", [sql.text("much longer than twenty")])) is .Err(.Constraint)
+            assert (try sql.exec("SELEC 1", [])) is .Err(.Syntax { .. })
+            assert (try sql.exec("SELECT * FROM missing WHERE a = ?", [sql.int(1)])) is .Err(.NotFound)
+            assert (try sql.exec("SELECT ?, ?", [sql.int(1)])) is .Err(.Usage)
+            // One statement at a time, so that text can't add another.
+            assert (try sql.exec("DELETE FROM parts; DELETE FROM things", [])) is .Err(.Syntax { .. })
+            // It counts what matches, also what already was so. And `Returning` works without RETURNING.
+            assert sql.exec("UPDATE things SET name = name", [])? == 1
+            let .Rows { rows } = sql.Db.run(.Auto, .Returning, "DELETE FROM things", [], 0)? else { fail sql.Error.Internal }
+            assert rows.columns.is_empty() && rows.items.is_empty()
+            assert number("SELECT COUNT(*) FROM things")? == 0
+        }
+    }
+}
+
+test "a MySQL server keeps a transaction to itself, and undoes it" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Test("", things()) } {
+            let id = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(id) } {
+                let _ = sql.exec("INSERT INTO things(name) VALUES (?)", [sql.text("a")])?
+                assert number("SELECT LAST_INSERT_ID()")? == 1
+                // An error leaves the rest of it as it is, and a savepoint undoes a part.
+                assert (try sql.exec("INSERT INTO things(name) VALUES (?)", [sql.text("a")])) is .Err(.UniqueViolation)
+                let part = sql.Db.begin(.Deferred)?
+                let _ = sql.exec("INSERT INTO things(name) VALUES ('b')", [])?
+                sql.Db.rollback(part)?
+                assert number("SELECT COUNT(*) FROM things")? == 1
+            }
+            assert number("SELECT COUNT(*) FROM things")? == 0
+            sql.Db.commit(id)?
+            assert number("SELECT COUNT(*) FROM things")? == 1
+            for mode in [sql.TxMode.Deferred, .Immediate, .Exclusive] {
+                let undone = sql.Db.begin(mode)?
+                let _ = sql.Db.run_batch(.In(undone), [sql.BatchOp { kind: .Exec, sql: "DELETE FROM things", params: [] }, sql.BatchOp { kind: .Query, sql: "SELECT 1", params: [] }])?
+                sql.Db.rollback(undone)?
+                assert number("SELECT COUNT(*) FROM things")? == 1
+                assert (try sql.Db.commit(undone)) is .Err(.Transaction)
+            }
+            let reading = sql.Db.begin(.ReadOnly)?
+            assert (try sql.Db.run(.In(reading), .Exec, "DELETE FROM things", [], 0)) is .Err(.Transaction)
+            sql.Db.rollback(reading)?
+            // It isn't given to someone else while it is open.
+            assert (try sql.exec("START TRANSACTION", [])) is .Err(.Transaction)
+            assert (try sql.Db.exec_script("INSERT INTO things(name) VALUES ('c'); START TRANSACTION; INSERT INTO things(name) VALUES ('d')")) is .Err(.Transaction)
+            assert number("SELECT COUNT(*) FROM things")? == 2
+        }
+    }
+}
+
+test "a MySQL server undoes a whole transaction after a deadlock" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Test("", things()) } {
+            let server = std.sys.Env.var(TEST_SERVER) ?? ""
+            let name = sql.scalar<str>("SELECT DATABASE()", [])?
+            provide { Open("${server[..server.rfind("/") ?? 0]}/$name"), std.tasks.PoolTasks } {
+            sql.Db.exec_script("INSERT INTO things(name) VALUES ('a'), ('b'), ('c')")?
+            let one = sql.Db.begin(.Immediate)?
+            let two = sql.Db.begin(.Immediate)?
+            // The second has changed more, so the server picks the first.
+            let _ = sql.Db.run(.In(one), .Exec, "UPDATE things SET name = 'a1' WHERE id = 1", [], 0)?
+            let _ = sql.Db.run(.In(two), .Exec, "UPDATE things SET name = 'b2' WHERE id = 2", [], 0)?
+            let _ = sql.Db.run(.In(two), .Exec, "UPDATE things SET name = 'c2' WHERE id = 3", [], 0)?
+            scope {
+                let other = fork { sql.Db.run(.In(two), .Exec, "UPDATE things SET name = 'a2' WHERE id = 1", [], 0)? }
+                std.tasks.sleep(std.time.seconds(1)) ?? ()
+                assert (try sql.Db.run(.In(one), .Exec, "UPDATE things SET name = 'b1' WHERE id = 2", [], 0)) is .Err(.Busy)
+                assert std.tasks.Task.join(move other).is_ok()
+            }
+            assert (try sql.Db.run(.In(one), .Exec, "DELETE FROM things", [], 0)) is .Err(.Transaction)
+            assert (try sql.Db.commit(one)) is .Err(.Transaction)
+            sql.Db.rollback(one)?
+            sql.Db.commit(two)?
+            assert number("SELECT COUNT(*) FROM things WHERE name LIKE '_2'")? == 3
+            }
+        }
+    }
+}
+
+test "a slow query of a MySQL server doesn't hold up another task" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Open(std.sys.Env.var(TEST_SERVER) ?? ""), std.tasks.PoolTasks } {
+            let start = std.sys.Clock.now()
+            scope {
+                let slow = fork { number("SELECT SLEEP(2)")? }
+                std.tasks.sleep(std.time.millis(300)) ?? ()
+                let quick = number("SELECT 7") ?? 0
+                let took = std.sys.Clock.now() - start
+                assert std.tasks.Task.join(move slow) is .Ok(0)
+                assert quick == 7 && took < 1_500_000_000
+            }
+            assert std.sys.Clock.now() - start >= 2_000_000_000
+        }
+    }
+}
+
+test "a connection that a MySQL server ended is replaced" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Test("", things()) } {
+            // While it runs a statement, it says so.
+            assert (try sql.exec("KILL CONNECTION_ID()", [])).is_err()
+            assert number("SELECT 1")? == 1
+            // While it waits in the pool, nobody notices.
+            let first = number("SELECT CONNECTION_ID()")?
+            let id = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(id), .Query, "SELECT 1", [], 0)?
+            sql.Db.exec_script("KILL $first")?
+            assert (try sql.Db.run(.In(id), .Exec, "INSERT INTO things(name) VALUES ('a')", [], 0)) is .Err(.Connection)
+            assert (try sql.Db.commit(id)) is .Err(.Transaction)
+            assert number("SELECT COUNT(*) FROM things")? == 0
+        }
+    }
+}
+
+test "signing in to a MySQL server with either kind of password, and a wrong one" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Test("", []) } {
+            let to = parse_address(std.sys.Env.var(TEST_SERVER) ?? "")?
+            let user = "yb_${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+            let password = "p@ss/w%rd${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+            let written = "p%40ss%2Fw%25rd${password[9..]}"
+            defer sql.Db.exec_script("DROP USER IF EXISTS $user, ${user}_old") ?? ()
+            sql.Db.exec_script("CREATE USER $user IDENTIFIED WITH caching_sha2_password BY '$password'; CREATE USER ${user}_old IDENTIFIED WITH mysql_native_password BY '$password'; FLUSH PRIVILEGES")?
+            let place = "${to.host}:${to.port}"
+            assert (try who("mysql://$user:wrong@$place")) is .Err(.Connection)
+            // The first time the server needs the whole password, and then it remembers it.
+            assert (try who("mysql://$user:$written@$place")) is .Ok(name) && name.starts_with(user)
+            assert (try who("mysql://$user:$written@$place")) is .Ok(name) && name.starts_with(user)
+            assert (try who("mysql://${user}_old:$written@$place")) is .Ok(name) && name.starts_with(user)
+            assert (try who("mysql://$user:$written@$place/missing_database")) is .Err(.Connection)
+            assert (try who("mysql://$user:$written@$place?ssl-mode=REQUIRED")) is .Err(.Connection)
+        }
+    }
+}
+
+test "the time in a statement that runs again is the new one" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        provide { Test("", []) } {
+            sql.tx(|mut tx: sql.Tx| -> () {
+                for (now, is_over) in [(100i64, false), (200i64, true)] {
+                    sql.Db.run(.In(tx.id()), .Exec, "SET timestamp = $now", [], 0)?
+                    assert tx.scalar<bool>(sql"SELECT ${150i64} <= UNIX_TIMESTAMP()")? == is_over
+                }
+            })?
+        }
+    }
+}
+
+test "the library's own tables work in MySQL" {
+    provide { std.sys.Host } {
+        if !has_server() { return }
+        let ups = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6]
+        let all = [sql.Migration { version: i.to_i64() + 1, name: "youngblood_${i + 1}", up: ups[i].clone() } for i in 0..ups.len()]
+        provide { Test("", all.clone()) } {
+            assert youngblood.live.migrate(all)? == 0
+            assert youngblood.accounts.create_user("ada@example.com", "Ada")?.id == 1
+            let again: Option<youngblood.User> = try youngblood.accounts.create_user("ADA@example.com", "Ada")
+            assert again.is_none()
+            assert youngblood.accounts.find_active_user(1)?.is_some()
+            youngblood.live.watch([])?
+        }
+    }
+}
+
+priv fn who(url: str) -> str
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    provide { Open(url) } { sql.scalar<str>("SELECT CURRENT_USER()", [])? }
+}

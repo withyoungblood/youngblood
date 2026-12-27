@@ -1,0 +1,69 @@
+/// Times on the person's own clock.
+///
+/// Blood's drawing functions can't ask the system for anything, so the shell looks up the time zone once and hands it
+/// over as data. Without one, times are in UTC and say so.
+namespace youngblood.client
+
+pub struct Zone {
+    /// When the clocks change, oldest first. Empty means UTC.
+    pub changes: Vec<ZoneChange> = [],
+}
+
+/// From this moment on, local time is this many seconds ahead of UTC.
+@derive(Copy, Eq)
+pub struct ZoneChange { pub from_seconds: i64, pub offset: i64 }
+
+/// How far local time is ahead of UTC at this moment, in seconds. Before the first change, that one's offset counts.
+pub fn Zone.offset_at(zone: Zone, seconds: i64) -> i64 {
+    if zone.changes.is_empty() { return 0 }
+    let offset = zone.changes[0].offset
+    for c in zone.changes { if c.from_seconds <= seconds { offset = c.offset } }
+    offset
+}
+
+/// Such as `2026-03-01 14:05`.
+pub fn Zone.input_text(zone: Zone, seconds: i64) -> str {
+    let local = seconds + zone.offset_at(seconds)
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: local * 1_000_000_000 }, 0), "%Y-%m-%d %H:%M")
+}
+
+/// The same, with the time zone if that isn't the person's own.
+pub fn Zone.text(zone: Zone, seconds: i64) -> str {
+    "${zone.input_text(seconds)}${if zone.changes.is_empty() { " UTC" } else { "" }}"
+}
+
+/// Reads what `input_text` writes, or returns `.None` if it isn't a date and time that exists.
+pub fn Zone.parse(zone: Zone, text: str) -> Option<i64> {
+    let parts = text.trim().replace("T", " ").split(" ")
+    if parts.len() != 2 { return .None }
+    let date = numbers(parts[0], "-") ?? return .None
+    let clock = numbers(parts[1], ":") ?? return .None
+    if date.len() != 3 || clock.len() != 2 || date[0] < 1 || date[0] > 9999 || clock[0] > 23 || clock[1] > 59 { return .None }
+    let days = days_before(date[0], date[1], date[2]) ?? return .None
+    let local = days * 86_400 + clock[0] * 3600 + clock[1] * 60
+    // The offset depends on the moment, and the moment on the offset, so guess once and correct.
+    let guess = local - zone.offset_at(local)
+    .Some(local - zone.offset_at(guess))
+}
+
+priv fn numbers(text: str, separator: str) -> Option<Vec<i64>> {
+    let made: Vec<i64> = []
+    for part in text.split(separator) {
+        if part.is_empty() || part.len() > 4 { return .None }
+        for i in 0..part.len() { if part.byte(i) < 48 || part.byte(i) > 57 { return .None } }
+        made.push(std.num.parse_i64(part) ?? return .None)
+    }
+    .Some(made)
+}
+
+/// Days from 1970-01-01, or `.None` if the month doesn't have that day.
+priv fn days_before(year: i64, month: i64, day: i64) -> Option<i64> {
+    if month < 1 || month > 12 || day < 1 { return .None }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let lengths: Vec<i64> = [31, if is_leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if day > lengths[(month - 1).to_u64()] { return .None }
+    let before = year - 1
+    let days = before * 365 + before / 4 - before / 100 + before / 400 - 719_162
+    for m in 0..(month - 1).to_u64() { days += lengths[m] }
+    .Some(days + day - 1)
+}

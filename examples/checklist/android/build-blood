@@ -1,0 +1,16 @@
+#!/bin/bash
+# Builds the Blood code for Gradle, which runs this before it compiles the Kotlin code.
+#
+# Leaves jni/arm64-v8a/libchecklist.so in the given folder, and the Kotlin code of native_screens in kotlin/.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org"; exit 1; }
+[ $# = 1 ] || { echo "usage: build-blood OUTPUT-FOLDER" >&2; exit 2; }
+out="$1"
+cd "$(dirname "$0")/.."
+screens="$(./screens-folder)"
+rm -rf "$out/kotlin"
+mkdir -p "$out/kotlin" "$out/jni/arm64-v8a"
+cp -R "$screens"/android/* "$out/kotlin/"
+chmod -R u+w "$out/kotlin"
+blood build checklist --emit cdylib --release --target android-arm64 -o "$out/jni/arm64-v8a/libchecklist.so"

@@ -1,0 +1,150 @@
+/// The parts of MySQL's packets. See https://dev.mysql.com/doc/dev/mysql-server/latest/PAGE_PROTOCOL.html
+///
+/// Nothing here reads from a connection, and a packet that ends too early fails instead of reading past its end.
+namespace youngblood.mysql
+
+/// A packet of this length says that another one continues it.
+priv const PACKET_MAX: u64 = 0xff_ffff
+
+priv const LONG_PASSWORD: u32 = 0x1
+/// An UPDATE counts the rows that match, also those that already have the values.
+priv const FOUND_ROWS: u32 = 0x2
+priv const LONG_FLAG: u32 = 0x4
+priv const CONNECT_WITH_DB: u32 = 0x8
+priv const PROTOCOL_41: u32 = 0x200
+priv const SSL: u32 = 0x800
+priv const TRANSACTIONS: u32 = 0x2000
+priv const SECURE_CONNECTION: u32 = 0x8000
+priv const MULTI_RESULTS: u32 = 0x2_0000
+priv const PS_MULTI_RESULTS: u32 = 0x4_0000
+priv const PLUGIN_AUTH: u32 = 0x8_0000
+priv const PLUGIN_AUTH_LENENC: u32 = 0x20_0000
+priv const DEPRECATE_EOF: u32 = 0x100_0000
+priv const NEEDED: u32 = PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH
+/// `LOCAL INFILE` isn't here, with which a server could ask for a file, and neither are several statements in one query,
+/// which only `exec_script` turns on.
+priv const WANTED: u32 = NEEDED | LONG_PASSWORD | FOUND_ROWS | LONG_FLAG | TRANSACTIONS | MULTI_RESULTS | PS_MULTI_RESULTS | PLUGIN_AUTH_LENENC | DEPRECATE_EOF
+
+priv const IN_TRANSACTION: u16 = 0x1
+priv const AUTOCOMMIT: u16 = 0x2
+priv const MORE_RESULTS: u16 = 0x8
+
+/// The next `count` bytes of `packet`.
+priv fn take(packet: [u8], mut at: u64, count: u64) -> [u8] from { packet } fails { Failure } {
+    if count > packet.len() - at { fail garbled() }
+    let from = at
+    at += count
+    packet[from..from + count]
+}
+
+priv fn take_u8(packet: [u8], mut at: u64) -> u8 fails { Failure } { take(packet, mut at, 1)?[0] }
+
+priv fn take_u16(packet: [u8], mut at: u64) -> u16 fails { Failure } { std.bytes.load_u16_le(take(packet, mut at, 2)?, 0) }
+
+priv fn take_u32(packet: [u8], mut at: u64) -> u32 fails { Failure } { std.bytes.load_u32_le(take(packet, mut at, 4)?, 0) }
+
+priv fn take_u64(packet: [u8], mut at: u64) -> u64 fails { Failure } { std.bytes.load_u64_le(take(packet, mut at, 8)?, 0) }
+
+/// A number that takes 1, 3, 4 or 9 bytes.
+priv fn take_length(packet: [u8], mut at: u64) -> u64 fails { Failure } {
+    let first = take_u8(packet, mut at)?
+    match first {
+        0xfc => take_u16(packet, mut at)?.to_u64(),
+        0xfd => std.bytes.load_u24_le(take(packet, mut at, 3)?, 0).to_u64(),
+        0xfe => take_u64(packet, mut at)?,
+        0xfb | 0xff => fail garbled(),
+        _ => first.to_u64(),
+    }
+}
+
+/// Bytes with their length in front.
+priv fn take_counted(packet: [u8], mut at: u64) -> [u8] from { packet } fails { Failure } {
+    let count = take_length(packet, mut at)?
+    take(packet, mut at, count)?
+}
+
+/// Text that a zero byte ends.
+priv fn take_name(packet: [u8], mut at: u64) -> str fails { Failure } {
+    let end = std.bytes.find_byte(packet, at, packet.len(), 0)
+    let name = text_of(take(packet, mut at, end - at)?)?
+    if at < packet.len() { at += 1 }
+    name
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { Failure } {
+    std.bytes.to_str(bytes) catch { _ => fail Failure { error: .Decode, broken: false } }
+}
+
+priv fn push_length(mut out: std.bytes.Bytes, count: u64) {
+    if count < 0xfb { out.push_byte(count.to_u8()) }
+    else if count <= 0xffff { out.push_byte(0xfc); out.push_u16_le(count.to_u16()) }
+    else if count <= 0xff_ffff { out.push_byte(0xfd); out.push_u24_le(count.to_u32()) }
+    else { out.push_byte(0xfe); out.push_u64_le(count) }
+}
+
+priv fn push_counted(mut out: std.bytes.Bytes, bytes: [u8]) {
+    push_length(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+/// `payload` with the header that each packet has: 3 bytes of length and a number that counts up.
+priv fn push_packets(mut out: std.bytes.Bytes, payload: [u8], mut sequence: u8) {
+    let at: u64 = 0
+    loop {
+        let count = std.num.min<u64>(payload.len() - at, PACKET_MAX)
+        out.push_u24_le(count.to_u32())
+        out.push_byte(sequence)
+        sequence = sequence.wrapping_add(1)
+        out.push_bytes(payload[at..at + count])
+        at += count
+        if count < PACKET_MAX { return }
+    }
+}
+
+/// What the server says first.
+priv struct Greeting { capabilities: u32, nonce: Vec<u8>, plugin: str }
+
+priv fn parse_greeting(packet: [u8]) -> Greeting fails { Failure } {
+    let at: u64 = 0
+    if take_u8(packet, mut at)? != 10 { fail garbled() }
+    let _version = take_name(packet, mut at)?
+    let _connection = take_u32(packet, mut at)?
+    let nonce = std.bytes.Bytes.new()
+    nonce.push_bytes(take(packet, mut at, 8)?)
+    let _filler = take_u8(packet, mut at)?
+    let low = take_u16(packet, mut at)?
+    let _charset_and_status = take(packet, mut at, 3)?
+    let capabilities = low.to_u32() | (take_u16(packet, mut at)?.to_u32() << 16)
+    if capabilities & NEEDED != NEEDED { fail garbled() }
+    let nonce_length = take_u8(packet, mut at)?.to_u64()
+    let _reserved = take(packet, mut at, 10)?
+    let rest = take(packet, mut at, if nonce_length > 21 { nonce_length - 8 } else { 13 })?
+    nonce.push_bytes(rest[0..12])
+    Greeting { capabilities, nonce: std.bytes.Bytes.into_vec(move nonce), plugin: take_name(packet, mut at)? }
+}
+
+/// How a statement ended.
+@derive(Copy, Eq, Show)
+priv struct Done { changes: u64, status: u16 }
+
+/// The packet OK, also with the first byte that it has after rows.
+priv fn parse_done(packet: [u8]) -> Done fails { Failure } {
+    let at: u64 = 1
+    let changes = take_length(packet, mut at)?
+    let _last_id = take_length(packet, mut at)?
+    Done { changes, status: take_u16(packet, mut at)? }
+}
+
+/// The packet EOF, which servers send that don't have `DEPRECATE_EOF`.
+priv fn parse_eof(packet: [u8]) -> Done fails { Failure } {
+    let at: u64 = 3
+    Done { changes: 0, status: take_u16(packet, mut at)? }
+}
+
+/// Only the number, because the message can have values in it.
+priv fn parse_error(packet: [u8]) -> Failure {
+    if packet.len() < 3 { garbled() } else { server_failure(std.bytes.load_u16_le(packet, 1)) }
+}
+
+/// Whether `packet` comes after the last row. A row that starts with this byte is longer.
+priv fn ends_rows(packet: [u8]) -> bool { packet.len() > 0 && packet[0] == 0xfe && packet.len() < PACKET_MAX }

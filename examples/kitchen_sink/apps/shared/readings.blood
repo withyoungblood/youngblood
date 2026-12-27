@@ -1,0 +1,13 @@
+/// How the apps show readings. Every column here has to be in the JSON of `/api/v1/readings`.
+namespace kitchen_sink.client
+
+pub fn readings() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "readings", one: "reading", label: "Readings",
+        fields: [
+            youngblood.client.Field { column: "value", label: "Value", kind: .Number },
+            youngblood.client.Field { column: "taken_at", label: "Taken", kind: .Time },
+            youngblood.client.Field { column: "item_id", label: "Item", kind: .Reference { path: "items" } },
+        ],
+    }
+}

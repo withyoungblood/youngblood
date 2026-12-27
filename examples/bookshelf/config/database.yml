@@ -1,0 +1,12 @@
+# The SQLite file that the app keeps its records in. The app creates it. Uploaded files go in a folder next to it.
+#
+# The app uses development, unless you start it with BOOKSHELF_ENV=production.
+# If BOOKSHELF_DB is set, it comes before this file.
+
+development:
+  database: bookshelf.db
+
+production:
+  database: bookshelf_production.db
+
+# There is no section for tests. Each one gets an empty database in memory.

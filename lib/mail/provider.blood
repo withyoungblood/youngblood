@@ -1,0 +1,175 @@
+/// Hands a message to a mail server on another computer, such as a provider's. The connection is always encrypted, and
+/// the server's certificate has to fit its name. Nothing about the message or the account is sent before that.
+namespace youngblood.mail
+
+priv const TLS_FROM_THE_START: u16 = 465
+priv const TIME_LIMIT_SECONDS: u64 = 60
+priv const MAX_REPLY_LINES: u64 = 200
+
+priv fn send_to_provider(host: str, port: u16, account: Option<Account>, from: str, email: Email)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { Undelivered }
+{
+    let message = message_text(from, email)?
+    try {
+        with_timeout(std.time.seconds(TIME_LIMIT_SECONDS.to_i64())) { converse_with_provider(host, port, account, from, email.to, message)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail not_now("The mail server $host did not answer in time."),
+        std.sys.IoError { .. } => fail not_now("The connection to the mail server $host on port $port failed. Check the host and the port."),
+        Undelivered { reason, is_final } => fail Undelivered { reason, is_final },
+    }
+}
+
+/// A problem with the server or the settings, so the message can still be sent later.
+priv fn not_now(reason: str) -> Undelivered { Undelivered { reason: reason.clone(), is_final: false } }
+
+priv fn converse_with_provider(host: str, port: u16, account: Option<Account>, from: str, to: str, message: str)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, Undelivered }
+{
+    let until = std.sys.Clock.now() + TIME_LIMIT_SECONDS * 1_000_000_000
+    // Some providers refuse a client that calls itself localhost.
+    let hello = "EHLO ${from.split("@")[1]}"
+    let plain = if port == TLS_FROM_THE_START { dial(host, port)? } else { ask_for_tls(host, port, hello)? }
+    let socket = encrypt(move plain, host, until)?
+    defer socket.close_before(std.sys.Clock.now() + 1_000_000_000)
+    if port == TLS_FROM_THE_START { let _ = answer(mut socket, 220, until)? }
+    // What the server offered before the encryption doesn't count, because anyone could have changed it.
+    let offers = ask(mut socket, hello, 250, until)?
+    if account is .Some(a) { sign_in(mut socket, host, a, offers, until)? }
+    for (line, code) in [("MAIL FROM:<$from>", 250i64), ("RCPT TO:<$to>", 250), ("DATA", 354), ("$message\r\n.", 250)] {
+        let _ = ask(mut socket, line, code, until)?
+    }
+    // The server has the message now, so a problem from here on must not cause a second one.
+    say(mut socket, "QUIT", until) ?? ()
+}
+
+priv fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { std.sys.IoError, Undelivered } {
+    let found = std.sys.Dns.resolve(host) catch { _ => fail not_now("Cannot find the mail server $host. Check the host.") }
+    let addresses = std.sys.SocketAddr.from_dns(found, port) catch { _ => fail not_now("Cannot find the mail server $host. Check the host.") }
+    for address in addresses {
+        let connected = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 }))
+        if move connected is .Ok(fd) { return fd }
+    }
+    fail not_now("Cannot connect to the mail server $host on port $port. Check the host and the port.")
+}
+
+/// Connects without encryption and asks for it with STARTTLS. Fails if the server doesn't agree. Whatever arrived after
+/// the server's answer is dropped with `unread`, because someone in between could have added it.
+priv fn ask_for_tls(host: str, port: u16, hello: str) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { std.sys.IoError, Undelivered } {
+    let socket = dial(host, port)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    let unread = std.bytes.Bytes.new()
+    expect(socket, mut unread, 220)?
+    std.sys.Net.send(socket, std.bytes.of_str("$hello\r\n"))?
+    let offers: Vec<str> = []
+    while true {
+        let line = read_line(socket, mut unread)?
+        let is_last = check_line(line, 250)?
+        offers.push(line)
+        if is_last { break }
+        if offers.len() > MAX_REPLY_LINES { fail not_now("The answer of the mail server $host is too long.") }
+    }
+    if !offers.any({ line => offer(line) == "STARTTLS" }) {
+        fail not_now("The mail server $host does not offer encryption on port $port. Nothing was sent. Use a port with encryption, such as 587 or 465.")
+    }
+    std.sys.Net.send(socket, std.bytes.of_str("STARTTLS\r\n"))?
+    expect(socket, mut unread, 220)?
+    socket
+}
+
+/// Checks the certificate against the authorities that this computer trusts, and against the host.
+priv fn encrypt(move plain: std.os.Fd, host: str, until: u64) -> http.Socket
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, Undelivered }
+{
+    let handshake = start_handshake(move plain, host)?
+    try { http.Socket.handshake(move handshake, until)? } catch {
+        tls.Error.Cert { fault, .. } => fail not_now("The certificate of the mail server $host is not valid (${"$fault".replace("CertError.", "")}). Nothing was sent."),
+        tls.Error.Io { fault } => fail fault,
+        tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } =>
+            fail not_now("Cannot encrypt the connection to the mail server $host. Nothing was sent. Use a server with TLS 1.3."),
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+}
+
+priv fn start_handshake(move plain: std.os.Fd, host: str) -> tls.io.Handshake
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, Undelivered }
+{
+    errdefer std.sys.Net.close_quiet(move plain)
+    let server_name = tls.ServerName.parse(host) catch { _ => fail not_now("$host is not a host name.") }
+    let roots = tls.TrustStore.system() catch { _ => fail not_now("Cannot read the certificate authorities of this computer. Install ca-certificates.") }
+    let random = std.sys.Random.bytes(32) catch { _ => fail not_now("Cannot read random bytes.") }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    std.sys.Net.set_nonblocking(plain, true)?
+    tls.io.Handshake.client_manual(tls.ClientConfig { server_name, roots }, move plain, seed, std.sys.Clock.wall())
+}
+
+/// Never repeats what the server says here, because reasons are kept and an answer could hold what it was sent.
+priv fn sign_in(mut socket: http.Socket, host: str, account: Account, offers: Vec<str>, until: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, Undelivered }
+{
+    let password = account.password.text
+    let steps: Vec<(str, i64)> = if offers_sign_in(offers, "PLAIN") {
+        [("AUTH PLAIN ${base64("\0${account.user}\0$password")}", 235i64)]
+    } else if offers_sign_in(offers, "LOGIN") {
+        [("AUTH LOGIN", 334i64), (base64(account.user), 334), (base64(password), 235)]
+    } else {
+        fail not_now("The mail server $host does not offer to sign in with a password. Use a different server or port.")
+    }
+    for (line, code) in steps {
+        try { let _ = ask(mut socket, line, code, until)? } catch {
+            Undelivered { .. } => fail not_now("The mail server $host refused the user name or the password. Correct them in the settings."),
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        }
+    }
+}
+
+priv fn base64(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .Standard) }
+
+/// What one line of the answer to EHLO offers, in capitals: `250-starttls` offers `STARTTLS`.
+priv fn offer(line: str) -> str { if line.len() > 4 && line.is_char_boundary(4) { std.text.upper(line[4..line.len()].trim()) } else { "" } }
+
+priv fn offers_sign_in(offers: Vec<str>, method: str) -> bool {
+    offers.any({ line =>
+        let words = offer(line).split(" ")
+        words[0] == "AUTH" && words.any({ word => word == method })
+    })
+}
+
+priv fn say(mut socket: http.Socket, line: str, until: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Undelivered } {
+    socket.write_all(std.bytes.of_str("$line\r\n"), until) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        _ => fail not_now("The encrypted connection to the mail server broke."),
+    }
+}
+
+/// Sends a line and returns the lines of the answer, which has to have this code.
+priv fn ask(mut socket: http.Socket, line: str, code: i64, until: u64) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, Undelivered }
+{
+    say(mut socket, line, until)?
+    answer(mut socket, code, until)?
+}
+
+priv fn answer(mut socket: http.Socket, code: i64, until: u64) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, Undelivered }
+{
+    let lines: Vec<str> = []
+    while lines.len() < MAX_REPLY_LINES {
+        let read = socket.read_line_str(MAX_REPLY_BYTES, until) catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            _ => fail not_now("The mail server sent an answer that is not valid."),
+        }
+        let .Some(line) = read else { fail not_now("The mail server ended the conversation early.") }
+        let is_last = check_line(line, code)?
+        lines.push(line)
+        if is_last { return lines }
+    }
+    fail not_now("The answer of the mail server is too long.")
+}

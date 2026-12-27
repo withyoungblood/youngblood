@@ -1,0 +1,85 @@
+/// Uses the app as a phone does: with the keys that are in the JSON, and nothing else.
+namespace checklist
+
+/// Two hours ahead of UTC.
+layer Helsinki: Clock { fn offset(at: i64) -> i64 { let _ = at; 7200 } }
+
+priv fn State.add(mut s: State, title: str, due: str) needs { Clock } {
+    s.use("add", "")
+    s.use("title", title)
+    s.use("due", due)
+    s.use("save", "")
+}
+
+test "an item is added, opened, changed and deleted" {
+    provide { Helsinki } {
+        let s = State {}
+        assert s.screens().json().contains("Nothing to do.")
+        s.add("Milk", "1772373900")
+        assert s.screens().json().contains("Due 2026-03-01 16:05")
+
+        s.use("item-1", "")
+        let shown = s.screens()
+        assert shown.stack.len() == 2 && shown.stack[1].title == "Milk"
+        s.use("edit", "")
+        s.use("title", "Oat milk")
+        s.use("due", "")
+        s.use("done", "1")
+        assert s.screens().sheet is .Some(sheet) && sheet.has_changes
+        s.use("save", "")
+        let json = s.screens().json()
+        assert json.contains("Oat milk") && json.contains("No date") && json.contains("Yes")
+        assert s.items.len() == 1 && s.items[0].is_done
+
+        s.use("delete", "")
+        s.use("edit", "") // the question comes first
+        assert s.draft is .None
+        s.use("keep", "")
+        assert s.items.len() == 1
+        s.use("delete", "")
+        s.use("delete-it", "")
+        assert s.items.is_empty() && s.screens().stack.len() == 1
+    }
+}
+
+test "an item needs a title" {
+    provide { Helsinki } {
+        let s = State {}
+        s.add(" ", "")
+        assert s.screens().sheet is .Some(sheet) && sheet.notice == "Enter a title."
+        s.use("title", "Bread")
+        s.use("save", "")
+        assert s.draft is .None && s.items.len() == 1
+    }
+}
+
+test "Cancel and Back change nothing" {
+    provide { Helsinki } {
+        let s = State {}
+        s.add("Milk", "")
+        s.use("item-1", "")
+        s.use("edit", "")
+        s.use("title", "Bread")
+        s.use("back", "") // the sheet is over it
+        s.use("cancel", "")
+        assert s.items[0].title == "Milk" && s.screens().stack.len() == 2
+        s.use("back", "")
+        assert s.screens().stack.len() == 1
+        s.use("gone", "")
+        assert s.screens().stack.len() == 1
+    }
+}
+
+test "the exported functions carry the app" {
+    let app = open()
+    use(app, std.bytes.of_str("add"), [])
+    use(app, std.bytes.of_str("title"), std.bytes.of_str("Milk"))
+    use(app, std.bytes.of_str("due"), std.bytes.of_str("1772373900"))
+    use(app, std.bytes.of_str("save"), [])
+    let none: [u8; 0] = []
+    let json = std.Vec.filled<u8>(read(app, mut none), 0)
+    assert read(app, mut json) == json.len()
+    let text = std.text.from_utf8(json)?
+    assert text.contains("Milk") && text.contains("Due 2026-03-0")
+    assert close(app) && !close(app)
+}

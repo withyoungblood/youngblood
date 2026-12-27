@@ -1,0 +1,152 @@
+/// What the person asked for, read from the words they typed.
+namespace youngblood_cli
+
+/// Something that the person has to correct. Nothing has been changed unless the message says so.
+@derive(Eq, Show)
+pub struct Problem { pub message: str }
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+@derive(Eq, Show)
+pub enum Command {
+    /// About one command, or about all of them if `path` is empty. `is_asked` is false when something was missing.
+    Help { path: str, is_asked: bool },
+    Version,
+    New { name: str, library: str, database: Database, wasm: bool, dry_run: bool },
+    Scaffold { name: str, fields: Vec<str>, plural: str, dry_run: bool },
+    Migration { name: str, dry_run: bool },
+    Job { name: str, dry_run: bool },
+    Authentication { dry_run: bool },
+    Update { library: str, dry_run: bool },
+    Serve,
+    Doctor,
+    Deploy { is_sure: bool, dry_run: bool },
+    SetUpBackup,
+    /// `time` is empty for the newest copy.
+    RestoreBackup { time: str, dry_run: bool },
+    CreateAdmin { email: str },
+    /// Without an expression, the app asks for one line after another.
+    Console { expression: Option<str>, sandbox: bool, json: bool },
+    Whiteboard,
+    StopWhiteboard,
+    /// What `whiteboard` starts in the background. People don't type it.
+    WhiteboardServer { port: u16 },
+}
+
+pub fn parse(words: Vec<str>) -> Command fails { Problem } {
+    let plain: Vec<str> = []
+    let given: Map<str, str> = Map.new()
+    let wants_help = false
+    // The first option that is wrong. It waits, because --help matters more.
+    let wrong: Option<str> = .None
+    let at: u64 = 0
+    while at < words.len() {
+        let word = words[at].clone()
+        let value = ""
+        at += 1
+        if word == "--help" || word == "-h" { wants_help = true; continue }
+        if word == "--version" { return .Version }
+        if !word.starts_with("-") { plain.push(word); continue }
+        // `--plural=people` is the same as `--plural people`.
+        let equals: Option<u64> = try word.find("=")
+        if equals is .Some(end) { value = "${word[end + 1..word.len()]}"; word = "${word[0..end]}" }
+        for f in flags() { if f.short == word && !f.short.is_empty() { word = f.name.clone() } }
+        let takes_value = flags().any({ f => f.name == word && !f.value.is_empty() })
+        if equals.is_some() {
+            if !takes_value && flags().any({ f => f.name == word }) { fail problem("$word does not take a value. Delete =$value.") }
+            if value.is_empty() { wrong = .Some(word.clone()) }
+        } else if takes_value {
+            value = words.get_cloned(at) ?? ""
+            if value.is_empty() || value.starts_with("-") { wrong = .Some(word.clone()); value = "" } else { at += 1 }
+        }
+        given.insert(word, value)
+    }
+    if plain.get_cloned(0) == .Some("help") {
+        wants_help = true
+        plain = plain.slice(1, plain.len())
+    }
+    if plain.is_empty() {
+        if !wants_help { for name in given.keys_view() { fail problem("$name needs a command: youngblood COMMAND $name. To see the commands, run youngblood --help.") } }
+        return .Help { path: "", is_asked: true }
+    }
+    if plain[0] == "whiteboard-server" {
+        let port = std.num.parse_u64(plain.get_cloned(1) ?? "") ?? fail problem("use youngblood whiteboard.")
+        return .WhiteboardServer { port: port.to_u16() }
+    }
+    // Its name in Youngblood 0.1. Scripts and the READMEs of older apps still use it, but the help and the suggestions don't.
+    if plain[0] == "server" { plain[0] = "serve" }
+    let topic = topic_of(plain)?
+    let rest = plain.slice(topic.path.split(" ").len(), plain.len())
+    if wants_help || (is_group(topic) && given.is_empty()) { return .Help { path: topic.path.clone(), is_asked: true } }
+    for name in given.keys_view() { if !topic.flags.contains(name) { fail no_flag(name, topic) } }
+    if wrong is .Some(name) {
+        for f in flags() { if f.name == name { fail problem("$name needs a value.\n\n  $name ${f.value}  ${f.about}") } }
+    }
+    let required = [w.clone() for w in topic.takes.split(" ") if !w.is_empty() && !w.starts_with("[")]
+    if is_group(topic) || (rest.is_empty() && !required.is_empty()) { return .Help { path: topic.path.clone(), is_asked: false } }
+    if rest.len() < required.len() { fail problem("youngblood ${topic.path} needs ${required[rest.len()].replace("...", "")} after ${rest[rest.len() - 1]}.\n\n${what_to_type(topic)}") }
+    let most = if topic.takes.is_empty() { 0 } else { topic.takes.split(" ").len() }
+    if topic.path == "console" && rest.len() > 1 { fail problem("put quotes around the expression: youngblood console 'books.where(author: \"George Eliot\")'") }
+    if rest.len() > most && !topic.takes.contains("...") { fail problem("youngblood ${topic.path} does not take ${rest[most]}.\n\n${what_to_type(topic)}") }
+    command_from(topic, rest, given)?
+}
+
+/// `rest` has the number of words that `topic.takes` asks for, and `given` only the options that the command has.
+priv fn command_from(topic: Topic, rest: Vec<str>, given: Map<str, str>) -> Command fails { Problem } {
+    let dry_run = given.contains("--dry-run")
+    let library = given.lookup("--library") ?? ""
+    match topic.path {
+        "version" => .Version,
+        "serve" => .Serve,
+        "doctor" => .Doctor,
+        "deploy" => .Deploy { is_sure: given.contains("--yes"), dry_run },
+        "backup setup" => .SetUpBackup,
+        "backup restore" => .RestoreBackup { time: given.lookup("--at") ?? "", dry_run },
+        "whiteboard" => match rest.get_cloned(0) {
+            .None => .Whiteboard,
+            .Some("stop") => .StopWhiteboard,
+            .Some(other) => fail problem("youngblood whiteboard does not take $other.${did_you_mean(other, ["stop"])}\n\n${what_to_type(topic)}"),
+        },
+        "update" => .Update { library, dry_run },
+        "new" => .New { name: rest[0].clone(), library, database: Database.parse(given.lookup("--database") ?? "")?, wasm: given.contains("--wasm"), dry_run },
+        "create-admin" => .CreateAdmin { email: rest[0].clone() },
+        "console" => .Console { expression: rest.get_cloned(0), sandbox: given.contains("--sandbox"), json: given.contains("--json") },
+        "generate scaffold" => .Scaffold { name: rest[0].clone(), fields: rest.slice(1, rest.len()), plural: given.lookup("--plural") ?? "", dry_run },
+        "generate migration" => .Migration { name: rest[0].clone(), dry_run },
+        "generate job" => .Job { name: rest[0].clone(), dry_run },
+        "generate authentication" => .Authentication { dry_run },
+        _ => fail problem("youngblood ${topic.path} does not work. This is an error in Youngblood. Report it."),
+    }
+}
+
+/// The command that the words start with. For `generate` alone, that is `generate` itself.
+priv fn topic_of(words: Vec<str>) -> Topic fails { Problem } {
+    let found = find_topic("", words[0]) ?? fail no_command(words[0])
+    if !is_group(found) || words.len() == 1 { return found }
+    find_topic(found.path, words[1]) ?? fail problem(
+        "there is no ${if found.path == "generate" { "generator" } else { "command ${found.path}" }} ${words[1]}.${did_you_mean(words[1], names_in(found.path))}\n\n${group_title(found)}:\n${command_rows(found.path)}"
+    )
+}
+
+priv fn find_topic(group: str, word: str) -> Option<Topic> {
+    for t in topics_in(group) { if last_word(t.path) == word || (t.also == word && !word.is_empty()) { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn names_in(group: str) -> Vec<str> { [last_word(t.path) for t in topics_in(group)] }
+
+/// Someone can also type a generator without `generate`.
+priv fn no_command(word: str) -> Problem {
+    let hint = did_you_mean(word, names_in(""))
+    if hint.is_empty() {
+        if closest(word, names_in("generate")) is .Some(name) { hint = " Did you mean generate $name?" }
+    }
+    problem("there is no command $word.$hint\n\nCommands:\n${command_rows("")}")
+}
+
+priv fn no_flag(name: str, topic: Topic) -> Problem {
+    if topic.flags.is_empty() { return problem("youngblood ${topic.path} has no options. Delete $name.") }
+    problem("youngblood ${topic.path} has no option $name.${did_you_mean(name, topic.flags)}\n\nOptions:\n${flag_rows(topic)}")
+}
+
+priv fn what_to_type(topic: Topic) -> str { "${usage_of(topic)}\nExample: ${topic.examples[0]}\nHelp: youngblood ${topic.path} --help" }

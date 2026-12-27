@@ -1,0 +1,17 @@
+/// The iPhone part of an app that uses `youngblood.client`: Blood's view in a UIKit app, requests through
+/// NSURLSession, the session in the Keychain, and UIKit's own keyboards, text view and date picker.
+///
+/// An app's own apps/ios folder has the functions that UIKit calls, because a fetched package can't export any. Its
+/// build script copies `host/`, the UIKit side, out of this package for Xcode.
+Package {
+    name: "youngblood.ios"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "youngblood.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["youngblood_send", "youngblood_follow", "youngblood_hear", "youngblood_zone_changes"] }
+}

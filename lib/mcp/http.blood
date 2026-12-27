@@ -1,0 +1,143 @@
+/// MCP over Streamable HTTP, at `POST /mcp`. Every request stands alone, so the server keeps no sessions.
+///
+/// From 2026-07-28, requests describe themselves and need no handshake. Older clients send `initialize`
+/// first, and name the version it settled on in a header after that.
+/// https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+namespace youngblood.mcp
+
+priv const HEADER_MISMATCH: i64 = -32020
+priv const UNSUPPORTED_VERSION: i64 = -32022
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_REQUEST: i64 = -32600
+priv const INTERNAL_ERROR: i64 = -32603
+priv const VERSION_FIELD: str = "io.modelcontextprotocol/protocolVersion"
+/// Older clients that leave the header out get the oldest version that the `mcp` package supports.
+priv const VERSION_WITHOUT_HEADER: mcp.Version = .V2025_06_18
+
+/// Whether to read a large message. If not, `handle_http` refuses the request without one.
+pub fn accepts_body(req: http.Request, origins: Vec<str>, has_accounts: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if req.header("origin") is .Some(origin) && !origins.contains(origin) { return false }
+    !has_accounts || youngblood.accounts.find_access_token_user(req.bearer() ?? "")?.is_some()
+}
+
+/// The answer when the database fails before a message is handled. Nothing was done, so it can be sent again.
+pub fn database_failure() -> http.Response { refusal(503, INTERNAL_ERROR, DATABASE_FAILED) }
+
+/// Answers one message. `origins` lists the web pages that may send one; other clients send no `Origin`.
+pub fn handle_http(plan: youngblood.Plan, req: http.Request, origins: Vec<str>) -> http.Response
+    needs { youngblood.App, sql.Db, std.sys.Stdio }
+{
+    if req.header("origin") is .Some(origin) && !origins.contains(origin) {
+        return refusal(403, INVALID_REQUEST, "Requests from this origin are not allowed")
+    }
+    let found = try { caller(plan, req.bearer() ?? "")? } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: database: $e")
+            return database_failure()
+        }
+    }
+    let .Some(user) = found else {
+        return refusal(401, INVALID_REQUEST, "Send an access token from the app's Connect page as a bearer token")
+            .with_header("WWW-Authenticate", "Bearer realm=\"${plan.info.id}\"")
+    }
+    let envelope = Envelope.read(req.body_bytes())
+    let header = req.header("mcp-protocol-version")
+    let is_modern = envelope.version.is_some() || header == .Some(mcp.Version.latest().to_str())
+    if is_modern && mismatch(req, envelope) is .Some(problem) { return refusal_of(envelope.id, 400, HEADER_MISMATCH, problem) }
+
+    let .Ok(session) = try new_session(plan) else {
+        std.sys.Stdio.eprintln("error: the MCP tool definitions are invalid")
+        return refusal_of(envelope.id, 500, INTERNAL_ERROR, "The server is misconfigured")
+    }
+    if !is_modern && envelope.method != "initialize" {
+        let version: Option<mcp.Version> = match header {
+            .Some(text) => mcp.Version.parse(text),
+            .None => .Some(VERSION_WITHOUT_HEADER),
+        }
+        let .Some(settled) = version else { return refusal_of(envelope.id, 400, UNSUPPORTED_VERSION, "Unsupported protocol version") }
+        resume(mut session, settled)
+    }
+    if session.feed(req.body_bytes()) is .Some(event) && event is .CallTool(call) {
+        let _ = session.reply_tool(call.id, call_tool(plan, user, call))
+    }
+    let replies = session.take_outbound()
+    if replies.is_empty() { return http.Response.empty(202) }
+    let body = replies[0].bytes.to_str() ?? ""
+    http.Response.text(if is_modern { modern_status(body) } else { 200 }, body).with_content_type("application/json")
+}
+
+/// The parts of a message that have to agree with its headers. A field that is missing or malformed is
+/// left empty here, and `mcp.Session` reports what is wrong with it. `id` is kept as JSON.
+priv struct Envelope { id: Option<str> = .None, method: str = "", name: str = "", version: Option<str> = .None }
+
+priv fn Envelope.read(body: [u8]) -> Envelope {
+    let .Ok(doc) = try std.json.Doc.parse_bytes(body) else { return Envelope {} }
+    let root = doc.root()
+    let id: Option<str> = match root.get("id") {
+        .Some(node) => match node.as_i64() {
+            .Some(number) => .Some("$number"),
+            .None => match node.as_str() { .Some(text) => .Some(std.json.encode<str>(text)), .None => .None },
+        },
+        .None => .None,
+    }
+    let method = match root.get("method") { .Some(node) => node.as_str() ?? "", .None => "" }
+    let .Some(params) = root.get("params") else { return Envelope { id, method } }
+    let name = match params.get("name") { .Some(node) => node.as_str() ?? "", .None => "" }
+    let version: Option<str> = match params.get("_meta") {
+        .Some(meta) => match meta.get(VERSION_FIELD) { .Some(node) => node.as_str(), .None => .None },
+        .None => .None,
+    }
+    Envelope { id, method, name, version }
+}
+
+/// Says how the headers disagree with the message, if they do. Something between the client and the app
+/// may have acted on the headers, so the specification has servers refuse a message that says otherwise.
+priv fn mismatch(req: http.Request, envelope: Envelope) -> Option<str> {
+    if req.header("mcp-protocol-version") != envelope.version { return .Some("Header mismatch: MCP-Protocol-Version") }
+    if req.header("mcp-method") != .Some(envelope.method.clone()) { return .Some("Header mismatch: Mcp-Method") }
+    if envelope.method == "tools/call" && decoded(req.header("mcp-name") ?? "") != envelope.name {
+        return .Some("Header mismatch: Mcp-Name")
+    }
+    .None
+}
+
+/// Undoes `=?base64?...?=`, which clients use for names that don't fit in a header.
+priv fn decoded(value: str) -> str {
+    let start = "=?base64?"
+    let end = "?="
+    if value.len() < start.len() + end.len() || !value.starts_with(start) || !value.ends_with(end) { return value.clone() }
+    let bytes = std.enc.base64_decode_vec(value[start.len()..value.len() - end.len()], .Standard) ?? []
+    std.bytes.to_str(bytes) ?? ""
+}
+
+/// Brings a new session to where the client's handshake left it.
+priv fn resume(mut session: mcp.Session, version: mcp.Version) {
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${version.to_str()}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"resumed\",\"version\":\"0\"}}}")
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.take_outbound()
+}
+
+/// The specification gives some errors their own HTTP status, so that clients can tell server versions apart.
+priv fn modern_status(body: str) -> u16 {
+    let .Ok(doc) = try std.json.Doc.parse(body) else { return 200 }
+    let .Some(error) = doc.root().get("error") else { return 200 }
+    let code = match error.get("code") { .Some(node) => node.as_i64() ?? 0, .None => 0 }
+    match code {
+        UNSUPPORTED_VERSION => 400,
+        METHOD_NOT_FOUND => 404,
+        _ => 200,
+    }
+}
+
+@derive(std.Json)
+priv struct RpcError { code: i64, message: str }
+
+/// Refuses a message before reading it, so the answer has no `id`, as the specification allows.
+priv fn refusal(status: u16, code: i64, message: str) -> http.Response { refusal_of(.None, status, code, message) }
+
+/// Refuses a message that `mcp.Session` hasn't seen. `id` is the message's own, as JSON.
+priv fn refusal_of(id: Option<str>, status: u16, code: i64, message: str) -> http.Response {
+    let error = std.json.encode<RpcError>(RpcError { code, message: message.clone() })
+    let id_member = match id { .Some(json) => "\"id\":$json,", .None => "" }
+    http.Response.text(status, "{\"jsonrpc\":\"2.0\",$id_member\"error\":$error}").with_content_type("application/json")
+}

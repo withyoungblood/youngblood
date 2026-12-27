@@ -1,0 +1,161 @@
+/// Takes jobs from the queue and records how they went.
+///
+/// A job that succeeds is deleted. One that fails goes back to waiting, and becomes `failed` after its last attempt,
+/// until an admin runs it again or deletes it.
+namespace youngblood.jobs
+
+/// A job that is still marked as running after this long is taken to be lost, because the app stopped. It then runs
+/// again. If two servers share a database, a job that takes longer than this can run in both at once.
+priv const LEASE_SECONDS: i64 = 300
+priv const FIRST_WAIT_SECONDS: i64 = 30
+priv const LONGEST_WAIT_SECONDS: i64 = 21_600 // 6 hours
+
+@derive(sql.Row)
+priv struct Taken { id: i64, name: str, args: str, attempts: i64 }
+
+priv enum Outcome {
+    Done,
+    /// Worth another attempt, if there are any left.
+    Failed { error: str },
+    /// Would fail in the same way every time.
+    Hopeless { error: str },
+}
+
+/// Runs every job that is due, and returns how many there were. The server calls this by itself. In a test, call it
+/// to run what was queued.
+pub fn run_due() -> u64 needs { youngblood.App, youngblood.mail.Mailer, sql.Db, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let jobs = all_jobs()
+    queue_scheduled(jobs)?
+    let count: u64 = 0
+    while run_next(jobs)? { count += 1 }
+    count
+}
+
+/// The framework's own jobs, and then the app's.
+priv fn all_jobs() -> Vec<Job> needs { youngblood.App } {
+    let all = [Job { name: youngblood.mail.JOB.clone() }, Job { name: youngblood.accounts.RESET_JOB.clone() }]
+    for j in youngblood.App.jobs() { all.push(j.clone()) }
+    all
+}
+
+/// Runs the job that has waited longest. Returns whether there was one.
+priv fn run_next(jobs: Vec<Job>) -> bool needs { youngblood.App, youngblood.mail.Mailer, sql.Db, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let .Some(taken) = take()? else { return false }
+    let .Some(job) = find(jobs, taken.name) else {
+        finish(taken, 0, .Hopeless { error: "The app has no job with this name." })?
+        return true
+    }
+    let outcome = if taken.attempts > job.max_attempts {
+        Outcome.Hopeless { error: "The app stopped during the last attempt." }
+    } else {
+        run(taken)
+    }
+    finish(taken, job.max_attempts, outcome)?
+    true
+}
+
+priv fn find(jobs: Vec<Job>, name: str) -> Option<Job> {
+    for j in jobs { if j.name == name { return .Some(j.clone()) } }
+    .None
+}
+
+priv fn run(taken: Taken) -> Outcome needs { youngblood.App, youngblood.mail.Mailer, sql.Db, std.sys.Random } {
+    try {
+        match taken.name {
+            name if name == youngblood.mail.JOB => youngblood.mail.Mailer.deliver(std.json.decode<youngblood.mail.Email>(taken.args)?)?,
+            name if name == youngblood.accounts.RESET_JOB => youngblood.accounts.send_reset(std.json.decode<youngblood.accounts.ResetRequest>(taken.args)?)?,
+            name => youngblood.App.run_job(name, taken.args)?,
+        }
+        .Done
+    } catch {
+        youngblood.mail.Undelivered { reason, is_final } => if is_final { .Hopeless { error: reason } } else { .Failed { error: reason } },
+        youngblood.Refusal { message, .. } => .Failed { error: message },
+        youngblood.accounts.AuthUnavailable { .. } => .Failed { error: "Could not read random bytes." },
+        std.json.Bad { .. } => .Hopeless { error: "The job can't read its arguments." },
+        e => .Failed { error: "Database: $e" },
+    }
+}
+
+/// Marks the next job as running. This looks before it writes, so that an idle app leaves the database alone.
+priv fn take() -> Option<Taken> needs { sql.Db } fails { sql.Error } {
+    if !sql"SELECT EXISTS (SELECT 1 FROM background_jobs WHERE (state = 'waiting' AND run_at <= ${youngblood.db.now()}) OR (state = 'running' AND running_until <= ${youngblood.db.now()}))".scalar<bool>()? {
+        return .None
+    }
+    // On a server, two apps can be here at once. SKIP LOCKED gives each another job, and SQLite has one writer at a time.
+    if sql.Db.dialect() != .Sqlite {
+        return sql.tx_write(|mut tx: sql.Tx| -> Option<Taken> {
+            provide { sql.InTx(tx.id()) } {
+                let id = sql"SELECT id FROM background_jobs WHERE (state = 'waiting' AND run_at <= ${youngblood.db.now()}) OR (state = 'running' AND running_until <= ${youngblood.db.now()}) ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED".scalar_opt<i64>()? ?? return .None
+                let _ = sql"UPDATE background_jobs SET state = 'running', attempts = attempts + 1, running_until = ${youngblood.db.now()} + $LEASE_SECONDS WHERE id = $id".exec()?
+                sql"SELECT id, name, args, attempts FROM background_jobs WHERE id = $id".query_opt<Taken>()?
+            }
+        })?
+    }
+    sql"UPDATE background_jobs SET state = 'running', attempts = attempts + 1, running_until = ${youngblood.db.now()} + $LEASE_SECONDS WHERE id = (SELECT id FROM background_jobs WHERE (state = 'waiting' AND run_at <= ${youngblood.db.now()}) OR (state = 'running' AND running_until <= ${youngblood.db.now()}) ORDER BY run_at, id LIMIT 1) RETURNING id, name, args, attempts".returning_opt<Taken>()?
+}
+
+/// Does nothing if the job was taken again in the meantime, which the number of attempts shows.
+priv fn finish(taken: Taken, max_attempts: i64, outcome: Outcome) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let (error, is_last) = match outcome {
+        .Done => {
+            let _ = sql"DELETE FROM background_jobs WHERE id = ${taken.id} AND attempts = ${taken.attempts}".exec()?
+            return
+        }
+        .Failed { error } => (error.clone(), taken.attempts >= max_attempts),
+        .Hopeless { error } => (error.clone(), true),
+    }
+    std.sys.Stdio.eprintln("error: job ${taken.name} (${taken.id}) failed${if is_last { "" } else { " and will be tried again" }}: $error")
+    let state = if is_last { "failed" } else { "waiting" }
+    let wait = wait_after(taken.attempts)
+    let _ = sql"UPDATE background_jobs SET state = $state, error = $error, running_until = NULL, run_at = ${youngblood.db.now()} + $wait WHERE id = ${taken.id} AND attempts = ${taken.attempts}".exec()?
+}
+
+/// Four times as long after each attempt.
+pub fn wait_after(attempts: i64) -> i64 {
+    let wait = FIRST_WAIT_SECONDS
+    for _ in 1..attempts {
+        if wait >= LONGEST_WAIT_SECONDS { break }
+        wait = wait * 4
+    }
+    std.num.min(wait, LONGEST_WAIT_SECONDS)
+}
+
+/// Gives a failed job all of its attempts again, starting now.
+pub fn run_again(tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE background_jobs SET state = 'waiting', attempts = 0, run_at = ${youngblood.db.now()} WHERE id = $id AND state = 'failed'")?
+}
+
+@derive(sql.Row)
+priv struct Schedule { every_seconds: i64, next_at: i64, is_due: bool }
+
+/// Queues the jobs that repeat, when their time has come. A new schedule starts at its next time, not at once.
+priv fn queue_scheduled(jobs: Vec<Job>) needs { sql.Db } fails { sql.Error } {
+    for j in jobs {
+        if j.every_seconds <= 0 { continue }
+        let every = j.every_seconds
+        let known = sql"SELECT every_seconds, next_at, next_at <= ${youngblood.db.now()} AS is_due FROM job_schedules WHERE name = ${j.name}".query_opt<Schedule>()?
+        if known is .Some(s) && s.every_seconds == every {
+            if s.is_due { queue_repeat(j, s.next_at)? }
+            continue
+        }
+        let _ = sql"INSERT INTO job_schedules(name, every_seconds, next_at) VALUES(${j.name}, $every, ${next_time(every)}) ${youngblood.db.or_update("name")} every_seconds = ${youngblood.db.inserted("every_seconds")}, next_at = ${youngblood.db.inserted("next_at")}".exec()?
+    }
+}
+
+/// The next multiple of `every`.
+priv fn next_time(every: i64) -> sql.Query needs { sql.Db } { sql"(${youngblood.db.now()} - ${youngblood.db.now()} % $every + $every)" }
+
+/// Skips the run if the previous one hasn't finished, so that a slow job can't pile up. A new run replaces one that
+/// failed, so that the queue holds only the latest failure.
+priv fn queue_repeat(j: Job, due_at: i64) needs { sql.Db } fails { sql.Error } {
+    let every = j.every_seconds
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // Another server on the same database may have queued it first.
+            if sql"UPDATE job_schedules SET next_at = ${next_time(every)} WHERE name = ${j.name} AND next_at = $due_at".exec()? == 1 {
+                let _ = sql"DELETE FROM background_jobs WHERE name = ${j.name} AND is_scheduled = 1 AND state = 'failed'".exec()?
+                let _ = sql"INSERT INTO background_jobs(name, is_scheduled) SELECT ${j.name}, 1 WHERE NOT EXISTS (SELECT 1 FROM background_jobs WHERE name = ${j.name} AND is_scheduled = 1)".exec()?
+            }
+        }
+    })?
+}

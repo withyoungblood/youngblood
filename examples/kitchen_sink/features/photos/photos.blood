@@ -1,0 +1,145 @@
+/// The model. Every function takes the user it acts for, so that only the person who added a photo can change it.
+namespace kitchen_sink.photos
+
+pub const CREATE_PHOTOS: str = """
+CREATE TABLE photos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    image_id INTEGER NOT NULL REFERENCES files(id),
+    document_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX photos_by_owner ON photos(owner_id);
+CREATE INDEX photos_by_image ON photos(image_id);
+CREATE INDEX photos_by_document ON photos(document_id);
+CREATE INDEX photos_by_item ON photos(item_id)
+"""
+
+/// Whether everyone can read all photos, even without signing in. Only the person who added a photo can change it,
+/// either way. The same goes for the files in photos. A file that is in none stays private
+/// to the person who uploaded it.
+pub const ANYONE_CAN_READ: bool = false
+
+pub const MAX_CHARS: u64 = 200
+
+@derive(sql.Row)
+pub struct Photo {
+    pub id: i64,
+    pub updated_at: i64,
+    pub title: str,
+    pub image_id: i64,
+    pub document_id: Option<i64>,
+    pub item_id: Option<i64>,
+}
+
+/// What a person can fill in.
+pub struct PhotoInput {
+    pub title: str,
+    pub image_id: Option<i64> = .None,
+    pub document_id: Option<i64> = .None,
+    pub item_id: Option<i64> = .None,
+}
+
+pub fn list_photos(viewer: youngblood.User) -> Vec<Photo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, title, image_id, document_id, item_id FROM photos WHERE ${readable_by(viewer)} ORDER BY title".query_as<Photo>()?
+}
+
+pub fn get_photo(viewer: youngblood.User, id: i64) -> Photo
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, title, image_id, document_id, item_id FROM photos WHERE id = $id AND ${readable_by(viewer)}".query_opt<Photo>()?)?
+}
+
+pub fn create_photo(viewer: youngblood.User, input: PhotoInput) -> Photo
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let photo = check(viewer, input)?
+    sql"""
+        INSERT INTO photos(owner_id, title, image_id, document_id, item_id)
+        VALUES(${viewer.id}, ${photo.title}, ${photo.image_id}, ${photo.document_id}, ${photo.item_id})
+        RETURNING id, updated_at, title, image_id, document_id, item_id
+        """.returning_one<Photo>()?
+}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the photo has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_photo(viewer: youngblood.User, id: i64, seen: Option<i64>, input: PhotoInput) -> Photo
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    require_owner(viewer, id)?
+    let photo = check(viewer, input)?
+    // It grows with every change, even within a second.
+    let saved = sql"""
+        UPDATE photos SET title = ${photo.title}, image_id = ${photo.image_id}, document_id = ${photo.document_id}, item_id = ${photo.item_id}, updated_at = max(updated_at + 1, unixepoch())
+        WHERE id = $id AND owner_id = ${viewer.id} AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, title, image_id, document_id, item_id
+        """.query_opt<Photo>()?
+    if saved.is_none() {
+        let _ = get_photo(viewer, id)?
+        fail youngblood.outdated("This photo was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_photo(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    require_owner(viewer, id)?
+    let deleted = sql"DELETE FROM photos WHERE id = $id AND owner_id = ${viewer.id}".exec()?
+    if deleted == 0 { fail youngblood.missing("That photo doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+priv fn check(viewer: youngblood.User, input: PhotoInput) -> PhotoInput
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let photo = PhotoInput {
+        title: input.title.trim(),
+        image_id: input.image_id,
+        document_id: input.document_id,
+        item_id: input.item_id,
+    }
+    if photo.title.is_empty() { fail youngblood.invalid("Enter a title.") }
+    if photo.image_id.is_none() { fail youngblood.invalid("Choose an image.") }
+    if std.text.char_count(photo.title) > MAX_CHARS {
+        fail youngblood.invalid("Each field can have up to $MAX_CHARS characters.")
+    }
+    if photo.image_id is .Some(id) { youngblood.files.check(viewer, id)? }
+    if photo.document_id is .Some(id) { youngblood.files.check(viewer, id)? }
+    if photo.item_id is .Some(id) {
+        // Someone else's item gets the same answer as one that doesn't exist.
+        let _ = try { kitchen_sink.items.get_item(viewer, id)? } catch {
+            youngblood.Refusal { .. } => fail youngblood.invalid("Choose one of your items."),
+            _ => ?,
+        }
+    }
+    photo
+}
+
+priv fn readable_by(viewer: youngblood.User) -> sql.Query {
+    if ANYONE_CAN_READ { sql"1 = 1" } else { sql"owner_id = ${viewer.id}" }
+}
+
+/// Whether `viewer` added it, which lets them change it.
+pub fn is_owner(viewer: youngblood.User, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM photos WHERE id = $id AND owner_id = ${viewer.id}".scalar<i64>()? == 1
+}
+
+priv fn require_owner(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if is_owner(viewer, id)? { return }
+    let _ = get_photo(viewer, id)?
+    fail youngblood.forbidden("Only the person who added this photo can change it.")
+}
+
+/// The same answer for a photo that doesn't exist and one that the person can't read.
+priv fn found(move maybe: Option<Photo>) -> Photo fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(photo) => photo,
+        .None => fail youngblood.missing("That photo doesn't exist."),
+    }
+}

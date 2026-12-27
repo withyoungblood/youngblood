@@ -1,0 +1,136 @@
+namespace youngblood_cli.ios
+
+priv const BUILD: str = "apps/ios/build-blood"
+priv const XCODE: str = "apps/ios/MyShop.xcodeproj/project.pbxproj"
+
+priv fn new_build() -> str { made_text("my_shop", BUILD) }
+priv fn new_project() -> str { made_text("my_shop", XCODE) }
+/// Both files as they were in v0.1.0, before SwiftUI.
+priv fn first_build() -> str { earlier(new_build(), build_edits())[3].clone() }
+priv fn first_project() -> str { earlier(new_project(), project_edits())[2].clone() }
+/// Both as they were when an app had to turn its native screens on.
+priv fn second_build() -> str { earlier(new_build(), build_edits())[2].clone() }
+priv fn second_project() -> str { third_project().replace("NATIVE_SCREENS = YES", "NATIVE_SCREENS = NO") }
+/// Both as they were before the SwiftUI code moved to native_screens.
+priv fn third_build() -> str { earlier(new_build(), build_edits())[1].clone() }
+priv fn third_project() -> str { earlier(new_project(), project_edits())[1].clone() }
+
+/// Both as they were before an app could have SwiftUI views of its own.
+priv fn fourth_build() -> str { earlier(new_build(), build_edits())[0].clone() }
+priv fn fourth_project() -> str { earlier(new_project(), project_edits())[0].clone() }
+
+priv fn hash(text: str) -> u64 { std.hash.xxh64(std.bytes.of_str(text), 0) }
+
+priv fn after(build: str, project: str) -> (str, str, str) {
+    let made = upgrade("my_shop", build, project)
+    let (new_build, new_project) = (build.clone(), project.clone())
+    for file in made.replaced { if file.path == BUILD { new_build = file.text.clone() } else { new_project = file.text.clone() } }
+    (new_build, new_project, made.hint)
+}
+
+test "the earlier forms are what those versions wrote" {
+    // Hashes of the files that `youngblood new my_shop` wrote with v0.1.0 and three versions after it. If this fails after a change to
+    // BUILD_BLOOD or PROJECT, add the change to build_edits or project_edits, and the hash of what it was before.
+    assert [hash(text) for text in earlier(new_build(), build_edits())] == [14866059139945767306, 12728502006691452150, 4301951190804244808, 1545148270216903111]
+    assert [hash(text) for text in earlier(new_project(), project_edits())] == [15688703574799185507, 3467944619219902865, 10575466596859140078]
+    assert hash(second_project()) == 3236037900080610876
+}
+
+test "an iPhone app from each earlier version becomes what a new app gets" {
+    for (build, project) in [(first_build(), first_project()), (second_build(), second_project()), (new_build(), first_project())] {
+        let (new, xcode, hint) = after(build, project)
+        assert new == new_build() && xcode == new_project() && hint == TURNED_ON
+    }
+    for (build, project) in [(third_build(), third_project()), (fourth_build(), fourth_project())] {
+        let (new, xcode, hint) = after(build, project)
+        assert new == new_build() && xcode == new_project() && hint.is_empty()
+    }
+    assert upgrade("my_shop", new_build(), new_project()).replaced.is_empty()
+}
+
+test "the person's own settings stay, for Debug and Release apart" {
+    let own = first_project()
+        .replace("SERVER = \"http://localhost:12080\"", "SERVER = \"https://shop.example\"")
+        .replace("\"com.example.my-shop\"", "se.shop.app").replace("MARKETING_VERSION = 0.1", "MARKETING_VERSION = 2.0.1")
+        .replace("CURRENT_PROJECT_VERSION = 1;", "CURRENT_PROJECT_VERSION = 7;\n\t\t\t\tDEVELOPMENT_TEAM = AB12CD34EF;")
+        .replace("\"My shop\"", "\"The \\\"Shop\\\" é\"")
+    let debug = own.find("https://shop.example")?
+    let mixed = "${own[0..debug]}http://localhost:9${own[debug + 20..own.len()]}"
+    let (_, made, _) = after(first_build(), mixed)
+    assert made.split("SERVER = \"http://localhost:9\";").len() == 2 && made.split("SERVER = \"https://shop.example\";").len() == 2
+    for row in [
+        "PRODUCT_BUNDLE_IDENTIFIER = se.shop.app;", "DEVELOPMENT_TEAM = AB12CD34EF;", "MARKETING_VERSION = 2.0.1;",
+        "CURRENT_PROJECT_VERSION = 7;", "INFOPLIST_KEY_CFBundleDisplayName = \"The \\\"Shop\\\" é\";", "NATIVE_SCREENS = YES;",
+    ] { assert made.split(row).len() == 3 }
+    // Doing it again changes nothing.
+    assert upgrade("my_shop", new_build(), made).replaced.is_empty()
+}
+
+test "a project that Xcode saved in its own order is still known" {
+    let saved = first_project()
+        .replace("\tobjects = {\n", "\tobjects = {\n\n/* Begin PBXFileReference section */\n")
+        .replace("594F554E47424C4F4F000009 = {", "594F554E47424C4F4F000009 /* Build configuration list for PBXNativeTarget \"MyShop\" */ = {")
+        .replace("\t\t\tpath = App;\n", "\t\t\texplicitFileTypes = {\n\t\t\t};\n\t\t\texplicitFolders = (\n\t\t\t);\n\t\t\tpath = App;\n")
+        .replace("PRODUCT_NAME = MyShop;\n", "PRODUCT_NAME = \"MyShop\";\n\t\t\t\tSERVER = \"https://shop.example\";\n")
+        .replace("\t\t\t\tSERVER = \"http://localhost:12080\";\n", "")
+    let (build, project, _) = after(first_build(), saved)
+    assert build == new_build() && project == new_project().replace("http://localhost:12080", "https://shop.example")
+}
+
+test "someone who chose Blood's screens keeps them" {
+    let off = new_project().replace("NATIVE_SCREENS = YES", "NATIVE_SCREENS = NO")
+    assert upgrade("my_shop", new_build(), off).replaced.is_empty()
+    let (build, project, hint) = after(third_build(), second_project())
+    assert build == new_build() && project == off && hint.is_empty()
+}
+
+test "native screens that were turned on by hand stay on" {
+    let (build, project, hint) = after(second_build(), third_project())
+    assert build == new_build() && project == new_project() && hint.is_empty()
+}
+
+test "a file with other changes is left alone, and the person is told what to do" {
+    let own_project = first_project().replace("TARGETED_DEVICE_FAMILY = 1;", "TARGETED_DEVICE_FAMILY = \"1,2\";")
+    let (build, project, hint) = after(first_build(), own_project)
+    assert build == new_build() && project == own_project && hint.contains(XCODE)
+    // The newer project would link a library that these don't make.
+    for (old, project) in [(first_build(), first_project()), (third_build(), third_project()), (fourth_build(), fourth_project())] {
+        let own_build = old.replace("blood pkg fetch", "echo hello; blood pkg fetch")
+        let (build, kept, hint) = after(own_build, project)
+        assert build == own_build && kept == project && hint.contains(BUILD)
+    }
+    // With the same change made in the new one, the project follows.
+    let (_, project, hint) = after("${new_build()}# mine\n", second_project())
+    assert project == new_project() && hint == TURNED_ON
+    // A project that links the library by its old name only needs the new one.
+    let (build, project, hint) = after(third_build(), "${third_project()}\nmore")
+    assert build == new_build() && project.ends_with("more") && hint == RENAMED
+    // Nothing to say about an app that has it all.
+    assert upgrade("my_shop", "${new_build()}# mine\n", new_project().replace("17.4", "18.0")).hint.is_empty()
+}
+
+test "a project that can't be read is left alone" {
+    for text in ["", "{", "{ a = ", "{ a = b; a = c; }", "( a b )", "{ a = \"b", "{ a = \"\\U1\"; }", "{} x", "/*", "{ a = b; } /"] {
+        assert read_project(text).is_none()
+        assert upgrade("my_shop", first_build(), text).replaced.len() == 1
+    }
+    assert read_project("// !\n{ b = (x, \"y z\",); a /* c */ = { d = \"q\\\"\\\\\\n\"; e = (); }; }") == .Some([
+        Setting { place: "a\nd", value: "q\"\\\n" }, Setting { place: "b\n0", value: "x" }, Setting { place: "b\n1", value: "y z" },
+    ])
+}
+
+test "nothing changes without an iPhone app, or with a library that has no SwiftUI screens" {
+    provide { std.sys.MemFs } {
+        assert upgrade_here("my_shop", true)?.replaced.is_empty()
+        std.sys.Fs.make_dir_all("apps/ios/MyShop.xcodeproj")?
+        std.sys.Fs.write(BUILD, std.bytes.of_str(first_build()))?
+        std.sys.Fs.write(XCODE, std.bytes.of_str(first_project()))?
+        assert upgrade_here("my_shop", false)?.replaced.is_empty()
+        let made = upgrade_here("my_shop", true)?
+        assert made.replaced.len() == 2 && [f.path.clone() for f in made.files] == ["apps/ios/App/Views.swift"]
+        // Someone's own views stay.
+        std.sys.Fs.make_dir_all("apps/ios/App")?
+        std.sys.Fs.write("apps/ios/App/Views.swift", std.bytes.of_str("mine"))?
+        assert upgrade_here("my_shop", true)?.files.is_empty()
+    }
+}

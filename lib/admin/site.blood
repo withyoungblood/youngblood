@@ -1,0 +1,112 @@
+/// The admin: a separate site for managing every record in the app.
+///
+/// An app describes each of its tables as a `Table`. The admin reads the columns and foreign keys from
+/// the database, so a resource gets list, search, create, edit and delete pages without any page code,
+/// and a new column appears by itself. Nothing in this folder knows about the app's own features. The app
+/// describes them, and `admin_site.blood` passes that on as a layer for `AdminSite`.
+namespace youngblood.admin
+
+pub service AdminSite {
+    /// The app's tables, in menu order, including those that are hidden from the admin.
+    fn tables() -> Vec<Table>
+    /// Checks a new value for a text column, and returns it in the form to store.
+    fn clean(table: str, column: str, value: str) -> str fails { Invalid }
+    /// Runs in the same transaction, after a record is created or edited. `secrets` holds each secret that was
+    /// filled in.
+    fn saved(tx: sql.Tx, table: str, id: i64, secrets: Vec<(str, str)>) fails { Invalid, Unavailable, sql.Error }
+    /// Runs in the same transaction as the line in the log, when an admin presses the button of a record that needs attention.
+    fn attend(tx: sql.Tx, table: str, id: i64) fails { sql.Error }
+    fn hash_password(password: str) -> str fails { Invalid, Unavailable }
+    fn verify_password(password: str, hash: str) -> bool fails { Unavailable }
+}
+
+/// A table that the admin manages. Only the first three fields are required.
+pub struct Table {
+    pub table: str,
+    pub singular: str,
+    pub plural: str,
+    /// The column that names a record, such as `title`. Leave it empty to use the id.
+    pub title: str = "",
+    /// Only the columns that need something other than their default input.
+    pub fields: Vec<Field> = [],
+    /// Write-only inputs, such as a password. `AdminSite.saved` stores them.
+    pub secrets: Vec<Secret> = [],
+    /// Records that an admin should look at.
+    pub attention: Option<Attention> = .None,
+    pub can_create: bool = true,
+    pub can_edit: bool = true,
+    pub can_delete: bool = true,
+    /// Keeps the table out of the admin altogether. Say so here instead of leaving it out of the list, because
+    /// a test in every app fails for a table that isn't listed.
+    pub is_hidden: bool = false,
+}
+
+pub struct Field { pub column: str, pub input: Input = .Auto, pub max_chars: u64 = 0, pub max_bytes: u64 = 0 }
+
+/// `Auto` picks an input from the column's type, name and foreign key.
+@derive(Eq)
+pub enum Input { Auto, LongText, Choice { options: Vec<str> }, ReadOnly, Hidden }
+
+pub struct Secret { pub name: str, pub label: str, pub help: str }
+
+/// Marks the records whose `column` holds `value`, such as jobs that failed. The overview counts them, and each has a
+/// button that calls `AdminSite.attend`.
+pub struct Attention { pub column: str, pub value: str, pub button: str }
+
+/// A value that the person can correct.
+@derive(Eq, Show)
+pub struct Invalid { pub message: str }
+
+/// Someone else changed these fields while the form was open.
+@derive(Eq, Show)
+pub struct Conflict { pub labels: str }
+
+/// The record or page doesn't exist.
+@derive(Copy, Eq, Show)
+pub struct Missing {}
+
+/// The computer couldn't supply random bytes or hash a password.
+@derive(Copy, Eq, Show)
+pub struct Unavailable {}
+
+/// The admin's own tables, which it manages like any other.
+priv fn own_tables() -> Vec<Table> {
+    [
+        Table {
+            table: "admin_users", singular: "admin", plural: "admins", title: "email",
+            secrets: [Secret { name: "password", label: "Password", help: "Leave it empty to keep the current one. Changing it signs this admin out everywhere." }],
+            can_delete: false,
+        },
+        Table {
+            table: "admin_log", singular: "log entry", plural: "log", title: "record",
+            can_create: false, can_edit: false, can_delete: false,
+        },
+        // Deleting one lets a person who was locked out try again at once.
+        Table {
+            table: "sign_in_failures", singular: "sign-in failure", plural: "sign-in failures", title: "email",
+            can_create: false, can_edit: false,
+        },
+    ]
+}
+
+/// The admin's own tables, including the ones it doesn't show.
+pub fn own_table_names() -> Vec<str> {
+    let names = ["admin_sessions", "schema_migrations"]
+    for t in own_tables() { names.push(t.table.clone()) }
+    names
+}
+
+priv fn listed_tables() -> Vec<Table> needs { AdminSite } { [t.clone() for t in AdminSite.tables() if !t.is_hidden] }
+
+pub fn all_tables() -> Vec<Table> needs { AdminSite } {
+    let all = listed_tables()
+    for t in own_tables() { all.push(t.clone()) }
+    all
+}
+
+priv fn find_table(name: str) -> Option<Table> needs { AdminSite } {
+    for t in all_tables() {
+        if t.table == name { return .Some(t.clone()) }
+    }
+    .None
+}

@@ -1,0 +1,10 @@
+namespace kitchen_sink.background
+
+/// It runs by itself every hour, so it has no arguments.
+@derive(std.Json)
+pub struct UnfeatureEnded {}
+
+/// Stops featuring items that have ended.
+pub fn unfeature_ended(_args: UnfeatureEnded) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    let _ = sql"UPDATE items SET is_featured = 0 WHERE is_featured = 1 AND ends_at < unixepoch()".exec()?
+}

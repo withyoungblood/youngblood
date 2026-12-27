@@ -1,0 +1,20 @@
+feature_name: overview
+purpose: "Totals over a person's items and readings, as a page, an endpoint and an MCP tool. Written by hand, unlike the generated resources."
+
+entry_points:
+  - features/overview/resource.blood
+  - features/overview/overview.blood
+  - features/overview/pages.blood
+  - features/overview/api.blood
+  - features/overview/tools.blood
+
+apps:
+  - kitchen_sink
+
+user_flow:
+  primary: "Signed-in person → /overview → totals, items per category and the next items to start → \"Email me this\" → the same items in an email"
+
+related_features:
+  - items (counted, and linked from the page)
+  - categories (listed with the number of items in each)
+  - readings (counted)

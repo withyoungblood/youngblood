@@ -1,0 +1,508 @@
+/// The files of apps/ios. `files` fills in `<<app>>` and the like.
+namespace youngblood_cli.ios
+
+priv const PACKAGE_BLOOD: str = r##"/// The iPhone app. Xcode builds it from <<App>>.xcodeproj, which links the library that this package makes.
+Package {
+    name: "<<app>>.ios"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "<<app>>.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep {
+            name: "youngblood.ios"
+            source: <<ios_source>>
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi { symbols: ["youngblood_open", "youngblood_close", "youngblood_event", "youngblood_over", "youngblood_carry_out", "youngblood_listen"] }
+}
+"##
+
+priv const MAIN_BLOOD: str = r##"/// The functions that UIKit calls. Youngblood's `youngblood.ios` does the work, and apps/shared says what is in the app.
+namespace <<app>>.ios
+
+@export("youngblood_open")
+pub fn open() -> u64 {
+    provide { std.sys.Host, youngblood.ios.Ios } { youngblood.ios.open(<<app>>.client.app()) }
+}
+
+@export("youngblood_close")
+pub fn close(handle: u64) -> bool { youngblood.ios.close(handle) }
+
+@export("youngblood_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32 {
+    provide { std.sys.Host, youngblood.ios.Ios } {
+        youngblood.ios.event(handle, kind, mods, a, b, now_ns, reduce_motion, text)
+    }
+}
+
+@export("youngblood_over")
+pub fn over(handle: u64, mut out: [u8]) -> u64 { youngblood.ios.over(handle, mut out) }
+
+@export("youngblood_carry_out")
+pub fn carry_out(job: u64) -> u64 {
+    provide { std.sys.Host, youngblood.ios.Ios } { youngblood.ios.carry_out(job) }
+}
+
+@export("youngblood_listen")
+pub fn listen(server: [u8], token: [u8]) -> bool {
+    provide { std.sys.Host, youngblood.ios.Ios } { youngblood.ios.listen(server, token) }
+}
+"##
+
+priv const BUILD_BLOOD: str = r##"#!/bin/bash
+# Builds the Blood code for Xcode, which runs this before it compiles App/.
+#
+# Leaves lib<<app>>.a and BloodApp.h in $DERIVED_FILE_DIR. Beside them, Blood's own Objective-C is in ui/ and in host/
+# is Youngblood's, with the SwiftUI code of native_screens.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org"; exit 1; }
+cd "$SRCROOT/.."
+out="$DERIVED_FILE_DIR"
+case "$PLATFORM_NAME $SERVER" in
+    "iphoneos http:"*) echo "warning: SERVER is $SERVER, which an iPhone can't reach. Set it to the server's https address in the project's build settings." ;;
+esac
+
+blood pkg fetch
+# Blood keeps each package in a folder named after its hash in package.lock.
+package() {
+    local hash
+    hash="$(awk -v name="name: \"$1\"" 'index($0, name) { found = 1 } found && /hash:/ { gsub(/.*blake3:|".*/, ""); print; exit }' package.lock)"
+    for cache in "$HOME/Library/Caches/blood/v1/pkgs" "$HOME/.cache/blood/v1/pkgs"; do
+        [ -z "$hash" ] || [ ! -d "$cache/$hash" ] || { echo "$cache/$hash"; return; }
+    done
+    echo "error: Can't find the package $1." >&2
+    exit 1
+}
+
+# Keeps the dates of the files that didn't change, so that Xcode compiles them once.
+ui="$(package ui)"
+desktop="$(package ui.desktop)"
+shell="$(package youngblood.ios)"
+screens="$(package native_screens)"
+mkdir -p "$out/ui/mac" "$out/host"
+cp -p "$shell"/host/* "$screens"/ios/* "$out/host/"
+cp -p "$ui"/*.h "$out/ui/"
+cp -p "$ui"/mac/*.h "$ui"/mac/*.inc "$ui/mac/metal_mac.m" "$out/ui/mac/"
+cp -p "$desktop"/darwin/keychain_darwin.* "$out/ui/"
+chmod -R u+w "$out/ui" "$out/host"
+
+target=ios-arm64
+swift_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET"
+if [ "$PLATFORM_NAME" = iphonesimulator ]; then target=ios-sim-arm64 swift_target="$swift_target-simulator"; fi
+# The SwiftUI code of native_screens, which shows the screens. With NATIVE_SCREENS=NO, Blood draws them.
+if [ "${NATIVE_SCREENS:-NO}" = YES ]; then
+    optimize=-O
+    if [ "$CONFIGURATION" = Debug ]; then optimize=-Onone; fi
+    env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" DEVELOPER_DIR="$DEVELOPER_DIR" \
+        xcrun --sdk "$PLATFORM_NAME" swiftc -swift-version 5 $optimize -wmo -parse-as-library -target "$swift_target" \
+        -module-name NativeScreens -emit-module -emit-module-path "$out/NativeScreens.swiftmodule" \
+        -emit-library -static -o "$out/libNativeScreens.a" "$out/host/Screens.swift"
+fi
+# Xcode's own settings would reach the compilers that Blood starts.
+env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" DEVELOPER_DIR="$DEVELOPER_DIR" \
+    ${BLOOD_PKG_ALLOW_LOCAL:+BLOOD_PKG_ALLOW_LOCAL="$BLOOD_PKG_ALLOW_LOCAL"} \
+    blood build <<app>>.ios --emit staticlib --release --target $target --emit-header "$out/BloodApp.h" -o "$out/lib<<app>>.a"
+"##
+
+priv const RUN: str = r##"#!/bin/bash
+# Builds the app, and starts it in the iPhone simulator. The server has to be running.
+#
+# Passes its arguments to xcodebuild, such as SERVER=https://<<app>>.example
+set -euo pipefail
+cd "$(dirname "$0")"
+command -v xcrun > /dev/null || { echo "error: this needs a Mac with Xcode" >&2; exit 1; }
+# The simulator that is open, or else the first iPhone that Xcode has.
+phone() { xcrun simctl list devices "$1" | grep iPhone | grep -oE '[0-9A-F-]{36}' | head -n 1; }
+id="$(phone booted || true)"
+[ -n "$id" ] || id="$(phone available || true)"
+[ -n "$id" ] || { echo "error: Xcode has no iPhone simulator. Add one in its settings, under Components" >&2; exit 1; }
+port="${<<APP>>_PORT:-12080}"
+xcodebuild -project <<App>>.xcodeproj -scheme <<App>> -configuration Debug -destination "id=$id" -derivedDataPath build -quiet \
+    "SERVER=http://localhost:$port" "$@" build
+xcrun simctl boot "$id" 2> /dev/null || true # it may be open already
+open -a Simulator
+app="build/Build/Products/Debug-iphonesimulator/<<App>>.app"
+xcrun simctl install "$id" "$app"
+bundle="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+xcrun simctl launch --terminate-running-process "$id" "$bundle" > /dev/null
+echo "Started <<label>>."
+"##
+
+priv const GITIGNORE: str = r##"build/
+xcuserdata/
+"##
+
+priv const APP_M: str = r##"// The UIKit side of the app. `build-blood` copies it out of the `youngblood.ios` package.
+#include "host/App.m"
+"##
+
+priv const KEYCHAIN_M: str = r##"// Blood's Keychain access. `build-blood` copies it out of the `ui.desktop` package.
+#include "keychain_darwin.m"
+"##
+
+priv const METAL_M: str = r##"// Blood's renderer. `build-blood` copies it out of the `ui` package.
+#include "mac/metal_mac.m"
+"##
+
+priv const VIEWS_SWIFT: str = r##"// The app's own SwiftUI views, by the names that `views` in apps/shared uses. README.md has an example.
+//
+// NATIVE_SCREENS=NO leaves them out, because Blood draws the screens then.
+#if NATIVE_SCREENS_YES
+import NativeScreens
+import SwiftUI
+
+// The screens find this by its name.
+@objc(AppViews)
+final class AppViews: NativeViews {
+    override var views: [String: (NativeValues) -> AnyView] {
+        [:] // such as ["stars": { AnyView(Stars(rating: $0.number("rating") ?? 0)) }]
+    }
+}
+#endif
+"##
+
+priv const INFO_PLIST: str = r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>YoungbloodServer</key>
+	<string>$(SERVER)</string>
+	<!-- Lets the simulator use http://localhost. Every other address needs HTTPS. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Main</string>
+					<key>UISceneDelegateClassName</key>
+					<string>SceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
+</dict>
+</plist>
+"##
+
+priv const SCHEME: str = r##"<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion = "1640" version = "1.7">
+   <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">
+      <BuildActionEntries>
+         <BuildActionEntry buildForTesting = "YES" buildForRunning = "YES" buildForProfiling = "YES" buildForArchiving = "YES" buildForAnalyzing = "YES">
+            <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "594F554E47424C4F4F000007" BuildableName = "<<App>>.app" BlueprintName = "<<App>>" ReferencedContainer = "container:<<App>>.xcodeproj"/>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+   <TestAction buildConfiguration = "Debug" selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv = "YES">
+      <Testables/>
+   </TestAction>
+   <LaunchAction buildConfiguration = "Debug" selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB" launchStyle = "0" useCustomWorkingDirectory = "NO" ignoresPersistentStateOnLaunch = "NO" debugDocumentVersioning = "YES" allowLocationSimulation = "YES">
+      <BuildableProductRunnable runnableDebuggingMode = "0">
+         <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "594F554E47424C4F4F000007" BuildableName = "<<App>>.app" BlueprintName = "<<App>>" ReferencedContainer = "container:<<App>>.xcodeproj"/>
+      </BuildableProductRunnable>
+   </LaunchAction>
+   <ProfileAction buildConfiguration = "Release" shouldUseLaunchSchemeArgsEnv = "YES" useCustomWorkingDirectory = "NO" debugDocumentVersioning = "YES">
+      <BuildableProductRunnable runnableDebuggingMode = "0">
+         <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "594F554E47424C4F4F000007" BuildableName = "<<App>>.app" BlueprintName = "<<App>>" ReferencedContainer = "container:<<App>>.xcodeproj"/>
+      </BuildableProductRunnable>
+   </ProfileAction>
+   <AnalyzeAction buildConfiguration = "Debug"/>
+   <ArchiveAction buildConfiguration = "Release" revealArchiveInOrganizer = "YES"/>
+</Scheme>
+"##
+
+priv const PROJECT: str = r##"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+		594F554E47424C4F4F000001 /* <<App>>.app */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = <<App>>.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		594F554E47424C4F4F000002 /* App */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = App;
+			sourceTree = "<group>";
+		};
+		594F554E47424C4F4F000003 = {
+			isa = PBXGroup;
+			children = (
+				594F554E47424C4F4F000002 /* App */,
+				594F554E47424C4F4F000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		594F554E47424C4F4F000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				594F554E47424C4F4F000001 /* <<App>>.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		594F554E47424C4F4F000005 /* Build the Blood code */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			name = "Build the Blood code";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/BloodApp.h",
+				"$(DERIVED_FILE_DIR)/lib<<app>>.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"$SRCROOT/build-blood\"\n";
+		};
+		594F554E47424C4F4F000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		594F554E47424C4F4F000007 /* <<App>> */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 594F554E47424C4F4F000009;
+			buildPhases = (
+				594F554E47424C4F4F000005 /* Build the Blood code */,
+				594F554E47424C4F4F000006 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				594F554E47424C4F4F000002 /* App */,
+			);
+			name = <<App>>;
+			productName = <<App>>;
+			productReference = 594F554E47424C4F4F000001 /* <<App>>.app */;
+			productType = "com.apple.product-type.application";
+		};
+		594F554E47424C4F4F000008 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1640;
+			};
+			buildConfigurationList = 594F554E47424C4F4F00000A;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 594F554E47424C4F4F000003;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 594F554E47424C4F4F000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				594F554E47424C4F4F000007 /* <<App>> */,
+			);
+		};
+		594F554E47424C4F4F00000B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = c23;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		594F554E47424C4F4F00000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = c23;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		594F554E47424C4F4F00000D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GCC_PREPROCESSOR_DEFINITIONS = "YOUNGBLOOD_NATIVE_SCREENS_$(NATIVE_SCREENS)=1";
+				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(DERIVED_FILE_DIR)",
+					"$(DERIVED_FILE_DIR)/host",
+					"$(DERIVED_FILE_DIR)/ui",
+					"$(DERIVED_FILE_DIR)/ui/mac",
+				);
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "<<label>>";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+				LIBRARY_SEARCH_PATHS = (
+					"$(DERIVED_FILE_DIR)",
+					"$(SDKROOT)/usr/lib/swift",
+					"$(TOOLCHAIN_DIR)/usr/lib/swift/$(PLATFORM_NAME)",
+				);
+				MARKETING_VERSION = 0.1;
+				NATIVE_SCREENS = YES;
+				NATIVE_SCREENS_YES = "-lNativeScreens";
+				SERVER = "http://localhost:12080";
+				OTHER_LDFLAGS = (
+					"-l<<app>>",
+					"$(NATIVE_SCREENS_$(NATIVE_SCREENS))",
+					"-framework",
+					UIKit,
+					"-framework",
+					Metal,
+					"-framework",
+					QuartzCore,
+					"-framework",
+					CoreText,
+					"-framework",
+					CoreGraphics,
+					"-framework",
+					ImageIO,
+					"-framework",
+					UniformTypeIdentifiers,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					IOSurface,
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "<<bundle>>";
+				PRODUCT_NAME = <<App>>;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "NATIVE_SCREENS_$(NATIVE_SCREENS)";
+				SWIFT_INCLUDE_PATHS = "$(DERIVED_FILE_DIR)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		594F554E47424C4F4F00000E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GCC_PREPROCESSOR_DEFINITIONS = "YOUNGBLOOD_NATIVE_SCREENS_$(NATIVE_SCREENS)=1";
+				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(DERIVED_FILE_DIR)",
+					"$(DERIVED_FILE_DIR)/host",
+					"$(DERIVED_FILE_DIR)/ui",
+					"$(DERIVED_FILE_DIR)/ui/mac",
+				);
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "<<label>>";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+				LIBRARY_SEARCH_PATHS = (
+					"$(DERIVED_FILE_DIR)",
+					"$(SDKROOT)/usr/lib/swift",
+					"$(TOOLCHAIN_DIR)/usr/lib/swift/$(PLATFORM_NAME)",
+				);
+				MARKETING_VERSION = 0.1;
+				NATIVE_SCREENS = YES;
+				NATIVE_SCREENS_YES = "-lNativeScreens";
+				SERVER = "http://localhost:12080";
+				OTHER_LDFLAGS = (
+					"-l<<app>>",
+					"$(NATIVE_SCREENS_$(NATIVE_SCREENS))",
+					"-framework",
+					UIKit,
+					"-framework",
+					Metal,
+					"-framework",
+					QuartzCore,
+					"-framework",
+					CoreText,
+					"-framework",
+					CoreGraphics,
+					"-framework",
+					ImageIO,
+					"-framework",
+					UniformTypeIdentifiers,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					IOSurface,
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "<<bundle>>";
+				PRODUCT_NAME = <<App>>;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "NATIVE_SCREENS_$(NATIVE_SCREENS)";
+				SWIFT_INCLUDE_PATHS = "$(DERIVED_FILE_DIR)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		594F554E47424C4F4F000009 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				594F554E47424C4F4F00000D /* Debug */,
+				594F554E47424C4F4F00000E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		594F554E47424C4F4F00000A = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				594F554E47424C4F4F00000B /* Debug */,
+				594F554E47424C4F4F00000C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = 594F554E47424C4F4F000008 /* Project object */;
+}
+"##

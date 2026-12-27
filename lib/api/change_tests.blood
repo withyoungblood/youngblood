@@ -1,0 +1,22 @@
+namespace youngblood.api
+
+/// An update.
+@derive(std.Json, Schema)
+@std.Json(deny_unknown_fields)
+pub struct SampleUpdate { pub pages: Change<i64> = .Keep }
+
+test "leaving a field out keeps it, null empties it and a value replaces it" {
+    assert std.json.decode<SampleUpdate>("{}")?.pages.applied_to(.Some(7)) == .Some(7)
+    assert std.json.decode<SampleUpdate>("{\"pages\":null}")?.pages.applied_to(.Some(7)) == .None
+    assert std.json.decode<SampleUpdate>("{\"pages\":12}")?.pages.applied_to(.Some(7)) == .Some(12)
+    let refused = try { let _ = std.json.decode<SampleUpdate>("{\"pages\":\"x\"}")?; false } catch { std.json.Bad { .. } => true }
+    assert refused
+}
+
+test "a change is described as an optional value or null" {
+    let parts = Components {}
+    let _ = Schema.describe<SampleUpdate>(mut parts)
+    let field = parts.all[0].properties[0]
+    assert !field.required
+    assert field.schema.encode() == "{\"anyOf\":[{\"type\":\"integer\",\"format\":\"int64\"},{\"type\":\"null\"}]}"
+}

@@ -1,0 +1,259 @@
+/// MCP requests through the whole app, from routing to the database, without a socket.
+namespace youngblood.mcp
+
+priv const SITE: str = "http://localhost"
+priv const MODERN_META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+
+/// Sends a message as a client from 2025, after its handshake.
+priv fn send(token: str, body: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    http.Call.execute(
+        http.ClientRequest.post("$SITE/mcp").with_json_body(body).with_bearer(token)?
+            .with_header("MCP-Protocol-Version", "2025-11-25")?,
+    )?
+}
+
+/// Sends a message as a client from 2026-07-28, with headers that the test chooses.
+priv fn send_modern(token: str, version: str, method: str, name: str, body: str) -> http.ClientResponse
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    http.Call.execute(
+        http.ClientRequest.post("$SITE/mcp").with_json_body(body).with_bearer(token)?
+            .with_header("MCP-Protocol-Version", version)?
+            .with_header("Mcp-Method", method)?
+            .with_header("Mcp-Name", name)?,
+    )?
+}
+
+priv fn text(answer: http.ClientResponse) -> str { std.bytes.to_str(answer.body) ?? "" }
+
+/// Calls a tool and returns the text it answered with.
+priv fn call(token: str, name: str, arguments: str) -> str
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader, std.json.Bad, std.NotFound }
+{
+    let answer = send(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}")?
+    let doc = std.json.Doc.parse(text(answer))?
+    let .Some(result) = doc.root().get("result") else { fail std.NotFound {} }
+    let .Some(content) = result.get("content") else { fail std.NotFound {} }
+    let .Some(block) = content.at(0) else { fail std.NotFound {} }
+    let .Some(found) = block.get("text") else { fail std.NotFound {} }
+    found.as_str() ?? ""
+}
+
+priv fn token_for(name: str) -> str
+    needs { sql.Db, std.sys.Random }
+    fails { youngblood.accounts.UserError, youngblood.accounts.AccessTokenError, youngblood.accounts.AuthUnavailable, sql.Error }
+{
+    let user = youngblood.accounts.create_user("$name@example.com", name)?
+    youngblood.accounts.create_access_token("notes", user.id, "Test")?.value
+}
+
+test "a client from 2025 can shake hands, list the tools and save a note" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = token_for("ada")?
+            let hello = send(ada, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)?
+            assert hello.status == 200
+            assert hello.header("content-type") == .Some("application/json")
+            assert text(hello).contains("\"protocolVersion\":\"2025-11-25\"")
+            let ready = send(ada, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
+            assert ready.status == 202
+            assert ready.body.is_empty()
+
+            let listed = text(send(ada, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)?)
+            for name in ["create_note", "list_notes"] { assert listed.contains("\"name\":\"$name\"") }
+            assert call(ada, "create_note", r#"{"title":"Order brass"}"#)?.contains("\"id\":1")
+            assert call(ada, "list_notes", "{}")?.contains("Order brass")
+        }
+    }
+}
+
+test "tools act only as the token's user" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = token_for("ada")?
+            let grace = token_for("grace")?
+            let _ = call(ada, "create_note", r#"{"title":"Engine"}"#)?
+            assert call(grace, "list_notes", "{}")? == "{\"notes\":[]}"
+        }
+    }
+}
+
+test "wrong arguments come back as tool errors that say what to change" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = token_for("ada")?
+            assert call(ada, "create_note", r#"{"name":"Engine"}"#)?.starts_with("Invalid arguments")
+            assert call(ada, "create_note", "{}")?.contains("title")
+            let answer = text(send(ada, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_note","arguments":{"title":" "}}}"#)?)
+            assert answer.contains("\"isError\":true")
+            assert answer.contains("Enter a title.")
+            assert text(send(ada, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drop_everything"}}"#)?).contains("unknown tool")
+            assert text(send(ada, "not json")?).contains("-32700")
+            assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "a request needs a live token, and can't come from another site" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = token_for("ada")?
+            let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+            let anonymous = http.Call.execute(http.ClientRequest.post("$SITE/mcp").with_json_body(list))?
+            assert anonymous.status == 401
+            assert (anonymous.header("www-authenticate") ?? "").starts_with("Bearer")
+            assert send("made-up", list)?.status == 401
+            for (origin, status) in [("http://evil.example", 403u16), ("null", 403u16), (SITE.clone(), 200u16)] {
+                let answer = http.Call.execute(http.ClientRequest.post("$SITE/mcp").with_json_body(list).with_bearer(ada)?.with_header("Origin", origin)?)?
+                assert answer.status == status
+            }
+            assert http.Call.execute(http.ClientRequest.get("$SITE/mcp").with_bearer(ada)?)?.status == 405
+
+            let _ = sql"DELETE FROM access_tokens".exec()?
+            assert send(ada, list)?.status == 401
+        }
+    }
+}
+
+test "a client from 2026-07-28 needs no handshake, and its headers must match" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = token_for("ada")?
+            let modern = "2026-07-28"
+            let make = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"create_note\",\"arguments\":{\"title\":\"Engine\"},$MODERN_META}}"
+            for (version, method, name) in [("2025-11-25", "tools/call", "create_note"), (modern.clone(), "tools/list", "create_note"), (modern.clone(), "tools/call", "list_notes"), (modern.clone(), "tools/call", "=?base64?!?=")] {
+                let refused = send_modern(ada, version, method, name, make)?
+                assert refused.status == 400
+                assert text(refused).contains("-32020")
+                assert text(refused).contains("\"id\":1,")
+            }
+            assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 0
+            let made = send_modern(ada, modern, "tools/call", "create_note", make)?
+            assert made.status == 200
+            assert text(made).contains("\"resultType\":\"complete\"")
+            // Y3JlYXRlX25vdGU= is create_note.
+            assert send_modern(ada, modern, "tools/call", "=?base64?Y3JlYXRlX25vdGU=?=", make)?.status == 200
+
+            assert send_modern(ada, modern, "server/discover", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{$MODERN_META}}")?.status == 200
+            assert send_modern(ada, modern, "no/such", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"no/such\",\"params\":{$MODERN_META}}")?.status == 404
+            let future = send_modern(ada, "2099-01-01", "tools/list", "", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#)?
+            assert future.status == 400
+            assert text(future).contains("-32022")
+        }
+    }
+}
+
+test "people create and revoke tokens on the Connect page" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            assert http.Call.execute(http.ClientRequest.get("$SITE/connect"))?.status == 303
+            let joined = http.Call.execute(http.ClientRequest.post("$SITE/sign-up").with_text_body("name=Ada&email=ada%40example.com&password=correct+horse+battery").with_header("Origin", SITE)?)?
+            let cookie = std.text.split_once(joined.header("set-cookie") ?? "", ";")?.before
+            let made = text(http.Call.execute(http.ClientRequest.post("$SITE/connect/tokens").with_text_body("name=%3Cb%3ELaptop").with_header("Origin", SITE)?.with_header("Cookie", cookie)?)?)
+            assert made.contains("&lt;b&gt;Laptop")
+            assert made.contains("claude mcp add --transport http notes $SITE/mcp")
+            assert made.contains("codex mcp add notes --url $SITE/mcp")
+            assert made.contains("grok mcp add --transport http notes $SITE/mcp")
+            assert made.contains("figcaption>Claude Code")
+            assert made.contains("figcaption>Codex")
+            assert made.contains("figcaption>Grok Build")
+            assert made.contains(youngblood.mcp.SCRIPT_PATH)
+            let after = std.text.split_once(made, "Bearer ")?.after
+            let secret = after[0..70]
+            assert send(secret, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)?.status == 200
+
+            let page = text(http.Call.execute(http.ClientRequest.get("$SITE/connect").with_header("Cookie", cookie)?)?)
+            assert page.contains("Last used")
+            assert !page.contains(secret)
+            let revoked = http.Call.execute(http.ClientRequest.post("$SITE/connect/tokens/1/revoke").with_text_body("").with_header("Origin", SITE)?.with_header("Cookie", cookie)?)?
+            assert revoked.status == 303
+            assert send(secret, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)?.status == 401
+            assert http.Call.execute(http.ClientRequest.post("$SITE/connect/tokens").with_text_body("name=+").with_header("Origin", SITE)?.with_header("Cookie", cookie)?)?.status == 422
+        }
+    }
+}
+
+test "a database that fails is reported to the client as a JSON-RPC error" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = token_for("ada")?
+            sql.exec_script("ALTER TABLE access_tokens RENAME TO gone")?
+            let answer = send(ada, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)?
+            assert answer.status == 503
+            assert answer.header("content-type") == .Some("application/json")
+            assert text(answer).contains("-32603")
+        }
+    }
+}

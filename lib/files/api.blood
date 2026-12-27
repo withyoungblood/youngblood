@@ -1,0 +1,59 @@
+/// The JSON endpoints for files. Uploading is a request of its own, and a record then takes the file's id.
+namespace youngblood.files
+
+/// The name of these endpoints, in place of a resource's.
+pub const API_RESOURCE: str = "files"
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct FileJson {
+    pub id: i64,
+    @youngblood.api.Schema(example: "photo.png")
+    pub name: str,
+    /// Found by looking at the content.
+    @youngblood.api.Schema(example: "image/png")
+    pub media_type: str,
+    /// In bytes.
+    @youngblood.api.Schema(example: "48213")
+    pub size: i64,
+    /// Unix seconds.
+    @youngblood.api.Schema(example: "1767225600")
+    pub created_at: i64,
+}
+
+/// `has_open` says whether some files can be opened without signing in.
+pub fn endpoints(mut parts: youngblood.api.Components, max_bytes: u64, has_open: bool) -> Vec<youngblood.api.Endpoint> {
+    let whose = if has_open { "One of your own, or one in a record that everyone can read. The second kind needs no token." } else { "" }
+    [
+        youngblood.api.Endpoint {
+            action: "upload", method: .Post, path: "/files", summary: "Upload a file", content: .TakesFile,
+            detail: "Send the file itself as the body, up to ${size_text(max_bytes.to_i64())}, and its name in the address. PNG, JPEG, GIF and WebP images, PDFs and plain text are accepted. Then put the id in a record. A file that no record holds can be removed after a day.",
+            status: 201, answer: youngblood.api.shape<FileJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/files/{id}", summary: "Get a file's name, type and size", detail: whose.clone(),
+            answer: youngblood.api.shape<FileJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "download", method: .Get, path: "/files/{id}/content", summary: "Download a file", detail: whose.clone(), content: .SendsFile,
+            refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User, max_bytes: u64, open_tables: Vec<str>) -> http.Response
+    needs { Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+    fails { youngblood.Refusal, StorageFailed, sql.Error }
+{
+    match action {
+        "upload" => {
+            let query = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+            http.Response.json(201, file_json(store(viewer, http.Form.get_cloned(query, "name") ?? "", req.body_bytes(), max_bytes)?))
+        }
+        "get" => http.Response.json(200, file_json(get_readable(viewer, youngblood.web.path_id(req)?, open_tables)?)),
+        _ => download(viewer, youngblood.web.path_id(req)?, open_tables)?,
+    }
+}
+
+priv fn file_json(f: File) -> FileJson {
+    FileJson { id: f.id, name: f.name.clone(), media_type: f.media_type.clone(), size: f.size, created_at: f.created_at }
+}

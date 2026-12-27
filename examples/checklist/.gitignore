@@ -1,0 +1,10 @@
+# Build output
+.blood/
+build/
+xcuserdata/
+.gradle/
+.kotlin/
+local.properties
+
+# `run` makes this with the newest native_screens. An app of your own should keep it in Git.
+package.lock

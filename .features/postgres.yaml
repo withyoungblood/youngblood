@@ -1,0 +1,20 @@
+feature_name: postgres
+purpose: "Opens a PostgreSQL database for an app, with settings that are safe without anyone choosing them."
+
+entry_points:
+  - databases/postgres/postgres.blood
+  - databases/postgres/migration.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "App's main → youngblood.postgres.Open(settings.database) → connects once, so a wrong address stops the app → Blood's sql.pg pools up to 10 connections as sql.Db"
+  tests: "App's test → youngblood.postgres.Test(youngblood.test_database(.Postgres)?, migrations) → a schema of its own on that server → dropped at the end"
+  error: "Open fails → youngblood.postgres.explain(url, error) says why, without the password"
+
+related_features:
+  - databases (the library's queries, which ask sql.Db.dialect() where the SQL differs)
+  - app_contract (prepare_for reads the address)
+
+notes: "sslmode=prefer, the default, becomes disable for this computer and require for any other. require checks the certificate, and Blood only has TLS 1.3. MIGRATION_N has the same tables as lib/migration.blood, so add each new one to both. Booleans are stored as 0 and 1. sum() of a BIGINT gives a NUMERIC, which arrives as text, so cast it. After an error in a transaction every statement fails until a savepoint is restored. A script can't run in a transaction. A test's server needs the right to create schemas."

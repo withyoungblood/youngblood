@@ -1,0 +1,11 @@
+/// The Mac app. Youngblood's `youngblood.desktop` has the window and the shortcuts, and apps/shared says what is in the app.
+namespace kitchen_sink.desktop
+
+/// The server that the app signs in to. `KITCHEN_SINK_SERVER` replaces it when the app is started from a terminal.
+const SERVER: str = "http://localhost:12080"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
+        youngblood.desktop.start(kitchen_sink.client.app(), "KITCHEN_SINK_SERVER", SERVER)
+    }
+}

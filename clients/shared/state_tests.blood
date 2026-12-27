@@ -1,0 +1,330 @@
+/// The app as a person uses it, against a server that knows one account, two authors and two books.
+namespace youngblood.client
+
+fn shop() -> App {
+    App {
+        id: "shop", name: "Shop",
+        resources: [
+            Resource {
+                path: "books", one: "book", label: "Books", title: "title",
+                fields: [
+                    Field { column: "title", label: "Title", kind: .Text },
+                    Field { column: "about", label: "About", kind: .LongText, is_optional: true },
+                    Field { column: "pages", label: "Pages", kind: .Number },
+                    Field { column: "is_read", label: "Read", kind: .Flag },
+                    Field { column: "due_at", label: "Due", kind: .Time, is_optional: true },
+                    Field { column: "author_id", label: "Author", kind: .Reference { path: "authors" }, is_optional: true },
+                ],
+            },
+            Resource { path: "authors", one: "author", label: "Authors", title: "name", fields: [Field { column: "name", label: "Name", kind: .Text }] },
+        ],
+    }
+}
+
+fn middlemarch() -> Record {
+    Record { id: 1, updated_at: .Some(10), values: [.Text("Middlemarch"), .Text("A town\nand its people"), .Number(880), .Flag(true), .Number(1_767_225_605), .Number(4)] }
+}
+
+/// It refuses the title "taken", and has no record 9.
+layer Example: Core {
+    fn about() -> About fails { Failure } { About { id: "shop", name: "Shop", open_sign_up: true } }
+    fn sign_in(email: str, password: str) -> Session fails { Failure } {
+        if email != "ada@example.com" || password != "secret" { fail Failure.WrongPassword }
+        Session { token: "abc", user: User { id: 1, name: "Ada", email: "ada@example.com" } }
+    }
+    fn sign_up(name: str, email: str, password: str) -> Session fails { Failure } {
+        if password.len() < 12 { fail Failure.Refused { why: "Use a longer password." } }
+        Session { token: "new", user: User { id: 2, name: name.clone(), email: email.clone() } }
+    }
+    fn sign_out(_token: str) fails { Failure } { fail Failure.Unreachable }
+    fn list(_token: str, resource: Resource) -> Vec<Record> fails { Failure } {
+        if resource.path == "authors" { return [Record { id: 4, values: [.Text("George Eliot")] }] }
+        [middlemarch(), Record { id: 2, values: [.Text("Emma"), .Text(""), .Number(400), .Flag(false), .Empty, .Empty] }]
+    }
+    fn create(_token: str, resource: Resource, changes: Vec<Change>) -> Record fails { Failure } {
+        if changes[0].value == .Text("taken") { fail Failure.Refused { why: "That title is taken." } }
+        if resource.path == "authors" { return Record { id: 5, values: [changes[0].value.clone()] } }
+        Record { id: 3, values: [changes[0].value.clone(), .Text(""), .Number(1), .Flag(false), .Empty, .Empty] }
+    }
+    fn update(_token: str, _resource: Resource, _id: i64, changes: Vec<Change>) -> Record fails { Failure } {
+        if changes.any({ c => c.column == "updated_at" && c.value != .Number(10) }) { fail Failure.Outdated }
+        middlemarch()
+    }
+    fn delete(_token: str, _resource: Resource, id: i64) fails { Failure } { if id == 9 { fail Failure.NotFound } }
+}
+
+fn send(mut s: State, move msg: Msg) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    on(mut s, move msg, mut cmds)
+}
+
+/// Sends every waiting request and shows its answer.
+fn settle(mut s: State) needs { Core } {
+    while s.outbox.len() > 0 {
+        let tickets = std.mem.take(mut s.outbox)
+        for ticket in tickets { send(mut s, .Answered { number: ticket.number, answer: carry_out(ticket.request) }) }
+    }
+}
+
+fn typed(words: str) -> ui.FieldChange { ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0, caret: 10_000 }, text: words.clone() } }
+
+fn sign_in_as_ada(mut s: State) needs { Core } {
+    s.email.set("ada@example.com")
+    s.password.apply(typed("secret"))
+    send(mut s, .SignIn)
+    settle(mut s)
+}
+
+fn signed_in() -> State needs { Core } {
+    let s = State.new(shop(), "http://localhost:12080")
+    settle(mut s)
+    sign_in_as_ada(mut s)
+    s
+}
+
+fn sent_changes(s: State) -> Vec<Change> {
+    for ticket in s.outbox { if ticket.request is .Save { changes, .. } { return changes.clone() } }
+    []
+}
+
+fn problem(s: State) -> str { if s.form is .Some(form) { form.problem.clone() } else { "" } }
+
+test "signing in opens the first resource, and a wrong password keeps the email" {
+    provide { Example } {
+        let s = State.new(shop(), "http://localhost:12080")
+        settle(mut s)
+        s.email.set("ada@example.com")
+        s.password.apply(typed("wrong"))
+        send(mut s, .SignIn)
+        send(mut s, .SignIn) // a second press while the first is on its way
+        assert s.outbox.len() == 1 && s.entering
+        settle(mut s)
+        assert s.session is .None && !s.entering && s.notice == Failure.WrongPassword.message()
+        assert s.email.value == "ada@example.com" && s.password.value() == ""
+        sign_in_as_ada(mut s)
+        assert s.content is .Ready && s.records.len() == 2 && s.password.value() == ""
+        assert s.choices("authors") == [(4, "George Eliot")]
+    }
+}
+
+test "an account can be created when the server lets people, and a refusal keeps what was typed" {
+    provide { Example } {
+        let s = State.new(shop(), "http://localhost:12080")
+        send(mut s, .ShowSignUp(true))
+        assert !s.signing_up // the server hasn't said yet
+        settle(mut s)
+        send(mut s, .ShowSignUp(true))
+        assert s.signing_up
+        s.name.set("Eve")
+        s.email.set("eve@example.com")
+        s.password.apply(typed("short"))
+        send(mut s, .SignUp)
+        settle(mut s)
+        assert s.notice == "Use a longer password." && s.password.value() == "short"
+        s.password.apply(typed("long enough now"))
+        send(mut s, .SignUp)
+        settle(mut s)
+        assert s.session is .Some(session) && session.user.name == "Eve"
+    }
+}
+
+test "an edit sends only what changed, and null for a reference that was cleared" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .Select(1))
+        send(mut s, .Edit)
+        assert s.form is .Some(form) && !form.is_changed(s.zone) // the time's seconds and the line break are kept
+        send(mut s, .FieldChanged { field: 2, change: typed("900") })
+        send(mut s, .Choose { field: 5, id: .None })
+        send(mut s, .Save)
+        assert sent_changes(s) == [Change { column: "pages", value: .Number(900) }, Change { column: "author_id", value: .Empty }, Change { column: "updated_at", value: .Number(10) }]
+        settle(mut s)
+        assert s.form is .None && s.selected == .Some(1)
+    }
+}
+
+test "a new record needs its required fields, and is selected once it is saved" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .New)
+        send(mut s, .Save)
+        assert problem(s) == "Enter a title." && s.outbox.is_empty()
+        send(mut s, .FieldChanged { field: 0, change: typed("taken") })
+        send(mut s, .FieldChanged { field: 2, change: typed("many") })
+        send(mut s, .Save)
+        assert problem(s) == "Enter a whole number for Pages."
+        send(mut s, .FieldChanged { field: 2, change: typed("12") })
+        send(mut s, .FieldSet { field: 1, text: "One\nTwo" })
+        send(mut s, .FieldChanged { field: 4, change: typed("2026-02-30 10:00") })
+        send(mut s, .Save)
+        assert problem(s).starts_with("Enter a date and time for Due")
+        send(mut s, .FieldChanged { field: 4, change: typed("2026-01-01 00:00") })
+        send(mut s, .Save)
+        assert sent_changes(s).contains(Change { column: "about", value: .Text("One\nTwo") })
+        assert sent_changes(s).contains(Change { column: "due_at", value: .Number(1_767_225_600) })
+        settle(mut s)
+        assert problem(s) == "That title is taken."
+        send(mut s, .FieldChanged { field: 0, change: typed("Persuasion") })
+        send(mut s, .Save)
+        let tickets = std.mem.take(mut s.outbox)
+        send(mut s, .Answered { number: tickets[0].number, answer: carry_out(tickets[0].request) })
+        assert s.form is .None && s.selected == .Some(3) && s.record(3) is .Some(_)
+    }
+}
+
+test "nothing leaves a changed form without asking" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .New)
+        send(mut s, .FieldChanged { field: 0, change: typed("Persuasion") })
+        for msg in [Msg.OpenResource(1), Msg.Select(2), Msg.CloseForm, Msg.SignOut, Msg.AskToQuit] {
+            send(mut s, msg.clone())
+            assert s.leaving is .Some(_) && s.form is .Some(_) && !s.may_close
+            send(mut s, .KeepEditing)
+            assert s.leaving is .None
+        }
+        send(mut s, .OpenResource(1))
+        send(mut s, .DiscardForm)
+        settle(mut s)
+        assert s.form is .None && s.resource == 1 && s.records.len() == 1
+        send(mut s, .AskToQuit)
+        assert s.may_close
+    }
+}
+
+test "a save without an answer says so, and the form can't be left while it is on its way" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .Select(1))
+        send(mut s, .Edit)
+        send(mut s, .FieldChanged { field: 2, change: typed("900") })
+        send(mut s, .Save)
+        send(mut s, .AskToQuit)
+        send(mut s, .CloseForm)
+        assert s.form is .Some(_) && !s.may_close
+        let number = s.outbox[0].number
+        s.outbox = []
+        send(mut s, .Answered { number, answer: .SaveRefused(.Unreachable) })
+        assert problem(s).contains("may have been saved or not")
+        send(mut s, .FieldChanged { field: 2, change: typed("880") }) // as it was, but the server may have 900
+        send(mut s, .Save)
+        assert sent_changes(s) == [Change { column: "pages", value: .Number(880) }]
+    }
+}
+
+test "deleting asks first, works from the list, and forgets the record" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .AskToDelete)
+        assert s.deletion is .None // nothing is selected
+        send(mut s, .SelectNext)
+        send(mut s, .SelectNext)
+        assert s.selected == .Some(2)
+        send(mut s, .SelectPrevious)
+        send(mut s, .AskToDelete)
+        send(mut s, .Delete)
+        let ticket = std.mem.take(mut s.outbox)
+        assert ticket.len() == 1
+        send(mut s, .Answered { number: ticket[0].number, answer: carry_out(ticket[0].request) })
+        assert s.selected is .None && s.deletion is .None && s.record(1) is .None
+    }
+}
+
+test "a form outlives an ended session, for the same person only" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .New)
+        send(mut s, .FieldChanged { field: 0, change: typed("Persuasion") })
+        send(mut s, .FieldChanged { field: 2, change: typed("1") })
+        send(mut s, .Save)
+        let number = s.outbox[0].number
+        s.outbox = []
+        send(mut s, .Answered { number, answer: .SaveRefused(.SignedOut) })
+        assert s.session is .None && s.form is .Some(_)
+        let other = State { ..s.clone() }
+        sign_in_as_ada(mut s)
+        assert s.form is .Some(_)
+
+        send(mut other, .ShowSignUp(true))
+        other.name.set("Eve")
+        other.email.set("eve@example.com")
+        other.password.apply(typed("long enough now"))
+        send(mut other, .SignUp)
+        settle(mut other)
+        assert other.session is .Some(_) && other.form is .None
+    }
+}
+
+test "a slow answer doesn't replace a page that was opened later, and a failed reload keeps the list" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .Reload)
+        let slow = std.mem.take(mut s.outbox)
+        send(mut s, .OpenResource(1))
+        settle(mut s)
+        send(mut s, .Answered { number: slow[0].number, answer: carry_out(slow[0].request) })
+        assert s.resource == 1 && s.records.len() == 1
+        send(mut s, .Reload)
+        let number = s.outbox[0].number
+        s.outbox = []
+        send(mut s, .Answered { number, answer: .Failed(.Unreachable) })
+        assert s.content is .Ready && s.records.len() == 1 && s.message == Failure.Unreachable.message()
+        // The server is back, and the connection for live updates says so.
+        send(mut s, .Heard { token: s.token(), news: .Ready })
+        settle(mut s)
+        assert s.message == ""
+        // Only that message goes. One about a record that was deleted meanwhile stays.
+        s.selected = .Some(9)
+        send(mut s, .Reload)
+        settle(mut s)
+        let gone = "That author doesn't exist any more."
+        assert s.message == gone
+        send(mut s, .Heard { token: s.token(), news: .Ready })
+        settle(mut s)
+        assert s.message == gone
+    }
+}
+
+test "signing out forgets everything, even when the server can't be reached" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .SignOut)
+        assert s.session is .None && s.records.is_empty() && s.notice == ""
+        settle(mut s)
+        assert s.notice.starts_with("You're signed out here")
+    }
+}
+
+test "an edit of an older copy is refused, and a second save replaces only what was changed here" {
+    provide { Example } {
+        let s = signed_in()
+        s.records[0].updated_at = .Some(9) // someone has changed it since
+        send(mut s, .Select(1))
+        send(mut s, .Edit)
+        send(mut s, .FieldChanged { field: 2, change: typed("900") })
+        send(mut s, .Save)
+        settle(mut s)
+        assert problem(s).contains("changed somewhere else") && s.records[0].updated_at == .Some(10)
+        send(mut s, .Save)
+        assert sent_changes(s) == [Change { column: "pages", value: .Number(900) }]
+        settle(mut s)
+        assert s.form is .None
+    }
+}
+
+test "a file is kept as it is, and a record that needs one is left to the web app" {
+    provide { Example } {
+        let s = signed_in()
+        let resource = Resource { path: "books", one: "book", label: "Books", title: "title", fields: [
+            Field { column: "title", label: "Title", kind: .Text }, Field { column: "scan_id", label: "Scan", kind: .File },
+        ] }
+        s.form = .Some(Form.edit(resource, Record { id: 1, values: [.Text("Emma"), .Number(7)] }, s.zone))
+        send(mut s, .FieldChanged { field: 0, change: typed("Persuasion") })
+        send(mut s, .Save)
+        assert sent_changes(s) == [Change { column: "title", value: .Text("Persuasion") }]
+        s.form = .Some(Form.new(resource))
+        send(mut s, .FieldChanged { field: 0, change: typed("Persuasion") })
+        send(mut s, .Save)
+        assert problem(s).contains("in the web app")
+    }
+}

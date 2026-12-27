@@ -1,0 +1,19 @@
+# Build output
+.blood/
+/build/
+/apps/*/build/
+
+# Databases
+*.db
+*.db-shm
+*.db-wal
+
+# Uploaded files
+*.db-files/
+
+# Mail that was written to files instead of being sent
+/mail/
+
+.env
+.venv/
+.DS_Store

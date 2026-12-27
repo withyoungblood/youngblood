@@ -1,0 +1,110 @@
+/// Reads an Xcode project, which is a property list in the old text form: `{ key = value; }`, `( item, item, )` and `/* comments */`.
+namespace youngblood_cli.ios
+
+/// One text in it. `place` is the keys that lead there, and the number of an item in a list, with line breaks between them.
+@derive(Eq, Show)
+priv struct Setting { place: str, value: str }
+
+/// Everything in the project in order of place, or `.None` if it can't be read. Empty lists are left out, because Xcode adds
+/// and removes them as it likes.
+priv fn read_project(text: str) -> Option<Vec<Setting>> {
+    let reader = Reader { text: text.clone() }
+    try { reader.value("", 0)? } catch { Unreadable => return .None }
+    reader.skip_space()
+    if reader.at != text.len() { return .None }
+    let found = std.mem.take(mut reader.found)
+    found.sort_by({ a, b => std.text.cmp(a.place, b.place) })
+    for i in 1..found.len() { if found[i].place == found[i - 1].place { return .None } }
+    .Some(found)
+}
+
+priv fn value_of(settings: Vec<Setting>, place: str) -> Option<str> {
+    for s in settings { if s.place == place { return .Some(s.value.clone()) } }
+    .None
+}
+
+priv struct Unreadable {}
+
+priv struct Reader { text: str, at: u64 = 0, found: Vec<Setting> = [] }
+
+/// The byte at the reader's place, or 0 at the end.
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn Reader.skip_space(mut r: Reader) {
+    while true {
+        let b = r.peek()
+        if b == 32 || (b >= 9 && b <= 13) { r.at += 1 }
+        else if std.text.matches_at(r.text, r.at, "/*") { r.at = (r.text.find_from("*/", r.at) ?? (r.text.len() - 2)) + 2 }
+        else if std.text.matches_at(r.text, r.at, "//") { r.at = r.text.find_from("\n", r.at) ?? r.text.len() }
+        else { return }
+    }
+}
+
+/// Moves past `mark`, if that is next.
+priv fn Reader.takes(mut r: Reader, mark: str) -> bool {
+    r.skip_space()
+    if !std.text.matches_at(r.text, r.at, mark) { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reader.value(mut r: Reader, place: str, depth: u64) fails { Unreadable } {
+    if depth > 20 { fail Unreadable {} }
+    let before = if place.is_empty() { "" } else { "$place\n" }
+    if r.takes("{") {
+        while !r.takes("}") {
+            let key = r.word()?
+            if !r.takes("=") { fail Unreadable {} }
+            r.value("$before$key", depth + 1)?
+            if !r.takes(";") { fail Unreadable {} }
+        }
+    } else if r.takes("(") {
+        let n: u64 = 0
+        while !r.takes(")") {
+            r.value("$before$n", depth + 1)?
+            n += 1
+            if r.takes(",") { continue }
+            if r.takes(")") { return }
+            fail Unreadable {}
+        }
+    } else {
+        let value = r.word()?
+        r.found.push(Setting { place: place.clone(), value })
+    }
+}
+
+priv const QUOTE: u8 = 34
+priv const BACKSLASH: u8 = 92
+
+/// A plain word or a quoted text.
+priv fn Reader.word(mut r: Reader) -> str fails { Unreadable } {
+    if !r.takes("\"") {
+        let start = r.at
+        while is_word(r.peek()) { r.at += 1 }
+        if r.at == start { fail Unreadable {} }
+        return "${r.text[start..r.at]}"
+    }
+    let made = ""
+    let start = r.at
+    while r.peek() != QUOTE {
+        if r.at >= r.text.len() { fail Unreadable {} }
+        if r.peek() != BACKSLASH {
+            r.at += 1
+            continue
+        }
+        made.push(r.text[start..r.at])
+        r.at += 1
+        made.push(match r.peek() { 110 => "\n", 116 => "\t", QUOTE => "\"", BACKSLASH => "\\", _ => fail Unreadable {} })
+        r.at += 1
+        start = r.at
+    }
+    made.push(r.text[start..r.at])
+    r.at += 1
+    made
+}
+
+/// The characters that Xcode writes without quotes.
+priv fn is_word(b: u8) -> bool {
+    let is_letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+    is_letter || (b >= 46 && b <= 57) || b == 95 || b == 36 // . / and digits, _ and $
+}

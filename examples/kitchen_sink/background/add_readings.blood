@@ -1,0 +1,19 @@
+namespace kitchen_sink.background
+
+@derive(std.Json)
+pub struct AddReadings { pub user_id: i64 }
+
+/// Notes today's quantity of each featured item. The overview queues it, as an example of work that is too slow for a
+/// request.
+///
+/// An item that has today's reading is left out, so a second run does no harm.
+pub fn add_readings(args: AddReadings) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    // The account may be gone by now, and then there is nothing to do.
+    let .Some(user) = youngblood.accounts.find_active_user(args.user_id)? else { return }
+    let _ = sql"""
+        INSERT INTO readings(owner_id, value, taken_at, item_id)
+        SELECT owner_id, quantity, unixepoch() / 86400 * 86400, id FROM items i
+        WHERE owner_id = ${user.id} AND is_featured = 1
+            AND NOT EXISTS (SELECT 1 FROM readings WHERE item_id = i.id AND taken_at = unixepoch() / 86400 * 86400)
+        """.exec()?
+}

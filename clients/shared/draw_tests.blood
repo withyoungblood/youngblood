@@ -1,0 +1,92 @@
+/// The screens, drawn without a window.
+namespace youngblood.client
+
+priv fn draw_window(s: State, mut v: ui.View<Msg>) {
+    v.row("root", ui.Box { h: .Fill }) { mut v =>
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            let pad = ui.Insets.all(12.0)
+            if s.session is .None {
+                draw_sign_in(s, mut v, pad)
+                return
+            }
+            draw_list(s, mut v, pad)
+            if s.form is .Some(_) { draw_form(s, mut v, pad) } else { draw_details(s, mut v, pad, "") }
+        }
+    }
+}
+
+test "typing in the form and pressing Enter signs in" {
+    provide { Example } {
+        let s = State.new(shop(), "http://localhost:12080")
+        settle(mut s)
+        let w = ui.Scene.open<Msg>(512, 960.0, 640.0)
+        w.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        for (field, words) in [(email_field(), "ada@example.com"), (password_field(), "secret")] {
+            let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+            w.input_with(mut s, .Focus { id: field }, draw_window, on_phone)
+            w.input_with(mut s, .Commit { text: words.clone() }, draw_window, on_phone)
+        }
+        w.input_with(mut s, .Key { key: .Enter }, draw_window, on_phone)
+        settle(mut s)
+        assert s.session is .Some(_)
+    }
+}
+
+test "every kind of field is drawn, and takes what is typed or chosen" {
+    provide { Example } {
+        for has_controls in [false, true] {
+            let s = signed_in()
+            s.controls = Controls { edits_long_text: has_controls, picks_times: has_controls }
+            let w = ui.Scene.open<Msg>(1024, 393.0, 1600.0)
+            w.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_phone)
+            w.input_with(mut s, .Activate { id: list_id().index(0) }, draw_phone, on_phone)
+            assert s.selected == .Some(1)
+            send(mut s, .Edit)
+            w.invalidate()
+            let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_phone)
+            for i in [0u64, 2, 5] { assert w.rect_of(form_field(i)) is .Some(_) }
+            w.input_with(mut s, .Focus { id: form_field(2) }, draw_phone, on_phone)
+            assert focused_input(s, w) == .Some(.Number)
+            type_whole(mut s, mut w, "12")
+            assert focused_text(s, w) == .Some("12")
+            if has_controls {
+                w.input_with(mut s, .Focus { id: form_field(1) }, draw_phone, on_phone)
+                assert focused_input(s, w) == .Some(.LongText { field: 1 })
+                type_whole(mut s, mut w, "One\nTwo")
+                assert focused_text(s, w) == .Some("One\nTwo")
+                w.input_with(mut s, .Activate { id: form_field(4) }, draw_phone, on_phone)
+                assert s.picking is .Some(p) && p.seconds == .Some(1_767_225_605)
+                send(mut s, .Picked { seconds: .None })
+            }
+            let sent = if s.form is .Some(form) { form.drafts[3].flag } else { false }
+            w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("form").child("page").child("fields").child("field-3-row").child("field-3") }, draw_phone, on_phone)
+            assert s.form is .Some(form) && form.drafts[3].flag != sent
+        }
+    }
+}
+
+test "the tabs open resources, and Back goes up one step at a time" {
+    provide { Example } {
+        let s = signed_in()
+        let w = ui.Scene.open<Msg>(512, 393.0, 759.0)
+        w.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_phone)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("tabs").child("tab-1") }, draw_phone, on_phone)
+        settle(mut s)
+        assert s.resource == 1
+        send(mut s, .Select(4))
+        send(mut s, .Edit)
+        let steps = 0u64
+        while back(s) is .Some(msg) {
+            send(mut s, msg)
+            steps += 1
+            assert steps < 9
+        }
+        assert steps == 3 && s.resource == 0 && s.form is .None && s.selected is .None
+    }
+}
+

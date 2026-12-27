@@ -1,0 +1,111 @@
+/// The logo that `youngblood` shows when it is run without a command.
+namespace youngblood_cli
+
+/// The logo in pixels, two rows to a line of text. `c` is cream. `r` and `d` are the heart's red and its shadow, and `R` and
+/// `D` are the same for the name.
+priv const PIXELS: str = r#".rcc...ccr
+.rccr.rccr
+.rrccrccrrr
+rrrccrccrrrr........................................RR
+rcrrccccrrrrd.......................RR..R...RRR.RRR.R.R
+crrrrccrrrrdr..R.R.RRR.R.R.R..R.RRR.R.R.R...R.R.R.R.R.R
+rrrrrccrccrrd..R.R.R.R.R.R.RR.R.R...R.R.R...R.R.R.R.R.R
+rrrrrccrcrcrd..R.R.R.R.R.R.RR.R.R...RR..R...R.R.R.R.R.R
+.rrrrccrccrr...RRR.R.R.R.R.R.RR.R.R.R.R.R...R.R.R.R.R.R
+.rrrrccrcrcr....D..D.D.D.D.D.DD.D.D.D.D.D...D.D.D.D.D.D
+..rrrccrccr.....D..DDD.DDD.D..D.DDD.DD..DDD.DDD.DDD.DD
+...rrrcrrd
+....rrrrd
+.....rrd"#
+
+/// The widest row, which is also the narrowest terminal that the logo fits in.
+priv const LOGO_WIDTH: u64 = 55
+
+/// Shows the logo to a person at a terminal. A pipe, a file and a terminal that is too narrow don't get it.
+priv fn show_logo() needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    if terminal_width(1) < LOGO_WIDTH { return }
+    say("\n${logo(wants_color(std.sys.Env.var("NO_COLOR") ?? "", std.sys.Env.var("TERM") ?? ""))}\n")
+}
+
+/// How many columns the terminal has, or 0 if the output isn't going to one. `output` is 1 for standard output and 2 for standard error.
+priv fn terminal_width(output: i32) -> u64 needs { std.sys.Tty } {
+    let out = std.os.from_raw(output)
+    // The output has to stay open, so this gives the number back instead of closing it.
+    defer { let _ = std.os.into_raw(move out) }
+    let size = std.sys.Tty.winsize(out) ?? return 0
+    // Some terminals don't say how wide they are.
+    if size.cols == 0 { 80 } else { size.cols.to_u64() }
+}
+
+/// See https://no-color.org.
+priv fn wants_color(no_color: str, term: str) -> bool { no_color.is_empty() && !term.is_empty() && term != "dumb" }
+
+/// The logo with its slogan. With color it is drawn in blocks, and without in plain ASCII characters.
+priv fn logo(color: bool) -> str {
+    let rows = PIXELS.lines()
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < rows.len() {
+        let line = if color { blocks(rows[at], rows[at + 1]) } else { characters(rows[at], rows[at + 1]) }
+        // The slogan goes under the name, next to the tip of the heart.
+        if at == 12 { line = "$line${spaces(18 - rows[at].len())}${slogan(color)}" }
+        lines.push(line)
+        at += 2
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn slogan(color: bool) -> str {
+    if color { "\x1b[1mHEART INCLUDED. \x1b[38;5;160mWRITTEN IN BLOOD.\x1b[0m" } else { "HEART INCLUDED. WRITTEN IN BLOOD." }
+}
+
+priv fn spaces(count: u64) -> str {
+    let text = ""
+    while text.len() < count { text.push(" ") }
+    text
+}
+
+priv fn pixel(row: str, at: u64) -> str { if at < row.len() { row[at..at + 1].clone() } else { "." } }
+
+/// Two rows of pixels in one line, with a color for the upper half of each character and one for the lower.
+priv fn blocks(upper: str, lower: str) -> str {
+    let line = ""
+    let at: u64 = 0
+    while at < upper.len() || at < lower.len() {
+        let top = shade(pixel(upper, at))
+        let bottom = shade(pixel(lower, at))
+        line.push(match (top.is_empty(), bottom.is_empty()) {
+            (true, true) => " ",
+            (false, true) => "\x1b[38;5;${top}m▀\x1b[0m",
+            (true, false) => "\x1b[38;5;${bottom}m▄\x1b[0m",
+            (false, false) => "\x1b[38;5;$top;48;5;${bottom}m▀\x1b[0m",
+        })
+        at += 1
+    }
+    line
+}
+
+/// The pixel's number in the 256 colors that terminals share, or nothing for an empty one.
+priv fn shade(pixel: str) -> str {
+    match pixel { "c" => "255", "r" | "R" => "160", "d" | "D" => "88", _ => "" }
+}
+
+/// Two rows of pixels in one line of ASCII characters.
+priv fn characters(upper: str, lower: str) -> str {
+    let line = ""
+    let at: u64 = 0
+    while at < upper.len() || at < lower.len() {
+        let top = pixel(upper, at)
+        let bottom = pixel(lower, at)
+        let is_heart = top == "r" || top == "d" || bottom == "r" || bottom == "d"
+        line.push(if top == "." && bottom == "." { " " }
+            else if top == "c" || bottom == "c" { "@" }
+            else if top == "." { if is_heart { "." } else { "o" } }
+            else if bottom == "." { if is_heart { "'" } else { "\"" } }
+            else if is_heart { ":" }
+            else if top == "D" || bottom == "D" { "%" }
+            else { "#" })
+        at += 1
+    }
+    line
+}

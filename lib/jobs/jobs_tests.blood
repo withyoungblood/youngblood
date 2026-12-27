@@ -1,0 +1,152 @@
+namespace youngblood.jobs
+
+@derive(Eq, Show, sql.Row)
+priv struct Queued { name: str, state: str, attempts: i64, error: str, wait: i64 }
+
+priv fn queued() -> Vec<Queued> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, state, attempts, error, run_at - unixepoch() AS wait FROM background_jobs ORDER BY id".query_as<Queued>()?
+}
+
+priv fn note(title: str) -> youngblood.NoteJob { youngblood.NoteJob { user_id: 1, title: title.clone() } }
+
+priv fn titles() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [n.title.clone() for n in sql"SELECT id, title FROM notes ORDER BY id".query_as<youngblood.NoteJson>()?]
+}
+
+test "a job runs when it is due, and then leaves the queue" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let _ = youngblood.accounts.create_user("ada@example.com", "Ada")?
+        enqueue("add_note", note("Now"))?
+        enqueue_in(60, "add_note", note("Later"))?
+        assert run_due()? == 1
+        assert titles()? == ["Now"]
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert run_due()? == 1
+        assert titles()? == ["Now", "Later"]
+        assert queued()?.is_empty()
+    }
+}
+
+test "a job that is queued in a transaction disappears if that fails" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let result = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    enqueue("add_note", note("Never"))?
+                    fail youngblood.invalid("no")
+                }
+            })?
+        } catch { youngblood.Refusal { .. } => (), _ => ? }
+        assert result == ()
+        assert queued()?.is_empty()
+    }
+}
+
+test "a job that fails is tried again later, until its last attempt" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        enqueue("add_note", note("Early"))?
+        assert run_due()? == 1
+        assert queued()? == [Queued { name: "add_note", state: "waiting", attempts: 1, error: "That user is gone.", wait: 30 }]
+        assert run_due()? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(30))
+        assert run_due()? == 1
+        assert queued()?[0].state == "failed"
+        std.sys.Clock.Test.advance(std.time.seconds(100_000))
+        let _ = run_due()?
+        assert queued()?[0].attempts == 2
+
+        // An admin can start it over once the reason is gone.
+        let _ = youngblood.accounts.create_user("ada@example.com", "Ada")?
+        sql.tx_write(|mut tx: sql.Tx| -> () { run_again(tx, 1)? })?
+        assert run_due()? >= 1
+        assert titles()?.contains("Early")
+    }
+}
+
+test "jobs that can't work fail at once" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        enqueue("add_note", "not a note")?
+        enqueue("no_such_job", note("x"))?
+        assert run_due()? == 2
+        for job in queued()? { assert job.state == "failed" && job.attempts == 1 && !job.error.is_empty() }
+    }
+}
+
+test "a job that was running when the app stopped runs again, but not forever" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        enqueue("add_note", note("Lost"))?
+        for attempt in 1..=2 {
+            assert take()?.is_some()
+            assert take()?.is_none()
+            std.sys.Clock.Test.advance(std.time.seconds(LEASE_SECONDS))
+            assert queued()?[0].attempts == attempt.to_i64()
+        }
+        assert run_due()? == 1
+        assert queued()?[0].state == "failed"
+        assert titles()?.is_empty()
+    }
+}
+
+test "a run that took too long can't change what a newer one records" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        enqueue("add_note", note("Slow"))?
+        let first = take()?
+        std.sys.Clock.Test.advance(std.time.seconds(LEASE_SECONDS))
+        assert take()?.is_some()
+        let .Some(old) = first else { fail std.NotFound {} }
+        finish(old, 5, .Done)?
+        assert queued()?.len() == 1
+    }
+}
+
+test "a job that repeats runs on the hour, and once for all that it missed" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let _ = youngblood.accounts.create_user("ada@example.com", "Ada")?
+        std.sys.Clock.Test.advance(std.time.seconds(600))
+        assert run_due()? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(3_000))
+        assert run_due()? == 1
+        assert run_due()? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(5 * 3_600))
+        assert run_due()? == 1
+        assert titles()? == ["Hourly", "Hourly"]
+    }
+}
+
+test "a job that repeats keeps only its latest failure" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let _ = run_due()?
+        for _ in 0..3 {
+            std.sys.Clock.Test.advance(std.time.seconds(3_600))
+            for _ in 0..MAX_ATTEMPTS {
+                let _ = run_due()?
+                std.sys.Clock.Test.advance(std.time.seconds(LONGEST_WAIT_SECONDS))
+            }
+        }
+        assert queued()?.len() == 1
+    }
+}
+
+test "the waits grow, up to a limit" {
+    assert [wait_after(n) for n in 1i64..5] == [30, 120, 480, 1_920]
+    assert wait_after(1_000) == LONGEST_WAIT_SECONDS
+}
+
+test "the worker stops when it is told to" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        let _ = youngblood.accounts.create_user("ada@example.com", "Ada")?
+        enqueue("add_note", note("Worker"))?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        scope {
+            let worker = fork { work_until(stop) }
+            for _ in 0..500 {
+                if !(titles() ?? []).is_empty() { break }
+                std.tasks.sleep(std.time.millis(10)) ?? ()
+            }
+            stop.notify_all()
+            worker.join_ok()
+        }
+        assert titles()? == ["Worker"]
+    }
+}

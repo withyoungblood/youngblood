@@ -1,0 +1,54 @@
+/// What the admin manages in an app: the framework's accounts, and the tables of the app's own resources.
+namespace youngblood
+
+pub fn admin_tables(plan: Plan) -> Vec<youngblood.admin.Table> {
+    let all = youngblood.accounts.admin_tables()
+    for t in youngblood.files.admin_tables() { all.push(t.clone()) }
+    // These exist in every app, and without accounts they stay empty.
+    if !plan.info.has_accounts { for i in 0..all.len() { all[i].is_hidden = true } }
+    // Left over in the database, and used by nothing. See MIGRATION_2.
+    all.push(youngblood.admin.Table { table: "teams", singular: "team", plural: "teams", is_hidden: true })
+    all.push(youngblood.admin.Table { table: "team_members", singular: "team member", plural: "team members", is_hidden: true })
+    for t in youngblood.jobs.admin_tables() { all.push(t.clone()) }
+    for r in plan.resources {
+        for t in r.admin { all.push(t.clone()) }
+    }
+    all
+}
+
+pub layer AppAdmin(move tables: Vec<youngblood.admin.Table>, cost: youngblood.accounts.HashCost): youngblood.admin.AdminSite
+    needs { App, sql.Db, std.sys.Random }
+{
+    fn tables() -> Vec<youngblood.admin.Table> { tables.clone() }
+
+    fn clean(table: str, column: str, value: str) -> str fails { youngblood.admin.Invalid } {
+        if table == "users" && column == "email" { return youngblood.accounts.admin_clean_email(value)? }
+        try { App.admin_clean(table, column, value)? } catch { Refusal { message, .. } => fail youngblood.admin.Invalid { message } }
+    }
+
+    fn saved(tx: sql.Tx, table: str, id: i64, secrets: Vec<(str, str)>)
+        fails { youngblood.admin.Invalid, youngblood.admin.Unavailable, sql.Error }
+    {
+        if table == "users" { youngblood.accounts.admin_saved(tx, id, secrets, cost)? }
+    }
+
+    fn attend(tx: sql.Tx, table: str, id: i64) fails { sql.Error } {
+        if table == "background_jobs" { youngblood.jobs.run_again(tx, id)? }
+    }
+
+    fn hash_password(password: str) -> str fails { youngblood.admin.Invalid, youngblood.admin.Unavailable } {
+        youngblood.accounts.admin_hash_password(password, cost)?
+    }
+
+    fn verify_password(password: str, hash: str) -> bool fails { youngblood.admin.Unavailable } {
+        youngblood.accounts.verify_password(password, hash) ?? fail youngblood.admin.Unavailable {}
+    }
+}
+
+/// Tables that are neither in the admin nor marked as hidden from it. Every app has a test that this is empty,
+/// so that a new table can't be forgotten.
+pub fn unlisted_tables() -> Vec<str> needs { App, sql.Db } fails { mcp.Error, sql.Error } {
+    let known = youngblood.admin.own_table_names()
+    for t in admin_tables(Plan.load()?) { known.push(t.table.clone()) }
+    [t.clone() for t in youngblood.db.tables()? if !known.contains(t)]
+}

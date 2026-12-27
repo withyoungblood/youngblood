@@ -1,0 +1,18 @@
+#!/bin/bash
+# Makes "Kitchen sink.app" in apps/desktop/build. It needs a Mac with Apple silicon, macOS 15, Xcode Command Line Tools 16.3
+# and Blood 0.0.23. The app is signed for this computer only: giving it to other people takes an Apple developer account.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+[ "$(uname -s)" = Darwin ] || { echo "error: a Mac app can only be built on a Mac" >&2; exit 1; }
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org" >&2; exit 1; }
+here="$(cd "$(dirname "$0")" && pwd)"
+bundle="$here/build/Kitchen sink.app"
+
+rm -rf "$bundle"
+mkdir -p "$bundle/Contents/MacOS"
+cd "$here/.."
+blood pkg fetch
+blood build kitchen_sink.desktop.main --release -o "$bundle/Contents/MacOS/kitchen_sink"
+cp "$here/Info.plist" "$bundle/Contents/Info.plist"
+codesign --force --sign - "$bundle"
+echo "Made $bundle"

@@ -1,0 +1,115 @@
+/// What a command is about to write. It is worked out in full before the first file is touched.
+namespace youngblood_cli
+
+pub struct Changes {
+    pub files: Vec<NewFile> = [],
+    /// Files that exist, with their new text.
+    pub replaced: Vec<NewFile> = [],
+    /// Lines for files that exist, each above the comment `// youngblood:` followed by `marker`.
+    pub lines: Vec<NewLine> = [],
+    /// Code for the end of `app.blood`.
+    pub ending: str = "",
+}
+
+@derive(Eq, Show)
+pub struct NewFile { pub path: str, pub text: str, pub is_program: bool = false }
+
+@derive(Eq, Show)
+pub struct NewLine { pub marker: str, pub text: str, pub file: str = APP }
+
+pub const APP: str = "app.blood"
+/// Holds a folder for each resource. Their namespaces leave it out, as in `shop.books`.
+pub const FEATURES: str = "features"
+
+/// Replaces each `<<name>>` in a template.
+pub fn fill(template: str, values: Vec<(str, str)>) -> str {
+    let text = template.clone()
+    for (name, value) in values { text = text.replace("<<$name>>", value) }
+    text
+}
+
+/// Adds each line above its comment, with the comment's indentation. Returns the lines whose comment is gone.
+pub fn insert_lines(app: str, lines: Vec<NewLine>) -> (str, Vec<NewLine>) {
+    let made: Vec<str> = []
+    let placed: Vec<NewLine> = []
+    for row in app.split("\n") {
+        let comment = row.trim()
+        for line in lines {
+            if comment != "// youngblood:${line.marker}" { continue }
+            made.push("${row.split("//")[0]}${line.text}")
+            placed.push(line.clone())
+        }
+        made.push(row.clone())
+    }
+    (std.text.join(made, "\n"), [line.clone() for line in lines if !placed.contains(line)])
+}
+
+/// Writes the changes below `root`, or only lists them. Nothing is written if a file is in the way.
+pub fn Changes.apply(changes: Changes, root: str, dry_run: bool) needs { Screen, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    try {
+        for file in changes.files {
+            if std.sys.Fs.exists("$root/${file.path}")? { fail problem("${file.path} already exists. Nothing changed. Move that file, or use a different name.") }
+        }
+        let edited: Vec<NewFile> = []
+        let missing: Vec<NewLine> = []
+        for path in edited_paths(changes) {
+            let (text, left) = insert_lines(std.sys.Fs.read_text("$root/$path")?, [l.clone() for l in changes.lines if l.file == path])
+            for line in left { missing.push(line.clone()) }
+            edited.push(NewFile { path: path.clone(), text: if path == APP { "$text${changes.ending}" } else { text } })
+        }
+        if dry_run { say("Dry run: nothing changed. Without --dry-run, the command does this:") }
+        for file in changes.files {
+            if !dry_run { create(root, file)? }
+            say(change_row("create", "✓ created", GREEN, file.path, dry_run))
+        }
+        for file in changes.replaced {
+            if !dry_run { std.sys.Fs.write("$root/${file.path}", std.bytes.of_str(file.text))? }
+            say(change_row("change", "✓ changed", CYAN, file.path, dry_run))
+        }
+        if !dry_run { for file in edited { std.sys.Fs.write("$root/${file.path}", std.bytes.of_str(file.text))? } }
+        for line in changes.lines { if !missing.contains(line) { say(change_row("add", "✓ added", CYAN, "${line.file}: ${line.text}", dry_run)) } }
+        for row in changes.ending.trim().split("\n") { if !row.is_empty() { say(change_row("add", "✓ added", CYAN, "$APP: $row", dry_run)) } }
+        if !missing.is_empty() {
+            say("\nAdd these lines by hand. The comments that mark their places are not in the files:")
+            for line in missing { say("  ${line.file}, in ${place_of(line.marker)}: ${line.text}") }
+        }
+    } catch {
+        Problem { message } => fail problem(message),
+        std.sys.IoError { path, .. } => fail problem("cannot read or write $path. Make sure that you have access to it and that the disk is not full."),
+        std.Malformed { .. } => fail problem("cannot add lines to a file that is not UTF-8 text. Save $APP as UTF-8. Then try again."),
+    }
+}
+
+/// One line of the list. A terminal gets it in a color, and with a tick once it is written.
+priv fn change_row(verb: str, done: str, color: str, what: str, dry_run: bool) -> str needs { Screen } {
+    let is_written = is_live(.Out) && !dry_run
+    // A tick is three bytes and one column.
+    let start = if is_written { "  $done${spaces(12 - done.len())}" } else { "  $verb${spaces(8 - verb.len())}" }
+    paint("$start$what", color, .Out)
+}
+
+priv fn edited_paths(changes: Changes) -> Vec<str> {
+    let paths: Vec<str> = if changes.ending.is_empty() { [] } else { [APP.clone()] }
+    for line in changes.lines { if !paths.contains(line.file) { paths.push(line.file.clone()) } }
+    paths
+}
+
+priv fn place_of(marker: str) -> str {
+    match marker {
+        "resources" => "the list of resources",
+        "jobs" => "the list in jobs()",
+        "migrations" => "the list in migrations(), after the others",
+        name => "the match in $name()",
+    }
+}
+
+/// Fails rather than replace a file that has appeared since the check.
+priv fn create(root: str, file: NewFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/${file.path}"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let mode: u32 = if file.is_program { 493 } else { 420 } // 0755 and 0644
+    let opened = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let written = try std.sys.Fs.write_all(opened, std.bytes.of_str(file.text))
+    std.sys.Fs.close(move opened)?
+    written?
+}

@@ -1,0 +1,860 @@
+/// The page's script. It reads whiteboard.html as a document that can't run anything, and shows only the text in it.
+///
+/// A change on the page is a function that edits such a document. It is made in the newest text of the file, and if an
+/// agent saved first, it is made again in the agent's text. So neither side's work is lost.
+namespace youngblood_cli.whiteboard
+
+pub const PAGE_SCRIPT: str = r##""use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const make = (tag, className, text) => {
+    const made = document.createElement(tag);
+    if (className) made.className = className;
+    if (text) made.textContent = text;
+    return made;
+  };
+  const view = $("view"), world = $("world"), editor = $("editor");
+  const WIDTH = 260, GAP = 40, COLUMN = 170;
+
+  // --- The file ---
+
+  let version = "";
+  let tag = "";
+  let features = [];
+  let file = null;       // the newest text of the file as a document, with `waiting` made in it
+  let waiting = [];      // changes that aren't in the file yet
+  let past = [];         // for Undo: which sections each change touched, before and after
+  let saving = false;
+  let saves = 0;
+  const found = new Map(); // places that the page chose for boxes without one
+
+  const sections = (doc) => [...doc.querySelectorAll("section")].filter((s) => !s.parentElement.closest("section"));
+  const section = (doc, id) => sections(doc).find((s) => s.id === id);
+  const isArrow = (node) => node.localName === "a" && (node.getAttribute("href") || "").startsWith("#");
+  const arrowsIn = (s) => [...s.querySelectorAll("a[href^='#']")];
+  const targetOf = (a) => {
+    const id = a.getAttribute("href").slice(1);
+    try { return decodeURIComponent(id); } catch { return id; }
+  };
+  const clean = (text) => (text || "").replace(/\s+/g, " ").trim();
+
+  const freeId = (doc, title) => {
+    const base = title.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "box";
+    let id = base;
+    for (let n = 2; section(doc, id); n++) id = `${base}_${n}`;
+    return id;
+  };
+
+  const parse = (text) => {
+    const doc = new DOMParser().parseFromString(text, "text/html");
+    const seen = new Set();
+    for (const s of sections(doc)) {
+      if (!s.id || seen.has(s.id)) s.id = freeId(doc, clean(s.querySelector("h1,h2,h3,h4,h5,h6")?.textContent));
+      seen.add(s.id);
+    }
+    return doc;
+  };
+
+  const textOf = (doc) => {
+    // The parser moves what follows </body> into it, which would add an empty line at each save.
+    const last = doc.body.lastChild;
+    if (last && last.nodeType === Node.TEXT_NODE) last.data = last.data.trimEnd() + "\n";
+    doc.body.normalize();
+    for (const node of doc.body.childNodes) if (node.nodeType === Node.TEXT_NODE) node.data = node.data.replace(/\n(\s*\n){2,}/g, "\n\n");
+    return [...doc.childNodes].map((node) => {
+      if (node.nodeType === Node.DOCUMENT_TYPE_NODE) return "<!doctype html>";
+      if (node.nodeType === Node.COMMENT_NODE) return `<!--${node.data}-->`;
+      // Without the closing tags, an agent can add a box at the end of the file.
+      return node.outerHTML.replace(/\s*<\/body><\/html>$/, "");
+    }).join("\n") + "\n";
+  };
+
+  const placeOf = (s) => {
+    const style = s.getAttribute("style") || "";
+    const read = (side) => parseFloat(new RegExp(`(?:^|;)\\s*${side}\\s*:\\s*(-?[\\d.]+)`, "i").exec(style)?.[1]);
+    const x = read("left"), y = read("top");
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  };
+  const setPlace = (s, { x, y }) => {
+    const others = (s.getAttribute("style") || "").split(";").map((part) => part.trim()).filter((part) => part && !/^(left|top)\s*:/i.test(part));
+    s.setAttribute("style", [`left: ${Math.round(x)}px`, `top: ${Math.round(y)}px`, ...others].join("; "));
+  };
+
+  // The text of a box as lines, where "- " starts an item of a list and "1. " a step.
+  const headingOf = (s) => s.querySelector("h1,h2,h3,h4,h5,h6");
+  const plain = (node) => {
+    const copy = node.cloneNode(true);
+    if (copy.querySelectorAll) for (const a of arrowsIn(copy)) a.remove();
+    return clean(copy.textContent);
+  };
+  const isList = (node) => node.localName === "ul" || node.localName === "ol";
+  const isText = (node) => node.nodeType !== Node.COMMENT_NODE && !["script", "style", "template"].includes(node.localName) && !!plain(node);
+  const linesOf = (s) => {
+    const lines = [];
+    const heading = headingOf(s);
+    for (const node of s.childNodes) {
+      if (node === heading || isArrow(node)) continue;
+      if (isList(node)) {
+        [...node.children].map(plain).filter(Boolean).forEach((item, i) => lines.push(node.localName === "ul" ? `- ${item}` : `${i + 1}. ${item}`));
+      } else if (isText(node)) lines.push(plain(node));
+    }
+    return lines;
+  };
+  const readLine = (line) => {
+    const item = /^(?:([-*])|\d+[.)])\s+(.*)$/.exec(line);
+    return item ? { list: item[1] ? "ul" : "ol", text: item[2] } : { list: null, text: line };
+  };
+  const listed = (lines, add) => {
+    let list = null;
+    for (const { list: kind, text } of lines.map(readLine)) {
+      if (!kind) { add("p", text); list = null; continue; }
+      if (!list || list.localName !== kind) list = add(kind);
+      list.append(Object.assign(list.ownerDocument.createElement("li"), { textContent: text }));
+    }
+  };
+
+  /// Puts this title and these lines in a box. What someone wrote in the file stays as it is where its text is still the same,
+  /// so links, bold words, tables, pictures and comments aren't lost.
+  const write = (s, title, lines) => {
+    const doc = s.ownerDocument;
+    const isNew = !s.hasChildNodes();
+    const heading = headingOf(s) || doc.createElement("h2");
+    if (clean(heading.textContent) !== title) heading.textContent = title;
+    if (!heading.parentElement) s.prepend("\n    ", heading);
+    if (!isNew && linesOf(s).join("\n") === lines.join("\n")) return;
+
+    const arrows = arrowsIn(s);
+    const textless = [], old = new Map(); // from what an element shows to the elements that show it
+    const keep = (kind, node) => { const key = `${kind} ${plain(node)}`; old.set(key, [...(old.get(key) || []), node]); };
+    for (const node of s.childNodes) {
+      if (node === heading || node.nodeType === Node.TEXT_NODE || isArrow(node)) continue;
+      if (isList(node)) for (const item of node.children) keep("li", item);
+      else if (isText(node)) keep("p", node);
+      else textless.push(node);
+    }
+    const parts = [heading, ...textless], lists = [];
+    listed(lines, (kind, text) => {
+      const made = doc.createElement(kind);
+      if (text) made.textContent = text; else lists.push(made);
+      const part = (text && old.get(`${kind} ${text}`)?.shift()) || made;
+      parts.push(part);
+      return part;
+    });
+    for (const list of lists) {
+      list.replaceChildren(...[...list.children].flatMap((item) => ["\n      ", old.get(`li ${item.textContent}`)?.shift() || item]), "\n    ");
+    }
+    const left = arrows.filter((a) => !parts.some((part) => part.contains(a)));
+    s.replaceChildren(...[...parts, ...left].flatMap((part) => ["\n    ", part]), "\n  ");
+  };
+
+  const addSection = (doc, id) => {
+    const s = doc.createElement("section");
+    s.id = id;
+    doc.body.append("\n  ", s, "\n");
+    return s;
+  };
+  const addArrow = (doc, from, to, label) => {
+    const s = section(doc, from);
+    if (!s || !section(doc, to)) return;
+    const old = arrowsIn(s).find((a) => targetOf(a) === to);
+    if (old) { if (label) old.textContent = label; return; }
+    const a = doc.createElement("a");
+    a.setAttribute("href", `#${to}`);
+    a.textContent = label;
+    s.append("  ", a, "\n  ");
+  };
+  const removeWithSpace = (node) => {
+    const before = node.previousSibling;
+    if (before && before.nodeType === Node.TEXT_NODE && !before.data.trim()) before.remove();
+    node.remove();
+  };
+
+  const snapshot = (doc) => new Map(sections(doc).map((s) => [s.id, s.outerHTML]));
+
+  /// Makes a change here, and then in the file.
+  const change = (edit, isUndo) => {
+    if (!file) return;
+    // Places that the page chose are kept from now on, so that boxes don't jump at the next edit.
+    const chosen = [...boxes.keys()].map((id) => [id, found.get(id)]).filter(([, place]) => place);
+    const both = (doc) => {
+      for (const [id, place] of chosen) {
+        const s = section(doc, id);
+        if (s && !placeOf(s)) setPlace(s, place);
+      }
+      edit(doc);
+    };
+    const before = snapshot(file);
+    both(file);
+    const after = snapshot(file);
+    if (!isUndo) {
+      const touched = [...new Set([...before.keys(), ...after.keys()])].filter((id) => before.get(id) !== after.get(id));
+      if (!touched.length) {
+        // What arrived during a drag hasn't been drawn yet.
+        if (isStale) render();
+        return;
+      }
+      past.push(touched.map((id) => ({ id, before: before.get(id), after: after.get(id) })));
+    }
+    waiting.push(both);
+    render();
+    save();
+  };
+
+  const undo = () => {
+    const last = past.pop();
+    if (!last) return;
+    let kept = 0;
+    change((doc) => {
+      kept = 0;
+      for (const { id, before, after } of last) {
+        const s = section(doc, id);
+        // Someone else has changed it since, and that stays.
+        if (s?.outerHTML !== after) { kept++; continue; }
+        if (!before) removeWithSpace(s);
+        else if (s) s.outerHTML = before;
+        else { doc.body.append("\n  "); doc.body.insertAdjacentHTML("beforeend", before); doc.body.append("\n"); }
+      }
+    }, true);
+    if (kept) tell("Some of that has been changed since, so it was left as it is.");
+  };
+
+  // --- Talking to the server ---
+
+  let told = 0;
+  const tell = (text, isProblem) => {
+    $("status").textContent = text;
+    $("status").classList.toggle("problem", !!isProblem);
+    clearTimeout(told);
+    if (!isProblem) told = setTimeout(() => { $("status").textContent = ""; }, 4000);
+  };
+  let isLost = false;
+  const lost = (text) => { isLost = true; tell(waiting.length ? `${text} Your last changes aren't saved yet, so keep this page open.` : text, true); };
+  const back = () => { if (isLost) { isLost = false; tell("Connected again."); } };
+  const STOPPED = "The whiteboard has stopped. Run youngblood whiteboard to go on.";
+
+  const take = (answer) => {
+    version = answer.version;
+    features = answer.features;
+    file = parse(answer.text);
+    for (const edit of waiting) edit(file);
+    render();
+  };
+
+  const save = async () => {
+    if (saving) return;
+    saving = true;
+    try {
+      while (waiting.length) {
+        saves++;
+        const sent = waiting.length;
+        const answer = await fetch("/whiteboard", { method: "PUT", headers: { "If-Match": version, "Content-Type": "text/html" }, body: textOf(file) });
+        if (answer.status !== 200 && answer.status !== 409) { lost(await answer.text()); break; }
+        // After 409 the changes are made again in what the file has now, and sent once more.
+        const now = await answer.json();
+        if (answer.ok) waiting.splice(0, sent);
+        const old = snapshot(file);
+        take(now);
+        if (!answer.ok) announce(old);
+        back();
+      }
+    } catch { lost(STOPPED); }
+    saves++;
+    saving = false;
+  };
+
+  const poll = async () => {
+    const started = saves;
+    try {
+      const answer = await fetch("/whiteboard", { headers: tag ? { "If-None-Match": tag } : {}, cache: "no-store" });
+      if (answer.status === 200) {
+        const now = await answer.json();
+        // A save that began meanwhile has a newer answer.
+        if (!saving && saves === started) {
+          tag = answer.headers.get("ETag");
+          const isFirst = !file;
+          const old = file && snapshot(file);
+          take(now);
+          if (isFirst) fit(); else announce(old);
+        }
+      }
+      if (answer.status === 200 || answer.status === 304) { if (waiting.length) save(); else back(); } else lost(await answer.text());
+    } catch { lost(STOPPED); }
+    setTimeout(poll, 400);
+  };
+
+  /// Says which boxes an agent has just changed, and lights them up. The view stays where it is.
+  const announce = (old) => {
+    const changed = sections(file).filter((s) => old.get(s.id) !== s.outerHTML);
+    for (const { id } of changed) {
+      const el = boxes.get(id)?.el;
+      if (!el) continue;
+      el.classList.remove("changed");
+      void el.offsetWidth;
+      el.classList.add("changed");
+    }
+    if (changed.length) tell(changed.length === 1 ? `${boxes.get(changed[0].id)?.title ?? changed[0].id} changed.` : `${changed.length} boxes changed.`);
+    if (!old.size && boxes.size) fit();
+  };
+
+  // --- Drawing ---
+
+  const boxes = new Map(); // id → { el, title, lines, arrows, x, y, w, h, source }
+  let arrows = [];         // { from, to, label, el, text }
+  let selected = null;     // { box: id } or { from, to }
+  let isBusy = false;      // while something is being dragged
+  let isStale = false;
+
+  const fill = (el, id, title, lines, isPlanned) => {
+    const join = make("div", "join");
+    join.title = "Drag to another box to connect them";
+    el.replaceChildren(make("h2", "", title));
+    listed(lines, (kind, text) => { const made = make(kind, "", text); el.append(made); return made; });
+    if (isPlanned) el.append(make("small", "", "Not built yet"));
+    el.append(join);
+    el.classList.toggle("planned", isPlanned);
+    el.setAttribute("aria-label", title);
+  };
+
+  const render = () => {
+    if (isBusy) { isStale = true; return; }
+    isStale = false;
+    const built = new Set(features.map((f) => f.id));
+    const all = sections(file);
+    const ids = new Set(all.map((s) => s.id));
+    for (const [id, box] of boxes) if (!ids.has(id)) { box.el.remove(); boxes.delete(id); found.delete(id); }
+    for (const s of all) {
+      const isPlanned = !built.has(s.id);
+      const source = `${isPlanned}${s.outerHTML}`;
+      let box = boxes.get(s.id);
+      if (!box) {
+        const el = make("div", "box");
+        el.dataset.id = s.id;
+        el.tabIndex = 0;
+        el.setAttribute("role", "group");
+        $("boxes").append(el);
+        boxes.set(s.id, box = { el, source: "" });
+      }
+      box.arrows = arrowsIn(s).map((a) => ({ from: s.id, to: targetOf(a), label: clean(a.textContent) }));
+      if (box.source !== source) {
+        box.source = source;
+        box.title = clean(s.querySelector("h1,h2,h3,h4,h5,h6")?.textContent) || s.id;
+        box.lines = linesOf(s);
+        fill(box.el, s.id, box.title, box.lines, isPlanned);
+      }
+      box.w = box.el.offsetWidth;
+      box.h = box.el.offsetHeight;
+      const place = placeOf(s);
+      if (place) found.delete(s.id);
+      Object.assign(box, place || found.get(s.id) || { x: null, y: null });
+    }
+    arrangeNew();
+    for (const box of boxes.values()) move(box);
+    drawArrows();
+    $("title").textContent = document.title = file.title || "Whiteboard";
+    $("empty").hidden = boxes.size > 0 || !editor.hidden;
+    const missing = features.filter((f) => !ids.has(f.id));
+    $("features").hidden = !missing.length;
+    $("features").textContent = missing.length === 1 ? "Add 1 feature map" : `Add ${missing.length} feature maps`;
+    $("undo").disabled = !past.length;
+    select(selected);
+  };
+
+  const move = (box) => { box.el.style.left = `${box.x}px`; box.el.style.top = `${box.y}px`; };
+
+  const drawArrows = () => {
+    const pairs = new Set();
+    const wanted = [];
+    for (const box of boxes.values()) {
+      for (const arrow of box.arrows) {
+        const key = JSON.stringify([arrow.from, arrow.to]);
+        if (arrow.to === arrow.from || !boxes.has(arrow.to) || pairs.has(key)) continue;
+        pairs.add(key);
+        wanted.push({ ...arrow, key });
+      }
+    }
+    const old = new Map(arrows.map((a) => [a.key, a]));
+    arrows = wanted.map((arrow) => {
+      const kept = old.get(arrow.key);
+      old.delete(arrow.key);
+      if (kept) { kept.label = arrow.label; return kept; }
+      const el = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      const hit = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      hit.setAttribute("class", "hit");
+      hit.setAttribute("tabindex", "0");
+      hit.setAttribute("role", "button");
+      line.setAttribute("class", "line");
+      el.append(hit, line);
+      $("arrows").append(el);
+      const text = make("div", "label");
+      $("labels").append(text);
+      const made = { ...arrow, el, hit, line, text };
+      for (const part of [hit, text]) {
+        part.addEventListener("pointerdown", (e) => { if (!connecting) { e.stopPropagation(); closeEditor(true); select({ from: made.from, to: made.to }); } });
+        part.addEventListener("dblclick", (e) => { e.stopPropagation(); editArrow(made); });
+      }
+      hit.addEventListener("focus", () => select({ from: made.from, to: made.to }));
+      return made;
+    });
+    for (const gone of old.values()) { gone.el.remove(); gone.text.remove(); }
+    for (const arrow of arrows) {
+      const a = boxes.get(arrow.from), b = boxes.get(arrow.to);
+      const { path, x, y } = route(a, b, pairs.has(JSON.stringify([arrow.to, arrow.from])) ? 16 : 0);
+      arrow.hit.setAttribute("d", path);
+      arrow.line.setAttribute("d", path);
+      arrow.hit.setAttribute("aria-label", `Arrow from ${a.title} to ${b.title}${arrow.label ? `: ${arrow.label}` : ""}`);
+      arrow.text.hidden = !arrow.label;
+      arrow.text.textContent = arrow.title = arrow.label;
+      arrow.text.title = arrow.label;
+      arrow.text.style.left = `${x}px`;
+      arrow.text.style.top = `${y}px`;
+    }
+  };
+
+  /// A curve between the sides that face each other, or over the top or bottom if another box is in the way.
+  /// `shift` keeps two opposite arrows apart.
+  const route = (a, b, shift) => {
+    const straight = curve(...ends(a, b, shift));
+    const inWay = [...boxes.values()].filter((o) => o !== a && o !== b && straight.points.some(([x, y]) => x > o.x && x < o.x + o.w && y > o.y && y < o.y + o.h));
+    if (!inWay.length || Math.abs(a.x - b.x) < WIDTH) return straight;
+    const all = [a, b, ...inWay];
+    const top = Math.min(...all.map((o) => o.y)), bottom = Math.max(...all.map((o) => o.y + o.h));
+    const isOver = a.y + b.y - 2 * top <= 2 * bottom - a.y - a.h - b.y - b.h;
+    const x = (o) => o.x + o.w / 2 + shift, y = (o) => (isOver ? o.y : o.y + o.h), far = isOver ? top - 70 : bottom + 70;
+    return curve([x(a), y(a)], [x(a), far], [x(b), far], [x(b), y(b)]);
+  };
+  const curve = (p, c, d, q) => {
+    const at = (t) => [0, 1].map((i) => (1 - t) ** 3 * p[i] + 3 * (1 - t) ** 2 * t * c[i] + 3 * (1 - t) * t ** 2 * d[i] + t ** 3 * q[i]);
+    const [x, y] = at(0.5);
+    return { path: `M${p}C${c} ${d} ${q}`, x, y, points: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9].map(at) };
+  };
+  const ends = (a, b, shift) => {
+    const ax = a.x + a.w / 2, ay = a.y + a.h / 2, bx = b.x + b.w / 2, by = b.y + b.h / 2;
+    const across = Math.max(b.x - a.x - a.w, a.x - b.x - b.w), down = Math.max(b.y - a.y - a.h, a.y - b.y - b.h);
+    let p, q, c, d;
+    if (across >= down) {
+      const way = bx >= ax ? 1 : -1, bend = Math.max(40, Math.abs(across) / 2);
+      p = [ax + way * a.w / 2, ay + way * shift]; q = [bx - way * b.w / 2, by + way * shift];
+      c = [p[0] + way * bend, p[1]]; d = [q[0] - way * bend, q[1]];
+    } else {
+      const way = by >= ay ? 1 : -1, bend = Math.max(40, Math.abs(down) / 2);
+      p = [ax + way * shift, ay + way * a.h / 2]; q = [bx + way * shift, by - way * b.h / 2];
+      c = [p[0], p[1] + way * bend]; d = [q[0], q[1] - way * bend];
+    }
+    return [p, c, d, q];
+  };
+
+  // --- Finding places for boxes ---
+
+  /// Columns that follow the arrows from left to right, with boxes that have none in rows below.
+  const layout = () => {
+    const next = new Map([...boxes].map(([id, box]) => [id, [...new Set(box.arrows.map((a) => a.to))].filter((to) => to !== id && boxes.has(to))]));
+    const joined = new Set([...next].flatMap(([id, to]) => (to.length ? [id, ...to] : [])));
+    const columnOf = new Map(), order = [], state = new Map();
+    const forward = new Map([...next.keys()].map((id) => [id, []]));
+    const visit = (id) => {
+      state.set(id, "open");
+      for (const to of next.get(id)) {
+        if (state.get(to) === "open") continue; // this arrow closes a circle
+        forward.get(id).push(to);
+        if (!state.has(to)) visit(to);
+      }
+      state.set(id, "done");
+      order.unshift(id);
+    };
+    for (const id of joined) if (!state.has(id)) visit(id);
+    for (const id of order) columnOf.set(id, columnOf.get(id) ?? 0);
+    for (const id of order) for (const to of forward.get(id)) columnOf.set(to, Math.max(columnOf.get(to), columnOf.get(id) + 1));
+    // Right before what it points at, so that arrows are short.
+    for (const id of [...order].reverse()) if (forward.get(id).length) columnOf.set(id, Math.min(...forward.get(id).map((to) => columnOf.get(to))) - 1);
+    const columns = [];
+    for (const id of order) (columns[columnOf.get(id)] ??= []).push(id);
+    const places = new Map();
+    const height = (ids) => ids.reduce((sum, id) => sum + boxes.get(id).h + GAP, -GAP);
+    const tallest = Math.max(0, ...columns.map(height));
+    columns.forEach((ids, column) => {
+      const middle = (id) => {
+        const before = order.filter((from) => places.has(from) && forward.get(from).includes(id)).map((from) => places.get(from).y + boxes.get(from).h / 2);
+        return before.length ? before.reduce((sum, y) => sum + y, 0) / before.length : 0;
+      };
+      if (column) { const at = new Map(ids.map((id) => [id, middle(id)])); ids.sort((a, b) => at.get(a) - at.get(b)); }
+      let y = (tallest - height(ids)) / 2;
+      for (const id of ids) { places.set(id, { x: column * (WIDTH + COLUMN), y }); y += boxes.get(id).h + GAP; }
+    });
+    let x = 0, y = tallest ? tallest + 2 * GAP : 0, row = 0;
+    for (const id of boxes.keys()) {
+      if (joined.has(id)) continue;
+      if (x >= 4 * (WIDTH + GAP)) { x = 0; y += row + GAP; row = 0; }
+      places.set(id, { x, y });
+      x += WIDTH + GAP;
+      row = Math.max(row, boxes.get(id).h);
+    }
+    return places;
+  };
+
+  const isFree = (at, box) => [...boxes.values()].every((o) => o === box || o.x === null
+    || at.x + box.w + 20 <= o.x || o.x + o.w + 20 <= at.x || at.y + box.h + 20 <= o.y || o.y + o.h + 20 <= at.y);
+
+  /// Boxes with a place stay. Each new one goes beside a box that it is connected to, or below the others.
+  const arrangeNew = () => {
+    let left = [...boxes].filter(([, box]) => box.x === null);
+    if (!left.length) return;
+    if (left.length === boxes.size) {
+      for (const [id, place] of layout()) { found.set(id, place); Object.assign(boxes.get(id), place); }
+      return;
+    }
+    while (left.length) {
+      const near = ([id, box]) => {
+        const after = [...boxes.values()].find((o) => o.x !== null && o.arrows.some((a) => a.to === id));
+        if (after) return { x: after.x + after.w + COLUMN, y: after.y };
+        const to = box.arrows.map((a) => boxes.get(a.to)).find((o) => o && o !== box && o.x !== null);
+        return to ? { x: to.x - box.w - COLUMN, y: to.y } : null;
+      };
+      const next = left.find(near) || left[0];
+      const [id, box] = next;
+      const placed = [...boxes.values()].filter((o) => o.x !== null);
+      const at = near(next) || { x: Math.min(...placed.map((o) => o.x)), y: Math.max(...placed.map((o) => o.y + o.h)) + 2 * GAP };
+      while (!isFree(at, box)) at.y += GAP;
+      found.set(id, at);
+      Object.assign(box, at);
+      left = left.filter((other) => other !== next);
+    }
+  };
+
+  // --- Looking around ---
+
+  let zoom = 1, panX = 0, panY = 0;
+  const show = () => {
+    world.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+    const dots = 24 * zoom * (zoom < 0.5 ? 4 : 1);
+    view.style.backgroundSize = `${dots}px ${dots}px`;
+    view.style.backgroundPosition = `${panX}px ${panY}px`;
+    // It stays readable however small the boxes are.
+    editor.style.transform = `scale(${1 / zoom})`;
+    $("level").textContent = `${Math.round(zoom * 100)}%`;
+  };
+  const point = (e) => {
+    const edge = view.getBoundingClientRect();
+    return { x: (e.clientX - edge.left - panX) / zoom, y: (e.clientY - edge.top - panY) / zoom };
+  };
+  const middle = () => {
+    const edge = view.getBoundingClientRect();
+    return { clientX: edge.left + edge.width / 2, clientY: edge.top + edge.height / 2 };
+  };
+  const zoomTo = (to, e = middle()) => {
+    const at = point(e);
+    const was = zoom;
+    zoom = Math.min(2.5, Math.max(0.1, to));
+    panX += at.x * (was - zoom);
+    panY += at.y * (was - zoom);
+    show();
+  };
+  const fit = () => {
+    const all = [...boxes.values()];
+    if (!all.length) { zoom = 1; panX = panY = 0; show(); return; }
+    const x = Math.min(...all.map((b) => b.x)), y = Math.min(...all.map((b) => b.y));
+    const w = Math.max(...all.map((b) => b.x + b.w)) - x, h = Math.max(...all.map((b) => b.y + b.h)) - y;
+    zoom = Math.max(0.1, Math.min(1, (view.clientWidth - 80) / w, (view.clientHeight - 80) / h));
+    panX = (view.clientWidth - w * zoom) / 2 - x * zoom;
+    panY = (view.clientHeight - h * zoom) / 2 - y * zoom;
+    show();
+  };
+
+  /// Moves the whiteboard until the whole editor is in view, or at least its top left corner.
+  const reveal = () => {
+    const edge = view.getBoundingClientRect(), at = editor.getBoundingClientRect();
+    const by = (start, end, low, high) => (start < low ? low - start : end > high ? Math.max(low - start, high - end) : 0);
+    panX += by(at.left, at.right, edge.left + 8, edge.right - 8);
+    panY += by(at.top, at.bottom, edge.top + 8, edge.bottom - 8);
+    show();
+  };
+  // The browser scrolls to a box that gets the focus out of view. Moving the whiteboard instead keeps `point` right.
+  view.addEventListener("scroll", () => {
+    if (!view.scrollLeft && !view.scrollTop) return;
+    panX -= view.scrollLeft;
+    panY -= view.scrollTop;
+    view.scrollTo(0, 0);
+    show();
+  });
+
+  // Safari on a Mac has events of its own for a pinch on the trackpad. Other browsers send a wheel event with ctrlKey.
+  let pinched = 0; // the zoom that a pinch began with, or 0
+  document.addEventListener("gesturestart", (e) => { e.preventDefault(); pinched = zoom; }, { passive: false });
+  document.addEventListener("gesturechange", (e) => { e.preventDefault(); if (pinched) zoomTo(pinched * e.scale, e); }, { passive: false });
+  document.addEventListener("gestureend", (e) => { e.preventDefault(); pinched = 0; }, { passive: false });
+
+  view.addEventListener("wheel", (e) => {
+    if (e.target.closest("textarea")) return;
+    e.preventDefault();
+    if (pinched) return;
+    const unit = e.deltaMode === 1 ? 16 : 1;
+    if (e.ctrlKey || e.metaKey) zoomTo(zoom * Math.exp(-Math.max(-60, Math.min(60, e.deltaY * unit)) * 0.01), e);
+    else { panX -= e.deltaX * unit; panY -= e.deltaY * unit; show(); }
+  }, { passive: false });
+
+  // --- Changing things ---
+
+  let connecting = null; // the box that the next arrow comes from
+
+  const select = (to) => {
+    selected = to && (to.box ? boxes.has(to.box) : arrows.some((a) => a.from === to.from && a.to === to.to)) ? to : null;
+    for (const [id, box] of boxes) box.el.classList.toggle("selected", selected?.box === id);
+    for (const a of arrows) {
+      const is = !!selected && a.from === selected.from && a.to === selected.to;
+      a.el.classList.toggle("selected", is);
+      a.text.classList.toggle("selected", is);
+    }
+    $("edit").disabled = $("delete").disabled = !selected;
+    $("connect").disabled = !selected?.box;
+  };
+
+  const connect = (from) => {
+    connecting = from;
+    view.classList.toggle("connecting", !!from);
+    $("connect").setAttribute("aria-pressed", String(!!from));
+    if (from) tell("Choose the box that the arrow goes to.");
+  };
+  const join = (from, to) => {
+    connect(null);
+    if (from === to) return;
+    change((doc) => addArrow(doc, from, to, ""));
+    const arrow = arrows.find((a) => a.from === from && a.to === to);
+    if (arrow) { select({ from, to }); editArrow(arrow); }
+  };
+
+  const remove = () => {
+    if (!selected) return;
+    const { box: id, from, to } = selected;
+    change((doc) => {
+      if (id) { const s = section(doc, id); if (s) removeWithSpace(s); }
+      for (const s of sections(doc)) {
+        if (id || s.id === from) for (const a of arrowsIn(s)) if (targetOf(a) === (id || to)) removeWithSpace(a);
+      }
+    });
+    view.focus();
+  };
+
+  let whenSaved = null;
+  const openEditor = (at, title, lines, onSave) => {
+    closeEditor(true);
+    whenSaved = onSave;
+    editor.style.left = `${at.x}px`;
+    editor.style.top = `${at.y}px`;
+    $("name").value = title;
+    $("name").setAttribute("aria-label", lines ? "Name" : "What the arrow means");
+    $("name").placeholder = lines ? "Name" : "What the arrow means";
+    $("text").hidden = !lines;
+    $("text").value = lines ? lines.join("\n") : "";
+    $("empty").hidden = true;
+    editor.hidden = false;
+    reveal();
+    $("name").focus({ preventScroll: true });
+    $("name").select();
+  };
+  const closeEditor = (keep) => {
+    if (editor.hidden) return;
+    const done = whenSaved;
+    whenSaved = null;
+    editor.hidden = true;
+    if (keep) done?.(clean($("name").value), $("text").value.split("\n").map(clean).filter(Boolean));
+    $("empty").hidden = boxes.size > 0;
+  };
+
+  const editBox = (id) => {
+    const box = boxes.get(id);
+    const base = { title: box.title, lines: box.lines };
+    openEditor(box, box.title, box.lines, (title, lines) => {
+      if ((!title || title === base.title) && lines.join("\n") === base.lines.join("\n")) return;
+      const place = { x: box.x, y: box.y };
+      change((doc) => {
+        let s = section(doc, id);
+        // It was deleted while someone was writing in it, and what they wrote stays.
+        if (!s) { s = addSection(doc, id); setPlace(s, place); write(s, title || base.title, lines); return; }
+        const now = linesOf(s);
+        const titleNow = clean(s.querySelector("h1,h2,h3,h4,h5,h6")?.textContent) || id;
+        // Lines that an agent added or removed meanwhile are added or removed here too.
+        const merged = lines.filter((l) => now.includes(l) || !base.lines.includes(l));
+        merged.push(...now.filter((l) => !base.lines.includes(l) && !lines.includes(l)));
+        write(s, title && title !== base.title ? title : titleNow, merged);
+      });
+    });
+  };
+  const editArrow = ({ from, to, label }) => {
+    const a = arrows.find((o) => o.from === from && o.to === to);
+    const at = { x: parseFloat(a.text.style.left) - 150, y: parseFloat(a.text.style.top) - 20 };
+    openEditor(at, label, null, (text) => {
+      if (text === label) return;
+      change((doc) => {
+        const link = section(doc, from) && arrowsIn(section(doc, from)).find((o) => targetOf(o) === to);
+        if (link) link.textContent = text;
+      });
+    });
+  };
+  const addBox = (at, from) => file && openEditor(at, "", [], (title, lines) => {
+    if (!title && !lines.length) return;
+    const name = title || "New box";
+    const wanted = freeId(file, name);
+    let id = wanted;
+    change((doc) => {
+      id = freeId(doc, wanted);
+      const s = addSection(doc, id);
+      setPlace(s, at);
+      write(s, name, lines);
+      if (from) addArrow(doc, from, id, "");
+    });
+    select({ box: id });
+  });
+  const edit = () => {
+    if (selected?.box) editBox(selected.box);
+    else if (selected) editArrow(arrows.find((a) => a.from === selected.from && a.to === selected.to));
+  };
+
+  /// Follows the pointer until it is let go, or until a menu opens, because then the browser may not say when it is let go.
+  /// `onMove` gets each event, and `onDone` the last one with whether the pointer was let go.
+  const follow = (e, onMove, onDone) => {
+    const id = e.pointerId;
+    const moved = (m) => { if (m.pointerId === id) onMove(m); };
+    const stop = (m) => {
+      if (m.type !== "contextmenu" && m.pointerId !== id) return;
+      removeEventListener("pointermove", moved);
+      for (const type of endings) removeEventListener(type, stop, true);
+      onDone(m, m.type === "pointerup");
+    };
+    const endings = ["pointerup", "pointercancel", "contextmenu"];
+    addEventListener("pointermove", moved);
+    for (const type of endings) addEventListener(type, stop, true);
+  };
+  const boxAt = (e) => document.elementsFromPoint(e.clientX, e.clientY).map((el) => el.closest?.(".box")).find(Boolean)?.dataset.id;
+  const free = () => { isBusy = false; if (isStale) render(); };
+
+  view.addEventListener("pointerdown", (e) => {
+    if (editor.contains(e.target)) return;
+    closeEditor(true);
+    if (e.button === 0 && e.ctrlKey) return; // the right mouse button on a Mac
+    const el = e.target.closest(".box");
+    if (e.button === 1 || (e.button === 0 && !el)) {
+      if (connecting) connect(null);
+      if (e.button === 0) select(null);
+      const x = panX - e.clientX, y = panY - e.clientY;
+      view.classList.add("panning");
+      follow(e, (m) => { panX = x + m.clientX; panY = y + m.clientY; show(); }, () => view.classList.remove("panning"));
+      return;
+    }
+    if (!el || e.button !== 0) return;
+    const id = el.dataset.id, box = boxes.get(id);
+    if (connecting) { e.preventDefault(); join(connecting, id); return; }
+    if (e.target.closest(".join")) { drawNew(e, id); return; }
+    select({ box: id });
+    const start = point(e), from = { x: box.x, y: box.y };
+    follow(e, (m) => {
+      const now = point(m);
+      if (!isBusy && Math.hypot(now.x - start.x, now.y - start.y) * zoom < 4) return;
+      isBusy = true;
+      el.classList.add("dragged");
+      box.x = from.x + now.x - start.x;
+      box.y = from.y + now.y - start.y;
+      move(box);
+      drawArrows();
+    }, (m, isLetGo) => {
+      if (!isBusy) return;
+      el.classList.remove("dragged");
+      const place = { x: Math.round(box.x), y: Math.round(box.y) };
+      isBusy = false;
+      if (!isLetGo) { render(); return; }
+      change((doc) => { const s = section(doc, id); if (s) setPlace(s, place); });
+    });
+  });
+
+  /// Draws an arrow from a box to wherever the pointer goes. On an empty part of the whiteboard, that makes a new box.
+  const drawNew = (e, from) => {
+    e.preventDefault();
+    isBusy = true;
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    line.setAttribute("class", "line");
+    $("arrows").append(line);
+    let over = null;
+    const start = point(e);
+    follow(e, (m) => {
+      const at = point(m);
+      line.setAttribute("d", route(boxes.get(from), { x: at.x, y: at.y, w: 1, h: 1 }, 0).path);
+      over = boxAt(m);
+      for (const [id, box] of boxes) box.el.classList.toggle("target", id === over && id !== from);
+    }, (m, isLetGo) => {
+      line.remove();
+      for (const box of boxes.values()) box.el.classList.remove("target");
+      free();
+      const at = point(m);
+      if (!isLetGo || !boxes.has(from)) return;
+      if (over && boxes.has(over)) join(from, over);
+      else if (Math.hypot(at.x - start.x, at.y - start.y) * zoom > 30) addBox({ x: at.x, y: at.y - 20 }, from);
+    });
+  };
+
+  view.addEventListener("dblclick", (e) => {
+    if (editor.contains(e.target)) return;
+    const el = e.target.closest(".box");
+    if (el) editBox(el.dataset.id); else addBox(point(e));
+  });
+  view.addEventListener("focusin", (e) => { if (e.target.classList.contains("box")) select({ box: e.target.dataset.id }); });
+
+  editor.addEventListener("submit", (e) => { e.preventDefault(); closeEditor(true); });
+  editor.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") { e.preventDefault(); closeEditor(false); view.focus(); }
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); closeEditor(true); view.focus(); }
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !e.shiftKey) { e.preventDefault(); undo(); return; }
+    if (e.key === "Escape") { connect(null); select(null); return; }
+    if (e.target.closest("button") || !selected || e.metaKey || e.ctrlKey || e.altKey) return;
+    const steps = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] };
+    if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); remove(); }
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      if (connecting && selected.box) join(connecting, selected.box); else edit();
+    } else if (steps[e.key] && selected.box) {
+      e.preventDefault();
+      const id = selected.box, [x, y] = steps[e.key], box = boxes.get(id);
+      const place = { x: box.x + x, y: box.y + y };
+      change((doc) => { const s = section(doc, id); if (s) setPlace(s, place); });
+    }
+  });
+
+  view.tabIndex = -1;
+  $("add").addEventListener("click", () => {
+    const at = point(middle()), place = { x: at.x - WIDTH / 2, y: at.y - 60 };
+    while (!isFree(place, { w: WIDTH, h: 120 })) place.y += GAP;
+    addBox(place);
+  });
+  $("connect").addEventListener("click", () => connect(connecting ? null : selected?.box));
+  $("edit").addEventListener("click", edit);
+  $("delete").addEventListener("click", remove);
+  $("undo").addEventListener("click", undo);
+  $("tidy").addEventListener("click", () => {
+    const places = layout();
+    change((doc) => { for (const s of sections(doc)) if (places.has(s.id)) setPlace(s, places.get(s.id)); });
+    fit();
+  });
+  $("features").addEventListener("click", () => {
+    const added = features.map((f) => f);
+    change((doc) => {
+      for (const { id, html } of added) {
+        if (section(doc, id)) continue;
+        doc.body.append("\n  ");
+        doc.body.insertAdjacentHTML("beforeend", html);
+        doc.body.append("\n");
+      }
+    });
+    fit();
+  });
+  $("cancel").addEventListener("click", () => closeEditor(false));
+  $("in").addEventListener("click", () => zoomTo(zoom * 1.25));
+  $("out").addEventListener("click", () => zoomTo(zoom / 1.25));
+  $("level").addEventListener("click", () => zoomTo(1));
+  $("fit").addEventListener("click", fit);
+  addEventListener("beforeunload", (e) => { if (waiting.length || !editor.hidden) e.preventDefault(); });
+
+  show();
+  poll();
+})();
+"##

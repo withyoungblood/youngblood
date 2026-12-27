@@ -1,0 +1,29 @@
+/// The keyboard. Every shortcut sends a message that a button sends too, and does nothing when that button isn't there.
+namespace youngblood.desktop
+
+/// Command-1 to Command-9.
+priv const MAX_NUMBERED: u64 = 9
+
+fn shortcuts(s: youngblood.client.State, mut v: ui.View<youngblood.client.Msg>) {
+    if s.picking is .Some(_) { return } // the calendar has keys of its own
+    let command = ui.Mods { cmd: true }
+    if s.form is .Some(_) {
+        v.key(letter("s"), command, .Save)
+        // Escape closes what was opened last: a list of choices, the question about changes, or the form.
+        if youngblood.client.back(s) is .Some(msg) { v.key(.Escape, ui.Mods {}, msg) }
+    } else {
+        if s.can_edit() { v.key(letter("n"), command, .New) }
+        v.key(letter("r"), command, .Reload)
+        v.key(.Up, ui.Mods {}, .SelectPrevious)
+        v.key(.Down, ui.Mods {}, .SelectNext)
+        if s.can_edit() && s.selected is .Some(_) {
+            v.key(letter("e"), command, .Edit)
+            v.key(.Backspace, command, .AskToDelete)
+        }
+        if s.deletion is .Some(_) { v.key(.Escape, ui.Mods {}, .KeepRecord) }
+    }
+    let places = s.places()
+    for n in 0..std.num.min(places.len(), MAX_NUMBERED) { v.key(letter("${n + 1}"), command, .OpenResource(places[n])) }
+}
+
+fn letter(text: str) -> ui.KeyIn { .Char { ch: text.byte(0).to_u32() } }

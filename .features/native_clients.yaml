@@ -1,0 +1,30 @@
+feature_name: native_clients
+purpose: "What the iPhone, Mac and Android apps share: a client for the JSON API, the state, and screens for any resource."
+
+entry_points:
+  - clients/shared/app.blood
+  - clients/shared/core.blood
+  - clients/shared/state.blood
+  - clients/shared/live.blood
+  - clients/shared/form.blood
+  - clients/shared/draw.blood
+  - clients/shared/phone.blood
+  - clients/shared/screen.blood
+  - clients/screens/screens.blood
+
+apps:
+  - clients
+
+user_flow:
+  primary: "GET /app says whether people sign in → sign in → token saved → list of the first resource → record → form → only changed fields are sent"
+  without_accounts: "GET /app says that there are none → straight to the first resource, with everything to add and change"
+  visitor: "Look around without signing in → the resources that GET /app lists in visitors_can_read, only to read"
+  error: "No answer to GET /app → a page with Try again; no answer to a save → the form stays, and the fields that may be saved are sent again next time"
+
+related_features:
+  - command_line_tool (writes apps/, with the grants that these packages need)
+  - api (every request goes to it)
+  - accounts (tokens and sign-up)
+  - live_updates (listen hears what changed elsewhere, and State.on loads the page again)
+
+notes: "An app lists its resources in App, which youngblood generate writes to its apps/shared; nothing here is generated. State.guest says who uses the app without a session, and State.token what requests carry. An app without accounts gets a stand-in for a token, which its server refuses once it has accounts, so that the app then asks people to sign in. A press becomes a Msg, State.on may add a Ticket to the outbox, and the shell runs carry_out off the drawing thread and sends Msg.Answered back. While State.token isn't empty, it also runs listen on another thread and sends Msg.Heard. screen.blood describes every screen for a phone that shows them with its own controls: State.screens says what there is, and State.message turns the key of what was used into a Msg. A resource can name views that the app has in its own Swift and Kotlin (NativeView): they reach the native side as a value with `view` beside its text, so one that lacks the view shows the text. The descriptions, their JSON and the code that shows them with SwiftUI (ios/) and Jetpack Compose (android/) are clients/screens, a package that knows nothing about Youngblood, so any Blood app can use it. The iPhone app shows all its screens that way, unless it is built with NATIVE_SCREENS=NO. New Android apps show them all too, with Jetpack Compose. phone.blood draws them for older Android apps, and the Mac app has its own way with draw.blood. A shell sets State.zone, State.now and State.controls, because drawing can't call services. A phone sends requests through the system (web.blood) and the Mac over Blood's own http. A token goes to https servers only, or to this computer."

@@ -1,0 +1,13 @@
+/// What the iPhone, Mac and Android apps show. `youngblood generate` adds a line above the `youngblood:` comment.
+namespace bookshelf.client
+
+pub fn app() -> youngblood.client.App {
+    youngblood.client.App {
+        id: "bookshelf", name: "Bookshelf",
+        resources: [
+            books(),
+            loans(),
+            // youngblood:resources
+        ],
+    }
+}

@@ -1,0 +1,99 @@
+/// Running Blood, Git and the app itself.
+namespace youngblood_cli
+
+/// Runs a program with the person's own terminal, and returns its exit status.
+priv fn run_program(program: str, args: Vec<str>, folder: str) -> u8 needs { std.sys.Process } fails { Problem } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = folder.clone()
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    let done = std.sys.Process.run_status(command) ?? fail not_started(program)
+    status_of(done.status)
+}
+
+/// Runs a program, with `doing` next to a spinner, and shows what it printed only if it fails. Returns whether it succeeded.
+priv fn run_quietly(doing: str, program: str, args: Vec<str>, folder: str) -> bool needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = folder.clone()
+    let done = watch(command, doing, .Err) ?? fail not_started(program)
+    if status_of(done.status) == 0 { return true }
+    std.sys.Stdio.eprintln("${done.stdout}${done.stderr}".trim())
+    false
+}
+
+/// What a program prints, or `.None` if it fails or isn't installed.
+priv fn output_of(program: str, args: Vec<str>, folder: str) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = folder.clone()
+    let done = std.sys.Process.run_status(command) ?? return .None
+    if status_of(done.status) == 0 { .Some(done.stdout.trim()) } else { .None }
+}
+
+priv fn status_of(exit: std.sys.Exit) -> u8 {
+    match exit { .Code { code } => code, .Signal { .. } | .Unknown => 1 }
+}
+
+priv fn not_started(program: str) -> Problem {
+    if program == "blood" { return problem("cannot start blood. Install Blood $BLOOD_VERSION. Then add ~/.blood/bin to your PATH.") }
+    problem("cannot start $program. Check that it is installed and on your PATH.")
+}
+
+/// Builds the app in release mode, because Blood advises against real secrets in development builds. Returns the
+/// program's path. With `.Err`, nothing goes to standard output.
+priv fn build_app(to: Output) -> str needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let app = app_name()?
+    let program = "build/$app"
+    // Packages may be missing after a clone. This takes no time when they are all here.
+    if output_of("blood", ["pkg", "fetch", "--offline"], "").is_none() {
+        let fetch = Step {
+            doing: "Downloading the packages", done: "Downloaded the packages", plain: "",
+            program: "blood", args: ["pkg", "fetch"], to,
+        }
+        if !fetch.run()? {
+            fail problem("cannot download the packages. See the reason above.")
+        }
+    }
+    let is_first = !(std.sys.Fs.exists(program) ?? false)
+    std.sys.Fs.make_dir_all("build") ?? fail problem("cannot create the folder build. Check that you can write in this folder.")
+    let doing = if is_first { "Building $app. The first build takes about 1 minute." } else { "Building $app" }
+    let build = Step {
+        doing: doing.clone(), done: "Built $app", plain: if is_first { doing } else { "" },
+        program: "blood", args: ["build", "$app.main", "--release", "-o", program.clone()], to,
+    }
+    if !build.run()? { fail problem("cannot build the app. Correct the problems above, and try again.") }
+    program
+}
+
+priv fn create_admin(email: str) -> u8 needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let program = build_app(.Out)?
+    run_program("./$program", ["create-admin", email.clone()], "")?
+}
+
+priv fn serve() -> u8 needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Problem } {
+    let program = build_app(.Out)?
+    run_app(program, [])?
+}
+
+/// Runs the app until it stops. Ctrl-C reaches it directly, and a request to stop this program is passed on, so
+/// that the app always gets to finish its open requests, or to leave the terminal as it was.
+priv fn run_app(program: str, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Signals } fails { Problem } {
+    let command = std.sys.command("./$program")
+    command.args = args.clone()
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false,
+        })?
+        // If waiting fails, closing the child waits for it too, and reports the problem.
+        while (child.wait_within(100_000_000) ?? .Some(.Unknown)).is_none() {
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) && signal == .Term {
+                std.sys.Process.kill(child.pid().to_u64(), signal.number()) ?? ()
+            }
+        }
+        status_of(child.close_exit()?)
+    } catch { std.sys.IoError { .. } => fail not_started(program) }
+}

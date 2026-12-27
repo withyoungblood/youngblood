@@ -1,0 +1,23 @@
+/// What photos add to the app: a menu entry, pages, JSON endpoints, MCP tools and an admin table.
+namespace kitchen_sink.photos
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "photos",
+        menu: .Some(("Photos", "/photos")),
+        visitors_can_read: ANYONE_CAN_READ,
+        visitors_can_open_files: ANYONE_CAN_READ,
+        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+        // Open pages and apps hear when a person's photos change.
+        live: [youngblood.live.Watched { table: "photos", everyone: ANYONE_CAN_READ }],
+        // The admin finds the other columns by itself.
+        admin: [youngblood.admin.Table {
+            table: "photos", singular: "photo", plural: "photos", title: "title",
+            fields: [
+                youngblood.admin.Field { column: "title", max_chars: MAX_CHARS },
+            ],
+        }],
+    }
+}

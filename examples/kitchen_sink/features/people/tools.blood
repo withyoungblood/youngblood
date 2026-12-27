@@ -1,0 +1,38 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace kitchen_sink.people
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_people", "List people", .Reads, "Lists the people that the user can read.", "", [])?,
+        youngblood.mcp.describe("create_person", "Create a person", .Adds,
+            "Saves a new person. Check list_people first.",
+            r#""name":{"type":"string"},"email":{"type":"string"}"#, ["name"])?,
+        youngblood.mcp.describe("update_person", "Update a person", .Replaces,
+            "Changes one of the user's people. Leave a field out to keep its current value.",
+            r#""id":{"type":"integer","description":"An id from list_people"},"changes":{"type":"object","properties":{"name":{"type":"string"},"email":{"type":"string"},"updated_at":{"type":"integer","description":"What list_people said. The change is refused if the person has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PersonChanges { id: i64, changes: PersonUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_people" => youngblood.mcp.answer(person_list(list_people(viewer)?)),
+        "create_person" => {
+            let args = call.decode<NewPerson>()?
+            let input = PersonInput { name: args.name, email: args.email }
+            youngblood.mcp.answer(person_json(create_person(viewer, input)?))
+        }
+        "update_person" => {
+            let args = call.decode<PersonChanges>()?
+            let old = get_person(viewer, args.id)?
+            youngblood.mcp.answer(person_json(update_person(viewer, old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

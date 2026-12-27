@@ -1,0 +1,165 @@
+/// How the command shows a person what it is doing: a green tick for what is done, a blue circle for what needed nothing, and a
+/// spinner while they wait.
+///
+/// All of that is for a terminal. Coding agents and scripts read the output too, so a pipe or a file gets the plain words,
+/// without symbols, colors or anything that moves.
+namespace youngblood_cli
+
+@derive(Copy, Eq)
+pub enum Output { Out, Err }
+
+/// What the output goes to.
+pub service Screen {
+    /// How many columns the terminal has, or 0 if there is none that can show a spinner.
+    fn columns(to: Output) -> u64
+    /// Whether a terminal that is there should show colors.
+    fn has_colors() -> bool
+}
+
+pub layer Screen.Terminal: Screen needs { std.sys.Env, std.sys.Tty } {
+    fn columns(to: Output) -> u64 {
+        if (std.sys.Env.var("TERM") ?? "") == "dumb" { 0 } else { terminal_width(match to { .Out => 1, .Err => 2 }) }
+    }
+    fn has_colors() -> bool { wants_color(std.sys.Env.var("NO_COLOR") ?? "", std.sys.Env.var("TERM") ?? "") }
+}
+
+/// For the tests, and what a pipe or a file gets.
+pub layer Screen.Plain: Screen {
+    fn columns(_to: Output) -> u64 { 0 }
+    fn has_colors() -> bool { false }
+}
+
+pub const GREEN: str = "32"
+pub const YELLOW: str = "33"
+pub const RED: str = "31"
+pub const BLUE: str = "34"
+pub const CYAN: str = "36"
+
+pub fn is_live(to: Output) -> bool needs { Screen } { Screen.columns(to) > 0 }
+
+/// `text` in a color, if the output shows them.
+pub fn paint(text: str, color: str, to: Output) -> str needs { Screen } {
+    if is_live(to) && Screen.has_colors() { "\x1b[${color}m$text\x1b[0m" } else { text.clone() }
+}
+
+/// `text` after a symbol in a color. Without a terminal it is only the text.
+pub fn marked(symbol: str, color: str, text: str, to: Output) -> str needs { Screen } {
+    if is_live(to) { "${paint(symbol, color, to)} $text" } else { text.clone() }
+}
+
+/// Something was done.
+pub fn say_done(text: str) needs { Screen, std.sys.Stdio } { say(marked("✓", GREEN, text, .Out)) }
+
+/// There was nothing to do.
+pub fn say_current(text: str) needs { Screen, std.sys.Stdio } { say(marked("●", BLUE, text, .Out)) }
+
+/// Something the person should know, though the command goes on.
+pub fn warn(text: str) needs { Screen, std.sys.Stdio } { std.sys.Stdio.eprintln(marked("!", YELLOW, text, .Err)) }
+
+/// An empty line between the parts of what a terminal shows.
+pub fn say_gap() needs { Screen, std.sys.Stdio } { if is_live(.Out) { say("") } }
+
+priv const FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+pub const FRAME_NS: u64 = 80_000_000
+
+/// Draws one frame of the spinner over the one before. Call it with the next number every `FRAME_NS`, and `clear_spinner` at the end.
+/// It shows nothing without a terminal.
+pub fn spin(frame: u64, doing: str, to: Output) needs { Screen, std.sys.Stdio } {
+    let columns = Screen.columns(to)
+    if columns == 0 { return }
+    let text = spinner_text(doing, frame * FRAME_NS / 1_000_000_000, columns)
+    put("\r\x1b[2K${paint(FRAMES[frame % FRAMES.len()], CYAN, to)} $text", to)
+}
+
+pub fn clear_spinner(to: Output) needs { Screen, std.sys.Stdio } { if is_live(to) { put("\r\x1b[2K", to) } }
+
+/// The words next to the spinner, with the seconds once it takes a while. A line that wraps couldn't be drawn over, so a long one is cut.
+pub fn spinner_text(doing: str, seconds: u64, columns: u64) -> str {
+    let time = if seconds < 3 { "" } else { "  $seconds s" }
+    // Room for the spinner, a space, and the cursor.
+    let taken = time.len() + 3
+    let room = if columns > taken { columns - taken } else { 0 }
+    if doing.len() <= room { return "$doing$time" }
+    "${doing[0..doing.floor_char_boundary(room)]}$time"
+}
+
+priv fn put(text: str, to: Output) needs { std.sys.Stdio } {
+    match to { .Out => std.sys.Stdio.write_out(text) ?? (), .Err => std.sys.Stdio.write_err_bytes(text) ?? () }
+}
+
+/// Runs a program to its end and returns what it printed, with a spinner while it works.
+pub fn watch(command: std.sys.Command, doing: str, to: Output) -> std.sys.Output
+    needs { Screen, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    if !is_live(to) { return std.sys.Process.run_status(command)? }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: command.stdout.clone(), stderr: command.stderr.clone(), own_group: false, reset_sigpipe: false,
+    })?
+    let frame: u64 = 0
+    spin(frame, doing, to)
+    // If waiting fails, closing the child reports the problem.
+    while (child.wait_within(FRAME_NS) ?? .Some(.Unknown)).is_none() {
+        frame += 1
+        spin(frame, doing, to)
+    }
+    clear_spinner(to)
+    child.close()?
+}
+
+/// A program that a person waits for.
+pub struct Step {
+    /// Next to the spinner, as in `Checking the app`.
+    pub doing: str,
+    /// After the tick, as in `Checked the app`.
+    pub done: str,
+    /// Above the program's own output if there is no terminal.
+    pub plain: str,
+    pub program: str,
+    pub args: Vec<str>,
+    pub folder: str = "",
+    /// `.Err` keeps standard output free for what a script reads. Without a terminal, it then shows only problems.
+    pub to: Output = .Out,
+}
+
+/// Runs the step, and returns whether it succeeded. A terminal gets what the program printed only if there is a problem in it.
+pub fn Step.run(step: Step) -> bool needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    if !is_live(step.to) {
+        if !step.plain.is_empty() { put("${step.plain}\n", step.to) }
+        return match step.to {
+            .Out => run_program(step.program, step.args, step.folder)? == 0,
+            .Err => run_quietly(step.doing, step.program, step.args, step.folder)?,
+        }
+    }
+    let command = std.sys.command("env")
+    // A question about a password would be drawn over by the spinner. Git fails instead, and the message says how to sign in.
+    command.args = ["GIT_TERMINAL_PROMPT=0", step.program.clone()]
+    for word in step.args { command.args.push(word.clone()) }
+    command.cwd = step.folder.clone()
+    command.stderr = .MergeStdout
+    let result = watch(command, step.doing, step.to) ?? fail not_started(step.program)
+    let status = status_of(result.status)
+    // What `env` returns when there is no such program.
+    if status == 127 { fail not_started(step.program) }
+    let printed = result.stdout.trim()
+    if status == 0 {
+        put("${marked("✓", GREEN, "${step.done}${took(result.elapsed_ms)}", step.to)}\n", step.to)
+        if printed.contains("warning") { put("$printed\n", step.to) }
+        return true
+    }
+    put("${marked("✗", RED, step.doing, step.to)}\n", step.to)
+    if !printed.is_empty() { put("\n$printed\n\n", step.to) }
+    false
+}
+
+/// ` (12 s)`, or nothing for what was quick.
+pub fn took(ms: u64) -> str { if ms < 1_000 { "" } else { " (${ms / 1_000} s)" } }
+
+/// `blood check` in the app, or in one of its folders.
+pub fn check_step(folder: str) -> Step {
+    let what = if folder.is_empty() { "the app" } else { "the code in $folder" }
+    Step {
+        doing: "Checking $what", done: "Checked $what", plain: if folder.is_empty() { "\nblood check" } else { "\nblood check, in $folder" },
+        program: "blood", args: ["check"], folder: folder.clone(),
+    }
+}

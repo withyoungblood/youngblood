@@ -1,0 +1,219 @@
+/// Opens a PostgreSQL database for an app.
+namespace youngblood.postgres
+
+priv const CONNECTIONS: u64 = 10
+priv const CONNECT_MS: u64 = 5_000
+/// A server or a router may drop a connection that nobody uses, sometimes without a word.
+priv const IDLE_NS: u64 = 300_000_000_000
+priv const TEST_SERVER: str = "TEST_DATABASE_URL"
+
+/// The database at `url`, as in `postgres://user:password@host:5432/name`, with up to 10 connections.
+///
+/// It connects right away, and fails with `NotFound` if the server has no such database, `Usage` if the address makes
+/// no sense, and `Connection` or `Timeout` if the server can't be reached or refuses. `explain` puts that in words.
+///
+/// - Connecting takes up to 5 seconds and a statement 30, unless the address has `connect_timeout` (in seconds) or
+///   `options=-c%20statement_timeout%3D60000` (in milliseconds).
+/// - A server on this computer is used without TLS, because its certificate is normally one that nobody signed. Any other
+///   has to use TLS 1.3, with a certificate for its name that this computer trusts. `sslmode` in the address changes that,
+///   and `sslmode=disable` sends everything unencrypted.
+/// - `true` and `false` are stored as 1 and 0, as SQLite does.
+pub layer Open(url: str): sql.Db
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let config: pg.Config = config_of(url)?
+    let pool: sql.pg.Pool = connect(config)?
+    defer sql.pg.Pool.close(move pool)
+
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { run_on(pool, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { run_batch_on(pool, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { exec_script_on(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.begin(mode)? } }
+    fn commit(tx_id: u64) fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.commit(tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.rollback(tx_id)? } }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.run_savepoint(tx_id, op, seq)? } }
+}
+
+/// An empty database for one test, with `migrations` applied. It is a schema of its own, which is dropped at the end.
+///
+/// `server` is its address, which `youngblood.test_database` finds. If it is empty, the server is the one in the setting
+/// TEST_DATABASE_URL, or else the one on this computer.
+pub layer Test(server: str, move migrations: Vec<sql.Migration>): sql.Db
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let schema: str = new_schema_name()?
+    let pool: sql.pg.Pool = open_schema(schema, migrations, server)?
+    defer drop_schema(move pool, schema)
+
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { run_on(pool, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { run_batch_on(pool, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { exec_script_on(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.begin(mode)? } }
+    fn commit(tx_id: u64) fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.commit(tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.rollback(tx_id)? } }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { provide { sql.pg.Pooled(pool) } { sql.Db.run_savepoint(tx_id, op, seq)? } }
+}
+
+/// Why `Open(url)` failed, for the person who starts the app. The password is never in it.
+pub fn explain(url: str, error: sql.Error) -> str {
+    let config = config_of(url) catch {
+        _ => return "the address of the database has to look like postgres://user:password@localhost:5432/name"
+    }
+    let place = "${config.host}:${config.port}"
+    match error {
+        .NotFound => "there is no database called ${config.database} at $place. Create it with createdb ${config.database}",
+        .Connection | .Timeout => {
+            let encrypted = if is_this_computer(config.host) || config.sslmode is .Disable { "" } else {
+                " It has to use TLS 1.3, with a certificate that this computer trusts. On a network that you trust, sslmode=disable in the address turns that off"
+            }
+            "could not connect to the database ${config.database} at $place as ${config.user}. Is the server running, and is the password right?$encrypted"
+        }
+        e => "could not open the database ${config.database} at $place: $e",
+    }
+}
+
+priv fn config_of(url: str) -> pg.Config fails { sql.Error } {
+    let config = pg.Config.from_url(url) catch { _ => fail sql.Error.Usage }
+    let parts = std.url.parse_view(url) catch { _ => fail sql.Error.Usage }
+    let sets_timeout = match parts.query { .Some(q) => q.contains("connect_timeout="), .None => false }
+    if !sets_timeout { config.connect_timeout_ms = CONNECT_MS }
+    // PostgreSQL uses the last one, so what the address says comes after.
+    config.options = "-c statement_timeout=30000 ${config.options}".trim()
+    // What sslmode=prefer means in the driver is right for neither: it refuses a certificate that nobody signed, and it
+    // carries on without encryption when the server, or someone between, says that there is none.
+    if config.sslmode is .Prefer { config.sslmode = if is_this_computer(config.host) { .Disable } else { .Require } }
+    config
+}
+
+/// Whether what is sent to `host` stays on this computer. A name such as 127.example.com doesn't count.
+priv fn is_this_computer(host: str) -> bool {
+    if host == "localhost" { return true }
+    let address = std.sys.IpAddr.parse(host) catch { _ => return false }
+    match address {
+        .V4(_) => host.starts_with("127."),
+        .V6(_) => host == "::1",
+    }
+}
+
+/// Makes the first connection right away, so that a wrong address stops the app when it starts.
+priv fn connect(config: pg.Config) -> sql.pg.Pool
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let settings = sql.pg.PoolConfig.from_pg(config)
+    settings.max_size = CONNECTIONS
+    settings.idle_ttl_ns = IDLE_NS
+    let pool = sql.pg.Pool.open(settings)?
+    match move (try pool.acquire()) {
+        .Ok(lease) => pool.release(move lease),
+        .Err(e) => {
+            // Nobody else uses the pool yet, so this is about the connection that failed.
+            let is_missing = match pool.last_server_error() { .Some(s) => s.code == "3D000", .None => false }
+            pool.close()
+            fail if is_missing { sql.Error.NotFound } else { e }
+        }
+    }
+    move pool
+}
+
+priv fn run_on(pool: sql.pg.Pool, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    provide { sql.pg.Pooled(pool) } {
+        try {
+            if !has_flag(params) { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+            sql.Db.run(tx, kind, s, without_flags(params).view_of(), stmt_id)?
+        } catch { e => fail named(pool, e, s) }
+    }
+}
+
+priv fn run_batch_on(pool: sql.pg.Pool, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let changed = [sql.BatchOp { kind: op.kind, sql: op.sql.clone(), params: without_flags(op.params.view_of()), stmt_id: op.stmt_id } for op in ops]
+    provide { sql.pg.Pooled(pool) } {
+        try { sql.Db.run_batch(tx, changed.view_of())? } catch { e => fail named(pool, e, std.text.join([op.sql.clone() for op in ops], "; ")) }
+    }
+}
+
+priv fn exec_script_on(pool: sql.pg.Pool, s: str)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    provide { sql.pg.Pooled(pool) } { try { sql.Db.exec_script(s)? } catch { e => fail named(pool, e, s) } }
+}
+
+priv fn has_flag(params: [sql.Val]) -> bool {
+    for i in 0..params.len() { if params[i] is .Bool(_) { return true } }
+    false
+}
+
+/// PostgreSQL doesn't store a boolean in an integer column, or compare the two.
+priv fn without_flags(params: [sql.Val]) -> Vec<sql.Val> {
+    [match p { .Bool(b) => sql.Val.Int(if b { 1 } else { 0 }), other => other.clone() } for p in params]
+}
+
+/// `NotFound` for a missing table or column, as with SQLite. The driver says `Usage`, and keeps the server's code apart.
+///
+/// Other tasks use the pool too, so the code may be from a statement of theirs. It only counts if the name that the server
+/// complains about is in `s`. If someone else's took its place, the error stays `Usage`, which is also true.
+priv fn named(pool: sql.pg.Pool, error: sql.Error, s: str) -> sql.Error {
+    if error != .Usage { return error }
+    let .Some(server) = pool.last_server_error() else { return error }
+    if server.code != "42P01" && server.code != "42703" { return error }
+    if missing_name(server.message) is .Some(name) && std.text.lower(s).contains(std.text.lower(name)) { return .NotFound }
+    error
+}
+
+/// `books` from `relation "books" does not exist`, and `title` from `column b.title does not exist`.
+priv fn missing_name(message: str) -> Option<str> {
+    let quoted = message.split("\"")
+    if quoted.len() > 2 { return .Some(quoted[1].clone()) }
+    for word in message.split(" ") {
+        let parts = word.split(".")
+        if parts.len() == 2 { return .Some(parts[1].clone()) }
+    }
+    .None
+}
+
+priv fn new_schema_name() -> str needs { std.sys.Random } fails { sql.Error } {
+    "youngblood_test_${std.enc.hex_str(std.sys.Random.bytes(8) ?? fail sql.Error.Internal)}"
+}
+
+priv fn open_schema(schema: str, migrations: Vec<sql.Migration>, server: str) -> sql.pg.Pool
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let user = std.sys.Env.var("USER") ?? "postgres"
+    let config = config_of(if server.is_empty() { std.sys.Env.var(TEST_SERVER) ?? "postgres://$user@localhost:5432/postgres" } else { server.clone() })?
+    config.options = "${config.options} -c search_path=$schema"
+    let pool = connect(config)?
+    try {
+        exec_script_on(pool, "CREATE SCHEMA $schema")?
+        provide { sql.pg.Pooled(pool) } { let _ = migrate(migrations)? }
+    } catch { e => {
+        drop_schema(move pool, schema)
+        fail e
+    } }
+    move pool
+}
+
+/// What `youngblood.db.migrate` does for this database. Depending on the library for one call would give this package
+/// everything that the library may do, such as starting programs.
+priv fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(migrations)?
+}
+
+priv fn drop_schema(move pool: sql.pg.Pool, schema: str)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    // The test has its result by now. A server that is gone keeps an empty schema, which harms nothing.
+    exec_script_on(pool, "DROP SCHEMA IF EXISTS $schema CASCADE") ?? ()
+    pool.close()
+}

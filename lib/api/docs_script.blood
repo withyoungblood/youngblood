@@ -1,0 +1,259 @@
+/// The script behind the forms in the docs. It is served as a file, because the page's policy refuses scripts
+/// written into the page.
+namespace youngblood.api
+
+/// Answers go into the page as text only, because they can hold content that someone else wrote.
+pub const DOCS_SCRIPT: str = r##""use strict";
+(() => {
+  // Kept in memory only, so that it's gone once the page is closed.
+  let token = "";
+
+  const all = (selector, root) => Array.from((root || document).querySelectorAll(selector));
+  const byId = (id) => document.getElementById(id);
+  const make = (tag, text, className) => {
+    const made = document.createElement(tag);
+    if (text) made.textContent = text;
+    if (className) made.className = className;
+    return made;
+  };
+
+  const headers = (isPublic) => token && !isPublic ? { Authorization: "Bearer " + token } : {};
+  // With a token, the session cookie stays out of the request.
+  const credentials = () => token ? "omit" : "same-origin";
+
+  // Samples that can be copied.
+
+  const addCopy = (sample) => {
+    const button = make("button", "Copy", "quiet copy");
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      const content = sample.querySelector("pre");
+      try {
+        await navigator.clipboard.writeText(content.textContent);
+        button.textContent = "Copied";
+      } catch {
+        // Browsers only allow copying over HTTPS or on this computer.
+        getSelection().selectAllChildren(content);
+        button.textContent = "Selected";
+      }
+      setTimeout(() => { button.textContent = "Copy"; }, 2000);
+    });
+    sample.querySelector("figcaption").append(button);
+  };
+
+  const sample = (title, text) => {
+    const made = make("figure", "", "sample");
+    const content = make("pre", text);
+    content.tabIndex = 0;
+    made.append(make("figcaption", title), content);
+    addCopy(made);
+    return made;
+  };
+
+  // Requests.
+
+  const addressOf = (form, fallback) => {
+    let path = form.dataset.path;
+    const query = [];
+    for (const input of all("[data-in]", form)) {
+      const value = encodeURIComponent(input.value || fallback(input));
+      if (input.dataset.in === "path") path = path.replace("{" + input.name + "}", value);
+      else query.push(encodeURIComponent(input.name) + "=" + value);
+    }
+    return path + (query.length ? "?" + query.join("&") : "");
+  };
+
+  const quoted = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+  // Writes the same command as `curl` in docs_page.blood, with what is in the form.
+  const curlFor = (form) => {
+    const method = form.dataset.method;
+    const address = location.origin + addressOf(form, (input) => input.placeholder || input.name.toUpperCase());
+    const lines = [(method === "GET" ? "curl " : "curl -X " + method + " ") + quoted(address)];
+    if (form.dataset.public !== "true") lines.push('-H "Authorization: Bearer $TOKEN"');
+    const body = form.elements.body;
+    if (body) {
+      // Signing in keeps the example, so that a real password doesn't end up in a shell's history. An update
+      // shows its example only until it has a real id, so that the example can't replace what is stored there.
+      const hasIds = all('[data-in="path"]', form).some((input) => input.value);
+      const json = form.dataset.public === "true" ? body.defaultValue : body.value || (hasIds ? "{}" : body.placeholder);
+      lines.push("-H 'Content-Type: application/json'", "--data-raw " + quoted(json));
+    }
+    if (form.elements.file) {
+      const chosen = form.elements.file.files[0];
+      lines.push("-H 'Content-Type: application/octet-stream'", "--data-binary " + (chosen ? quoted("@" + chosen.name) : "@FILE"));
+    }
+    return lines.join(" \\\n  ");
+  };
+
+  const showAnswer = async (result, address, answer, took) => {
+    const heading = make("h4", answer.status + " " + answer.statusText);
+    const where = make("p", address + ", in " + Math.round(took) + " ms", "muted");
+    const type = answer.headers.get("Content-Type") || "";
+    const bytes = await answer.blob();
+    const parts = [heading, where];
+    if (bytes.size && !/json|text/.test(type)) {
+      parts.push(make("p", "A file of " + bytes.size + " bytes, sent as " + type + "."));
+    } else if (bytes.size) {
+      let text = await bytes.text();
+      if (type.includes("json")) {
+        try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as it came */ }
+      }
+      parts.push(sample("Answer", text));
+    } else {
+      parts.push(make("p", "The answer has no content."));
+    }
+    parts.push(sample("Headers", Array.from(answer.headers, ([name, value]) => name + ": " + value).join("\n")));
+    result.replaceChildren(...parts);
+  };
+
+  const clear = (result) => {
+    result.replaceChildren();
+  };
+
+  const send = async (form) => {
+    const result = form.querySelector(".result");
+    const buttons = all(".buttons button", form);
+    const sure = form.querySelector(".sure input");
+    const address = addressOf(form, () => "");
+    const request = { method: form.dataset.method, headers: headers(form.dataset.public === "true"), credentials: credentials() };
+    if (form.elements.body) {
+      request.body = form.elements.body.value;
+      request.headers["Content-Type"] = "application/json";
+    }
+    if (form.elements.file) {
+      request.body = form.elements.file.files[0];
+      request.headers["Content-Type"] = "application/octet-stream";
+    }
+    // Cancel is off too, because a request that has left can't be taken back.
+    buttons.forEach((button) => { button.disabled = true; });
+    clear(result);
+    try {
+      const start = performance.now();
+      const answer = await fetch(address, request);
+      await showAnswer(result, form.dataset.method + " " + location.origin + address, answer, performance.now() - start);
+    } catch {
+      clear(result);
+      result.append(make("p", "No answer came back. Check that the app is running, and look before you send a change again.", "notice"));
+    }
+    buttons.forEach((button) => { button.disabled = false; });
+    if (sure) sure.checked = false;
+  };
+
+  for (const form of all("form.request")) {
+    const endpoint = form.closest(".endpoint");
+    const open = endpoint.querySelector(".try");
+    const command = endpoint.querySelector('pre[data-name="curl"]');
+    const refresh = () => { command.textContent = curlFor(form); };
+    open.hidden = false;
+    open.addEventListener("click", () => {
+      open.hidden = true;
+      form.hidden = false;
+      refresh();
+      form.querySelector("input, textarea, button").focus();
+    });
+    form.querySelector(".cancel").addEventListener("click", () => {
+      form.reset();
+      refresh();
+      clear(form.querySelector(".result"));
+      form.hidden = true;
+      open.hidden = false;
+      open.focus();
+    });
+    form.addEventListener("input", refresh);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      send(form);
+    });
+  }
+  all(".sample").forEach(addCopy);
+
+  // The token.
+
+  // An app without accounts has no such form.
+  const tokenForm = byId("token-form");
+  if (tokenForm) {
+    const forget = byId("forget-token");
+    const sender = byId("sender");
+    const own = sender.textContent;
+    tokenForm.hidden = false;
+    tokenForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const input = tokenForm.elements.token;
+      const given = input.value.trim();
+      try {
+        const answer = await fetch(tokenForm.dataset.check, { headers: { Authorization: "Bearer " + given }, credentials: "omit" });
+        if (!answer.ok) {
+          sender.textContent = "That token doesn't work. " + (token ? "The one you set before is still in use." : own);
+          return;
+        }
+        const user = await answer.json();
+        token = given;
+        tokenForm.reset();
+        forget.hidden = false;
+        sender.textContent = "Requests from this page are sent as " + user.name + ", using the token you gave, and act on real data. The token is forgotten when you leave the page.";
+      } catch {
+        sender.textContent = "The token couldn't be checked. Try again.";
+      }
+    });
+    forget.addEventListener("click", () => {
+      token = "";
+      forget.hidden = true;
+      sender.textContent = own;
+    });
+  }
+
+  // Finding endpoints.
+
+  const endpoints = all(".endpoint");
+  const toggle = byId("toggle-all");
+  byId("tools").hidden = false;
+  const filter = byId("filter");
+  const applyFilter = () => {
+    const words = filter.value.toLowerCase().split(/\s+/);
+    let found = 0;
+    for (const group of all(".resource")) {
+      const name = group.querySelector("h2").textContent;
+      let shown = 0;
+      for (const endpoint of all(".endpoint", group)) {
+        const text = (name + " " + endpoint.querySelector("summary").textContent).toLowerCase();
+        endpoint.hidden = !words.every((word) => text.includes(word));
+        if (!endpoint.hidden) shown += 1;
+      }
+      group.hidden = shown === 0;
+      found += shown;
+    }
+    byId("no-matches").hidden = found > 0;
+  };
+  filter.addEventListener("input", applyFilter);
+  toggle.addEventListener("click", () => {
+    const open = toggle.textContent === "Open all";
+    endpoints.forEach((endpoint) => { endpoint.open = open; });
+    toggle.textContent = open ? "Close all" : "Open all";
+  });
+
+  // The address names the endpoint that was opened last, so it can be shared.
+  const openNamed = () => {
+    const named = byId(location.hash.slice(1));
+    if (!named || !named.classList.contains("endpoint")) return;
+    if (named.hidden) {
+      filter.value = "";
+      applyFilter();
+    }
+    named.open = true;
+    named.scrollIntoView();
+  };
+  for (const endpoint of endpoints) {
+    endpoint.querySelector("summary").addEventListener("click", () => {
+      if (!endpoint.open) history.replaceState(null, "", "#" + endpoint.id);
+    });
+  }
+  addEventListener("hashchange", openNamed);
+  // Following a link to the address that is already open doesn't change it.
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest('a[href^="#"]');
+    if (link && link.hash === location.hash) openNamed();
+  });
+  openNamed();
+})();
+"##

@@ -1,0 +1,11 @@
+/// How the apps show categories. Every column here has to be in the JSON of `/api/v1/categories`.
+namespace kitchen_sink.client
+
+pub fn categories() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "categories", one: "category", label: "Categories", title: "name",
+        fields: [
+            youngblood.client.Field { column: "name", label: "Name", kind: .Text },
+        ],
+    }
+}

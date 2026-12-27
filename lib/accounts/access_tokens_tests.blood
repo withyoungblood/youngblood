@@ -1,0 +1,69 @@
+namespace youngblood.accounts
+
+test "an access token identifies its user until it is revoked" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let ada = create_user("ada@example.com", "Ada")?.id
+        let grace = create_user("grace@example.com", "Grace")?.id
+        let secret = create_access_token("notes", ada, " Laptop ")?
+        let .Some(user) = find_access_token_user(secret.value)? else { fail std.NotFound {} }
+        assert user.id == ada
+        assert find_access_token_user("")?.is_none()
+        assert find_access_token_user("notes_made-up")?.is_none()
+
+        let tokens = list_access_tokens(ada)?
+        assert tokens.len() == 1
+        assert tokens[0].name == "Laptop"
+        assert list_access_tokens(grace)?.is_empty()
+
+        revoke_access_token(grace, tokens[0].id)?
+        assert find_access_token_user(secret.value)?.is_some()
+        revoke_access_token(ada, tokens[0].id)?
+        assert find_access_token_user(secret.value)?.is_none()
+    }
+}
+
+test "the database holds only a hash of an access token" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let ada = create_user("ada@example.com", "Ada")?.id
+        let secret = create_access_token("notes", ada, "Laptop")?
+        let stored = sql"SELECT token_hash FROM access_tokens".scalar<str>()?
+        assert stored.len() == 64
+        assert !secret.value.contains(stored)
+        assert !stored.contains(secret.value)
+        assert find_access_token_user(stored)?.is_none()
+    }
+}
+
+test "the last use is recorded, at most once a minute" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let ada = create_user("ada@example.com", "Ada")?.id
+        let secret = create_access_token("notes", ada, "Laptop")?
+        assert list_access_tokens(ada)?[0].last_used_at == .None
+        let _ = find_access_token_user(secret.value)?
+        let first = list_access_tokens(ada)?[0].last_used_at
+        assert first.is_some()
+        std.sys.Clock.TestControl.advance(std.time.seconds(30))
+        let _ = find_access_token_user(secret.value)?
+        assert list_access_tokens(ada)?[0].last_used_at == first
+        std.sys.Clock.TestControl.advance(std.time.seconds(31))
+        let _ = find_access_token_user(secret.value)?
+        assert list_access_tokens(ada)?[0].last_used_at != first
+    }
+}
+
+test "a token works even when its last use can't be saved" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let ada = create_user("ada@example.com", "Ada")?.id
+        let secret = create_access_token("notes", ada, "Laptop")?
+        sql.exec_script("CREATE TRIGGER refuse BEFORE UPDATE ON access_tokens BEGIN SELECT RAISE(ABORT, 'refused'); END")?
+        assert find_access_token_user(secret.value)?.is_some()
+    }
+}
+
+test "an access token needs a name" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        let ada = create_user("ada@example.com", "Ada")?.id
+        let refused = try { let _ = create_access_token("notes", ada, "  ")?; false } catch { AccessTokenError.InvalidName => true, _ => ? }
+        assert refused
+    }
+}

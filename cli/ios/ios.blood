@@ -1,0 +1,34 @@
+/// Writes apps/ios: the Xcode project that puts the app's Blood code on an iPhone.
+namespace youngblood_cli.ios
+
+pub const FOLDER: str = "apps/ios"
+
+/// `source` is where the app gets `youngblood.ios` from, as in package.blood.
+pub fn files(app: str, source: str) -> Vec<youngblood_cli.NewFile> {
+    let project = youngblood_cli.type_name(app)
+    let values: Vec<(str, str)> = [
+        ("ios_source", source.clone()), ("bundle", bundle_id(app)), ("app", app.clone()), ("App", project.clone())
+        ("APP", std.text.upper(app)), ("label", youngblood_cli.label_of(app)),
+    ]
+    [
+        file("package.blood", PACKAGE_BLOOD, values),
+        file("main.blood", MAIN_BLOOD, values),
+        file("build-blood", BUILD_BLOOD, values),
+        file("run", RUN, values),
+        file(".gitignore", GITIGNORE, values),
+        file("Info.plist", INFO_PLIST, values),
+        file("App/App.m", APP_M, values),
+        file("App/Keychain.m", KEYCHAIN_M, values),
+        file("App/Metal.m", METAL_M, values),
+        file("App/Views.swift", VIEWS_SWIFT, values),
+        file("$project.xcodeproj/project.pbxproj", PROJECT, values),
+        file("$project.xcodeproj/xcshareddata/xcschemes/$project.xcscheme", SCHEME, values),
+    ]
+}
+
+priv fn file(path: str, template: str, values: Vec<(str, str)>) -> youngblood_cli.NewFile {
+    youngblood_cli.NewFile { path: "$FOLDER/$path", text: youngblood_cli.fill(template, values), is_program: template.starts_with("#!") }
+}
+
+/// Apple doesn't allow an underscore in it. People replace com.example with their own before they publish the app.
+priv fn bundle_id(app: str) -> str { "com.example.${app.replace("_", "-")}" }

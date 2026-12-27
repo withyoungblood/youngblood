@@ -1,0 +1,146 @@
+/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace kitchen_sink.photos
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/photos" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/photos", takes_files: true },
+        youngblood.web.Page { action: "show", method: .Get, path: "/photos/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/photos/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/photos/{id}", takes_files: true },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/photos/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked who is signed in and where a form came from.
+pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, viewer, list_photos(viewer)?, PhotoInput { title: "" }, "", choices(viewer)?),
+        "create" => {
+            let input = read_form(req)?
+            try {
+                let _ = create_photo(viewer, input)?
+                .Redirect { path: "/photos" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, viewer, list_photos(viewer)?, input, message, choices(viewer)?),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let photo = get_photo(viewer, youngblood.web.path_id(req)?)?
+            show_page(photo, is_owner(viewer, photo.id)?, choices(viewer)?)
+        }
+        "edit" => {
+            let photo = get_photo(viewer, youngblood.web.path_id(req)?)?
+            require_owner(viewer, photo.id)?
+            let input = PhotoInput {
+                title: photo.title,
+                image_id: .Some(photo.image_id),
+                document_id: photo.document_id,
+                item_id: photo.item_id,
+            }
+            edit_page(viewer, 200, photo.id, .Some(photo.updated_at), input, "", choices(viewer)?)?
+        }
+        "update" => {
+            let id = get_photo(viewer, youngblood.web.path_id(req)?)?.id
+            require_owner(viewer, id)?
+            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)?
+            try {
+                let _ = update_photo(viewer, id, seen, input)?
+                .Redirect { path: "/photos" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(viewer, 422, id, seen, input, message, choices(viewer)?)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_photo(viewer, youngblood.web.path_id(req)?)?
+            .Redirect { path: "/photos" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> PhotoInput fails { youngblood.Refusal } {
+    PhotoInput {
+        title: youngblood.web.field(req, "title"),
+        image_id: youngblood.web.file_field(req, "image_id", "Image")?,
+        document_id: youngblood.web.file_field(req, "document_id", "Document")?,
+        item_id: youngblood.web.number_field(req, "item_id", "Item")?,
+    }
+}
+
+/// What a photo can point at.
+priv struct Choices { item: Vec<(str, str)> }
+
+priv fn choices(viewer: youngblood.User) -> Choices needs { sql.Db } fails { sql.Error } {
+    let item_choices: Vec<(str, str)> = [("", "None")]
+    for i in kitchen_sink.items.list_items(viewer)? { item_choices.push(("${i.id}", i.title.clone())) }
+    Choices { item: item_choices }
+}
+
+priv fn list_page(status: u16, viewer: youngblood.User, photos: Vec<Photo>, input: PhotoInput, message: str, choices: Choices) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/photos/${p.id}">${p.title}</a><span class="muted">${youngblood.web.file_link("Image", .Some(p.image_id))}</span><span class="muted">${youngblood.web.file_link("Document", p.document_id)}</span></li>
+        """ for p in photos])
+    let add = if viewer.is_visitor() { html"" } else {
+        html"""
+            <h2>Add a photo</h2>
+            ${form("/photos", .None, input, message, choices)}
+            """
+    }
+    .Page { status, title: "Photos", content: html"""
+        <h1>Photos</h1>
+        <ul class="rows" data-live>$rows</ul>
+        $add
+        """ }
+}
+
+priv fn show_page(p: Photo, can_change: bool, choices: Choices) -> youngblood.web.Answer {
+    let edit = if !can_change { html"" } else {
+        html"""
+            <p><a class="button" href="/photos/${p.id}/edit">Edit</a></p>
+            """
+    }
+    .Page { status: 200, title: "Photo", content: html"""
+        <h1 data-live>${p.title}</h1>
+        <dl class="record" data-live>
+            <dt>Image</dt><dd>${youngblood.web.file_link("Image", .Some(p.image_id))}</dd>
+            <dt>Document</dt><dd>${youngblood.web.file_link("Document", p.document_id)}</dd>
+            <dt>Item</dt><dd>${youngblood.web.label_of(choices.item, youngblood.web.number_value(p.item_id))}</dd>
+        </dl>
+        $edit
+        """ }
+}
+
+priv fn edit_page(viewer: youngblood.User, status: u16, id: i64, seen: Option<i64>, input: PhotoInput, message: str, choices: Choices) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(viewer, "photos", id, "/photos/$id/delete")?
+    .Page { status, title: "Edit photo", content: html"""
+        <h1>Edit photo</h1>
+        ${form("/photos/$id", seen, input, message, choices)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: PhotoInput, message: str, choices: Choices) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path" enctype="multipart/form-data">
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <label>Title<input name="title" value="${input.title}" maxlength="$MAX_CHARS" required></label>
+            ${youngblood.web.file_input("Image", "image_id", input.image_id, true)}
+            ${youngblood.web.file_input("Document", "document_id", input.document_id, false)}
+            <label>Item${youngblood.web.select("item_id", choices.item, youngblood.web.number_value(input.item_id), false)}</label>
+            <button>Save</button>
+        </form>
+        """
+}

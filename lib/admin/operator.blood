@@ -1,0 +1,87 @@
+/// What the console needs from the admin. It acts for someone who controls the database file, so there is no signed-in
+/// admin to check, and the log shows no name for the change.
+namespace youngblood.admin
+
+priv const ADMINS_ELSEWHERE: str = "Admins can't be changed here. Use youngblood create-admin, or the admin at /admin."
+
+/// A column that may be shown.
+pub struct ColumnInfo {
+    /// Text that may have several lines.
+    pub is_long: bool = false,
+    pub name: str,
+    pub kind: ColumnKind,
+    pub can_write: bool,
+    pub nullable: bool,
+    /// Whether a new record needs a value for it.
+    pub required: bool,
+}
+
+@derive(Eq)
+pub enum ColumnKind { Id, Text, Number, Flag, Time, Reference { table: str }, Choice { options: Vec<str> }, Binary }
+
+pub fn columns_of(table: Table) -> Vec<ColumnInfo> needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<ColumnInfo> = []
+    for c in load_columns(table)? {
+        columns.push(ColumnInfo {
+            name: c.name.clone(),
+            is_long: c.kind == .LongText,
+            kind: match c.kind {
+                .Id => .Id,
+                .Text | .LongText => .Text,
+                .Number => .Number,
+                .Flag => .Flag,
+                .Time => .Time,
+                .Choice { options } => .Choice { options: options.clone() },
+                .Reference { table: target } => .Reference { table: target.clone() },
+                .Binary => .Binary,
+            },
+            can_write: !c.read_only,
+            nullable: c.nullable,
+            required: !c.nullable && !c.has_default && !c.read_only,
+        })
+    }
+    columns
+}
+
+/// The columns of any table in the database, listed in the admin or not, that must never be shown.
+pub fn hidden_columns(table: str) -> Vec<str> needs { AdminSite, sql.Db } fails { sql.Error } {
+    let resource = Table { table: table.clone(), singular: "", plural: "" }
+    for t in AdminSite.tables() {
+        if std.text.eq_ignore_ascii_case(t.table, table) { resource = t.clone() }
+    }
+    let shown = [c.name.clone() for c in load_columns(resource)?]
+    let all = youngblood.db.columns(table)?
+    [c.name.clone() for c in all if !shown.contains(c.name)]
+}
+
+pub fn is_secret_name(name: str) -> bool { looks_secret(std.text.lower(name)) }
+
+/// Creates a record when `id` is `.None`, and edits it otherwise, with the admin's rules and a line in its log.
+/// `values` holds what the admin's form would send. Returns the record's id.
+pub fn operator_save(table: Table, id: Option<i64>, values: Vec<(str, str)>) -> i64
+    needs { AdminSite, sql.Db }
+    fails { Conflict, Invalid, Missing, Unavailable, sql.Error }
+{
+    check_not_admins(table)?
+    if id.is_none() && !table.can_create { fail Invalid { message: "records cannot be added to ${table.table} here." } }
+    if id.is_some() && !table.can_edit { fail Invalid { message: "records in ${table.table} cannot be changed here." } }
+    save_as(.None, table, load_columns(table)?, id, values)?
+}
+
+pub fn operator_delete(table: Table, id: i64)
+    needs { AdminSite, sql.Db }
+    fails { Invalid, Missing, sql.Error }
+{
+    check_not_admins(table)?
+    if !table.can_delete { fail Invalid { message: "records in ${table.table} cannot be deleted here." } }
+    delete_as(.None, table, id)?
+}
+
+/// The records that stop this one from being deleted, such as `2 loans (book)`.
+pub fn what_blocks(table: Table, id: i64) -> Vec<str> needs { AdminSite, sql.Db } fails { sql.Error } {
+    [r.label.clone() for r in load_related(table, id)? if r.blocks]
+}
+
+priv fn check_not_admins(table: Table) fails { Invalid } {
+    if table.table == "admin_users" { fail Invalid { message: ADMINS_ELSEWHERE.clone() } }
+}

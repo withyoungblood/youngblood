@@ -1,0 +1,23 @@
+/// What a delete button says, against a database with records that go along.
+namespace youngblood.web
+
+test "a delete button says which records go with it" {
+    provide {
+        std.sys.Clock.Test,
+        sql.sqlite.MemoryWith(migrations: [sql.Migration { version: 1, name: "all", up: """
+            CREATE TABLE books (id INTEGER PRIMARY KEY);
+            CREATE TABLE book_notes (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE);
+            CREATE TABLE links (id INTEGER PRIMARY KEY, book_id INTEGER REFERENCES books(id) ON DELETE SET NULL)
+            """ }]),
+    } {
+        let _ = sql"INSERT INTO books(id) VALUES(1), (2), (3)".exec()?
+        let _ = sql"INSERT INTO book_notes(owner_id, book_id) VALUES(1, 1), (1, 1), (2, 2)".exec()?
+        let _ = sql"INSERT INTO links(book_id) VALUES(1), (3)".exec()?
+        let ada = youngblood.User { id: 1, email: "", name: "Ada" }
+        let own = delete_form(ada, "books", 1, "/books/1/delete")?.into_str()
+        assert own.contains("2 in book notes.") && !own.contains("Other people") && !own.contains("links") && own.contains("action=\"/books/1/delete\"")
+        assert delete_form(ada, "books", 2, "")?.into_str().contains("Other people added some of these.")
+        assert delete_form(youngblood.everyone(), "books", 1, "")?.into_str().contains("Other people may have added")
+        assert !delete_form(ada, "books", 3, "")?.into_str().contains("also deletes")
+    }
+}

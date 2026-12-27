@@ -1,0 +1,23 @@
+namespace youngblood_cli
+
+test "the logo fits its width, and an even number of rows makes whole lines" {
+    let rows = PIXELS.lines()
+    assert rows.len() % 2 == 0
+    for row in rows { assert row.len() <= LOGO_WIDTH }
+    for line in logo(false).lines() { assert line.len() <= LOGO_WIDTH }
+}
+
+test "without color the logo is plain ASCII" {
+    let plain = logo(false)
+    assert plain.contains("HEART INCLUDED. WRITTEN IN BLOOD.")
+    // An ASCII character is one byte, and an escape sequence starts with byte 27.
+    for byte in std.bytes.of_str(plain) { assert byte == 10 || (byte >= 32 && byte < 127) }
+    assert logo(true).contains("\x1b[")
+}
+
+test "color is for terminals that have it and people who want it" {
+    assert wants_color("", "xterm-256color")
+    assert !wants_color("1", "xterm-256color")
+    assert !wants_color("", "dumb")
+    assert !wants_color("", "")
+}

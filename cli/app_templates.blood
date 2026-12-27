@@ -1,0 +1,460 @@
+/// The files of a new app. `<<app>>` and the like are filled in by `new_app`.
+namespace youngblood_cli
+
+priv const PACKAGE_BLOOD: str = r#"Package {
+    name: "<<app>>"
+    version: "0.1.0"
+    entry: "<<app>>.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep {
+            name: "youngblood"
+            source: <<source>>
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+<<database_dep>>        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+    ]
+    // What the packages behind those may access. Blood refuses to build the app without these lines.
+    grants: [
+        Grant { via: ["youngblood", "mcp.stdio"], caps: [.Stdio] }
+<<database_grants>>        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "<<blood>>"
+}
+"#
+
+priv const MAIN_BLOOD: str = r#"namespace <<app>>
+
+/// `<<app>>` serves the app, `<<app>> create-admin EMAIL` makes an admin, and `<<app>> mcp` serves MCP over stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            // Reads the settings, and creates a database file that only its owner can read.
+            let settings = youngblood.prepare("<<app>>")?
+            provide {
+                sql.sqlite.Open(settings.database, .{}), std.tasks.PoolTasks, youngblood.mail.FromSettings(settings.mail.clone()), <<App>>,
+            } {
+                youngblood.run(settings)
+            }
+        } catch {
+            youngblood.BadSettings { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+            _ => { std.sys.Stdio.eprintln("error: could not open the database"); 1 }
+        }
+    }
+}
+"#
+
+priv const APP_BLOOD: str = r#"/// What this app is made of. `youngblood generate` adds a line above each `youngblood:` comment.
+namespace <<app>>
+
+pub layer <<App>>: youngblood.App needs { sql.Db } {
+    fn info() -> youngblood.AppInfo {
+        youngblood.AppInfo { id: "<<app>>", name: "<<label>>", about: "Made with Youngblood.", has_accounts: false }
+    }
+
+    fn migrations() -> Vec<sql.Migration> { migrations() }
+
+    fn resources(mut parts: youngblood.api.Components) -> Vec<youngblood.Resource> fails { mcp.Error } {
+        [
+            // youngblood:resources
+        ]
+    }
+
+    fn show(resource: str, action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+        fails { youngblood.Refusal, sql.Error }
+    {
+        match resource {
+            // youngblood:show
+            _ => fail youngblood.missing("There is nothing here."),
+        }
+    }
+
+    fn answer(resource: str, action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+        fails { youngblood.Refusal, sql.Error }
+    {
+        match resource {
+            // youngblood:answer
+            _ => fail youngblood.missing("There is nothing here."),
+        }
+    }
+
+    fn call_tool(resource: str, call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+        fails { youngblood.Refusal, std.json.Bad, sql.Error }
+    {
+        match resource {
+            // youngblood:call_tool
+            _ => fail youngblood.missing("There is no such tool."),
+        }
+    }
+
+    fn jobs() -> Vec<youngblood.jobs.Job> {
+        [
+            // youngblood:jobs
+        ]
+    }
+
+    /// Runs a job from the queue. If it fails, it is tried again later.
+    fn run_job(name: str, args: str) fails { youngblood.Refusal, std.json.Bad, sql.Error } {
+        match name {
+            // youngblood:run_job
+            _ => fail youngblood.missing("There is no such job."),
+        }
+    }
+
+    /// Checks text that an admin typed, and returns what to store.
+    fn admin_clean(_table: str, _column: str, value: str) -> str fails { youngblood.Refusal } { value.trim() }
+}
+
+/// Never edit a migration that has run. Add another with the next number.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "youngblood_1", up: <<framework>>.MIGRATION_1 },
+        sql.Migration { version: 2, name: "youngblood_2", up: <<framework>>.MIGRATION_2 },
+        sql.Migration { version: 3, name: "youngblood_3", up: <<framework>>.MIGRATION_3 },
+        sql.Migration { version: 4, name: "youngblood_4", up: <<framework>>.MIGRATION_4 },
+        sql.Migration { version: 5, name: "youngblood_5", up: <<framework>>.MIGRATION_5 },
+        sql.Migration { version: 6, name: "youngblood_6", up: <<framework>>.MIGRATION_6 },
+        // youngblood:migrations
+    ]
+}
+"#
+
+priv const APP_TESTS_BLOOD: str = r#"namespace <<app>>
+
+test "every table is in the admin, or hidden from it on purpose" {
+    <<test_start>>std.sys.Clock.Test<<test_memory>>, <<App>> } {
+        assert youngblood.unlisted_tables()?.is_empty()
+    }<<test_end>>
+}
+"#
+
+priv const GITIGNORE: str = r#"# Build output
+.blood/
+/build/
+/apps/*/build/
+
+# Databases
+*.db
+*.db-shm
+*.db-wal
+
+# Uploaded files
+<<ignored_files>>/
+
+# Mail that was written to files instead of being sent
+/mail/
+
+.env
+.venv/
+.DS_Store
+"#
+
+priv const README_MD: str = r#"# <<label>>
+
+A web app made with [Youngblood](https://github.com/youngbloodkit/youngblood).
+
+<<create_database>>```bash
+youngblood serve
+```
+
+The app is then at http://localhost:12080. Press Ctrl-C to stop it.
+
+| Address | What is there |
+|---|---|
+| `/api/v1/docs` | The JSON API, with a form that sends real requests |
+| `/connect` | How to connect an AI assistant to the MCP server at `/mcp` |
+| `/admin` | The admin. `youngblood create-admin you@example.com` prints a password for it |
+| `/robots.txt` | A file from the folder `public`. Put pictures, scripts and other static files there. Everyone can read them without signing in |
+
+## Native apps
+
+`apps/` is for the iPhone, Mac and Android apps, which are in Blood too and use the JSON API of this server. Each has a
+folder there. `apps/shared` says which resources they all show, and `generate scaffold` adds each new one to it.
+
+`apps/desktop` is the Mac app. On a Mac with Apple silicon and macOS 15, start the server and then run:
+
+```bash
+apps/desktop/build-app
+open "apps/desktop/build/<<label>>.app"
+```
+
+The app is signed for that Mac only. Change `SERVER` in `apps/desktop/main.blood` when the server gets an address of its own.
+
+`apps/android` is the Android app. It needs a JDK, the Android SDK in `ANDROID_HOME` and its NDK. Start the server, and an emulator or a phone with USB
+debugging. Then this builds the app and starts it there:
+
+```bash
+apps/android/run
+```
+
+It has native screens: the Blood code describes them, and Jetpack Compose shows them. You write no Kotlin for them, unless
+you want a view of your own. The app is built for ARM only, which all recent phones and the emulator on a Mac with Apple silicon use.
+
+`apps/ios` is the iPhone app, for iOS 17.4 and later. On a Mac with Xcode, start the server and then run this. It builds the app and
+starts it in the iPhone simulator:
+
+```bash
+apps/ios/run
+```
+
+To put it on your own iPhone, open `apps/ios/<<App>>.xcodeproj`, choose your team under Signing & Capabilities, and set `SERVER` in
+the build settings to your server's `https` address. Replace `com.example` in the bundle identifier with your own domain before
+you publish the app.
+
+The iPhone app's screens are described in Blood and shown with Apple's own controls. You write no Swift for them, unless you want a
+view of your own. Blood can draw the screens itself instead:
+
+```bash
+apps/ios/run NATIVE_SCREENS=NO
+```
+
+To keep it that way, change `NATIVE_SCREENS` in the build settings.
+
+### A view of your own
+
+A record's page can show views that you write yourself, such as a map. Say so in the resource's file in `apps/shared`, below its `title`.
+`columns` are the fields that the view gets:
+
+```
+        views: [youngblood.client.NativeView { name: "map", label: "Where it is", columns: ["latitude", "longitude"] }],
+```
+
+For the iPhone, write the view in SwiftUI, in a new file such as `apps/ios/App/PlaceMap.swift`. Xcode finds it there by itself:
+
+```swift
+import MapKit
+import SwiftUI
+
+struct PlaceMap: View {
+    let latitude, longitude: Double
+
+    var body: some View {
+        let place = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        let region = MKCoordinateRegion(center: place, latitudinalMeters: 1_000, longitudinalMeters: 1_000)
+        Map(position: .constant(.region(region)), interactionModes: []) { Marker("", coordinate: place) }
+            .frame(height: 200)
+    }
+}
+```
+
+Then give it its name in `apps/ios/App/Views.swift`, in place of the `[:]`:
+
+```swift
+        [
+            "map": { AnyView(PlaceMap(latitude: Double($0.text("latitude") ?? "") ?? 0, longitude: Double($0.text("longitude") ?? "") ?? 0)) },
+        ]
+```
+
+For Android, write the view in Jetpack Compose. Make a new file next to `MainActivity.kt`, which is below `apps/android/app/src/main/java`,
+and start it with the same `package` line. Compose has no map of its own, so this one, `Stars.kt`, shows a column `rating` instead:
+
+```kotlin
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+
+@Composable
+fun Stars(rating: Long) {
+    Text("★".repeat(rating.toInt().coerceIn(0, 5)), color = MaterialTheme.colorScheme.primary)
+}
+```
+
+Then give it its name in `MainActivity.kt`, where this line is a comment:
+
+```kotlin
+        "stars" to { Stars(it.number("rating") ?: 0) },
+```
+
+`text`, `number` and `flag` give a column's value, or nil (null in Kotlin) if it is empty. Numbers are whole, so the map's two columns are texts. A time is a
+number, in Unix seconds. An app without a view of that name shows the values as text. The screens that Blood draws
+itself, such as the Mac app's, only show the fields.
+
+<<game_readme>>## Add a resource
+
+```bash
+youngblood generate scaffold book title:text author:text:optional
+```
+
+This writes the table, pages, JSON endpoints, assistant tools, admin entry and a test into `features/books/`, and a
+description for the apps into `apps/shared`. Each resource has a folder in `features/`. The code is yours to edit. Stop the
+server before you start it again with the new resource.
+
+A new app has no accounts. Everyone who opens it can read and change every record, which is safe because the app only answers
+on the computer that it runs on.
+
+## Add accounts
+
+```bash
+youngblood generate authentication
+```
+
+People then sign in, and records of the resources you generate after this belong to the person who adds them. To let everyone
+read one of those resources without signing in, change `ANYONE_CAN_READ` to `true` in its model, such as
+`features/books/books.blood`. That covers its pages, the API, the native apps and the files in its records, and only the
+person who added a record can change it.
+
+Resources from before have records without an owner, so everyone who signs in shares them. Assistants and scripts need an access
+token from `/connect` from then on.
+
+## Run something in the background
+
+```bash
+youngblood generate job send_reminder
+```
+
+Write the work in `background/send_reminder.blood`, which also says how to queue it. The server runs it, and tries again
+if it fails. Jobs that keep failing are at `/admin`.
+
+## Change a table
+
+```bash
+youngblood generate migration add_finished_to_books
+```
+
+Write the SQL in the new constant at the end of `app.blood`. The server runs new migrations when it starts.
+
+## Put it online
+
+```bash
+youngblood deploy
+```
+
+This puts the app on a Linux server, with [Kamal](https://kamal-deploy.org). The first time, it asks for the server and the domain, and
+writes them to `config/deploy.yml`. The passwords come from `.kamal/secrets`. `youngblood deploy --help` says what you need.
+
+In an app with accounts, this makes an admin on the server and prints its password:
+
+```bash
+kamal app exec --reuse "<<app>> create-admin you@example.com"
+```
+
+## Settings
+
+`config/database.yml` says which database the app uses in development and in production. The rest are environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `<<APP>>_PORT` | The port, normally 12080. Only this computer can connect to it |
+| `<<APP>>_BIND` | The address to listen on, normally `127.0.0.1`. In a container it is `0.0.0.0`, and then `<<APP>>_URL` is required |
+<<database_setting>>| `<<APP>>_FILES` | The folder for uploaded files, normally `<<files>>`. Back it up together with the database |
+| `<<APP>>_PUBLIC` | The folder for static files, normally `public` |
+| `<<APP>>_URL` | The public address when an HTTPS proxy is in front, such as `https://<<app>>.example` |
+| `<<APP>>_SIGN_UP` | `closed` stops visitors from creating accounts |
+| `<<APP>>_ACCESS` | `everyone` lets an app without accounts have a public address, when something in front of it decides who gets in |
+| `<<APP>>_API_ORIGINS` | Other websites whose pages may use the JSON API, separated by commas, such as `https://game.example,http://localhost:5173`. Normally none |
+| `<<APP>>_SMTP_PORT` | The port of a mail server on this computer. Without it, mail is written to the folder `mail` |
+| `<<APP>>_SMTP_HOST` | A mail server on another computer, such as `smtp.example.com`. The port is then 587, unless `<<APP>>_SMTP_PORT` is set. The connection is always encrypted |
+| `<<APP>>_SMTP_USER`, `<<APP>>_SMTP_PASSWORD` | The account at that mail server |
+| `<<APP>>_MAIL_FROM` | The address that mail comes from. Required to send mail |
+
+Blood's own cryptography and TLS are unaudited, and its website advises against using them in production. Use this app
+locally or privately until that changes.
+"#
+
+priv const AGENTS_MD: str = r#"# Agent instructions
+
+A Youngblood app, written in Blood. The compiler version is pinned in `package.blood`.
+
+- Run `blood guide` for the language and `blood guide std` for the standard library.
+- Run `blood check` and `blood test` after edits.<<agents_database>>
+- Add a resource with `youngblood generate scaffold NAME FIELD:TYPE...`, then edit the code that it writes. Keep the
+  `// youngblood:` comments in `app.blood`, which mark where it adds lines.
+- Each resource has a folder in `features/`, such as `features/books/` for the namespace `<<app>>.books`. Put what you
+  write by hand for a feature there too.
+- `apps/` is a workspace of its own, so run `blood check` there too after you change it. When you add, rename or remove a
+  field in a resource's JSON, do the same in `apps/shared/<resource>.blood`.<<game_agents>>
+- `has_accounts` in `app.blood` says whether people sign in. Without accounts, everyone can change every record, and only on this
+  computer. `youngblood generate authentication` turns them on.
+- With accounts, the model functions of a new resource take the user they act for, and every query includes them. Keep it that
+  way, so that nobody can change another person's records, or read them unless `ANYONE_CAN_READ` is true.
+- Static files go in `public/`: `public/game.js` is at `/game.js`. A route with the same address comes first. Everyone can read these files
+  without signing in, so put nothing private there.
+- For slow work, or work on a schedule, run `youngblood generate job NAME` and write it in `background/`. Queue it with
+  `youngblood.jobs.enqueue`. A job can run twice, so make that harmless.
+- Send email with `youngblood.mail.send`. In development it is written to the folder `mail` instead.
+- Never edit a migration that has run. Add one with `youngblood generate migration NAME`.
+- A new table needs a `youngblood.admin.Table` in its resource. A test fails until it has one, or is marked `is_hidden`.
+- Say no to a person with `youngblood.invalid`, `missing`, `conflict` or `forbidden`. The framework turns those into a
+  page, a JSON error or a tool error.
+
+<!-- feature-map:start -->
+## Feature Map
+
+Read the feature maps before you change a feature. They say where it lives and what it touches.
+
+```bash
+pip install feature-map-cli
+./bin/feature-map list
+./bin/feature-map search <keyword>
+./bin/feature-map <feature-name>
+```
+
+The maps are in `.features/*.yaml`. Update them in the same change as the code, then run `./bin/feature-map validate`
+and `./bin/feature-map check`. `./bin/feature-map init` adds a skill for agents that explains how to write them.
+<!-- feature-map:end -->
+"#
+
+/// Lets search engines in. It also makes the folder `public`, because Git keeps no empty folders.
+priv const ROBOTS_TXT: str = "User-agent: *\nDisallow:\n"
+
+priv const FEATURE_MAP_YAML: str = r#"# Feature Map CLI configuration. See https://featuremaps.org
+features_dir: .features
+apps:
+  - <<app>>
+required_sections:
+  - purpose
+  - entry_points
+min_cli_version: "1.0.0"
+"#
+
+priv const APP_MAP: str = r#"feature_name: <<app>>
+purpose: "The app itself: its resources, migrations and settings, and what Youngblood provides around them."
+
+entry_points:
+  - main.blood
+  - config/database.yml
+  - app.blood
+  - public/robots.txt
+  - apps/shared/app.blood
+
+apps:
+  - <<app>>
+
+user_flow:
+  primary: "youngblood serve → main.blood reads config/database.yml and <<APP>>_* settings → migrations run → Youngblood routes each request to a resource through app.blood"
+  error: "Wrong setting → message at startup; resource refuses → page, JSON error or tool error"
+
+notes: "Accounts, the admin, the JSON API's docs and the MCP server are in the youngblood package, not here. Static files are in public/, and everyone can read them.<<map_database>>"
+"#
+
+priv const FEATURE_MAP_SHIM: str = r##"#!/usr/bin/env bash
+# From feature-map-cli (https://featuremaps.org). Copyright (c) 2026 Taptics, MIT License.
+set -euo pipefail
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ -x "$ROOT/.venv/bin/feature-map" ]; then
+  exec "$ROOT/.venv/bin/feature-map" "$@"
+fi
+
+# Global install, but not this shim (bin/ may be on PATH).
+if command -v feature-map >/dev/null 2>&1; then
+  CAND="$(command -v feature-map)"
+  CAND_ABS="$(cd "$(dirname "$CAND")" && pwd)/$(basename "$CAND")"
+  if [ "$CAND_ABS" != "$SELF" ]; then
+    exec "$CAND" "$@"
+  fi
+fi
+
+if python3 -c "import feature_map" >/dev/null 2>&1; then
+  exec python3 -m feature_map "$@"
+fi
+
+echo "feature-map is not installed. Try: pip install feature-map-cli  (or: npm install -g feature-map-cli)" >&2
+exit 1
+"##

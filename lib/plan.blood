@@ -1,0 +1,75 @@
+/// The app's resources, read once at the start and laid out for the router, the docs and the MCP server.
+namespace youngblood
+
+pub struct Plan {
+    pub info: AppInfo,
+    pub resources: Vec<Resource>,
+    /// The JSON that the endpoints read and write.
+    pub parts: youngblood.api.Components,
+    pub pages: Vec<PlannedPage>,
+    pub endpoints: Vec<PlannedEndpoint>,
+}
+
+/// `is_public` says whether it works without being signed in.
+pub struct PlannedPage { pub resource: str, pub page: youngblood.web.Page, pub is_public: bool }
+
+/// `group` is the heading that the docs list it under, and `is_public` says whether it works without being signed in.
+pub struct PlannedEndpoint { pub resource: str, pub group: str, pub endpoint: youngblood.api.Endpoint, pub is_public: bool }
+
+/// Fails if a tool's description is invalid, or two tools share a name.
+pub fn Plan.load() -> Plan needs { App } fails { mcp.Error } {
+    let info = App.info()
+    let is_open = !info.has_accounts
+    let parts = youngblood.api.Components {}
+    let pages: Vec<PlannedPage> = []
+    let endpoints = [
+        PlannedEndpoint { resource: youngblood.api.ACCOUNT.clone(), group: "Account", endpoint: e.clone(), is_public: youngblood.api.is_entrance(e) }
+        for e in youngblood.api.account_endpoints(mut parts, info.has_accounts)
+    ]
+    endpoints.push(PlannedEndpoint { resource: youngblood.live.RESOURCE.clone(), group: "Live updates", endpoint: youngblood.live.endpoint(), is_public: is_open })
+    let resources = App.resources(mut parts)?
+    for r in resources {
+        for p in r.pages { pages.push(PlannedPage { resource: r.name.clone(), page: p.clone(), is_public: is_open || (r.visitors_can_read && p.method == http.Method.Get && !p.needs_account) }) }
+        let group = match r.menu { .Some(entry) => entry.0.clone(), .None => r.name.clone() }
+        for e in r.endpoints {
+            let is_public = is_open || (r.visitors_can_read && e.method == http.Method.Get)
+            endpoints.push(PlannedEndpoint { resource: r.name.clone(), group: group.clone(), endpoint: e.clone(), is_public })
+        }
+    }
+    // An app without a form for files doesn't offer to store any.
+    if pages.any({ p => p.page.takes_files }) {
+        let has_open = !open_file_tables(resources).is_empty()
+        for e in youngblood.files.endpoints(mut parts, info.max_file_bytes, has_open) {
+            endpoints.push(PlannedEndpoint { resource: youngblood.files.API_RESOURCE.clone(), group: "Files", endpoint: e.clone(), is_public: has_open && e.method == http.Method.Get })
+        }
+    }
+    for e in endpoints {
+        if e.endpoint.method == http.Method.Patch && e.endpoint.body is .Some(update) { parts.require_values(update) }
+    }
+    let plan = Plan { info, resources, parts, pages, endpoints }
+    let _ = youngblood.mcp.new_session(plan)?
+    plan
+}
+
+/// Whether open pages hear about changes. A page may show records of other resources, so one that is live is enough.
+pub fn Plan.is_live(plan: Plan) -> bool { plan.resources.any({ r => !r.live.is_empty() }) }
+
+/// The tables whose files everyone can open, because everyone can read their records.
+pub fn Plan.open_file_tables(plan: Plan) -> Vec<str> { open_file_tables(plan.resources) }
+
+priv fn open_file_tables(resources: Vec<Resource>) -> Vec<str> {
+    let tables: Vec<str> = []
+    for r in resources {
+        if !r.visitors_can_read || !r.visitors_can_open_files { continue }
+        for w in r.live { if w.everyone { tables.push(w.table.clone()) } }
+    }
+    tables
+}
+
+/// The resource that has this tool.
+pub fn Plan.resource_of_tool(plan: Plan, tool: str) -> Option<str> {
+    for r in plan.resources {
+        if r.tools.any({ t => t.name == tool }) { return .Some(r.name.clone()) }
+    }
+    .None
+}

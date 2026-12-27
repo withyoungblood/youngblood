@@ -1,0 +1,37 @@
+feature_name: android
+purpose: "Using a generated app on an Android phone, through its server's JSON API."
+
+entry_points:
+  - clients/android/compose/compose_shell.blood
+  - clients/screens/android/nativescreens/Screens.kt
+  - clients/android/compose/youngblood/android/ScreensActivity.kt
+  - clients/android/compose/youngblood/android/Colours.kt
+  - clients/screens/android/nativescreens/NativeView.kt
+  - clients/android/shell.blood
+  - clients/android/vault.blood
+  - clients/android/times.blood
+  - clients/android/host/bridge.c
+  - clients/android/java/youngblood/android/AppActivity.java
+  - clients/android/java/youngblood/android/Live.java
+  - cli/android/android.blood
+  - cli/android/templates.blood
+  - cli/update_android.blood
+  - bin/build-android
+  - bin/test-android
+  - .github/workflows/android.yml
+
+apps:
+  - library
+  - cli
+
+user_flow:
+  primary: "apps/android/run → Gradle runs build-blood → ScreensActivity → the exports in the app's main.blood call compose_shell.blood → State.screens as JSON → Screens.kt shows it with Jetpack Compose → a key and a value go back → requests on the threads in Requests.java"
+  alt: "App made before Compose → AppActivity shows Blood's view, through shell.blood; youngblood update moves an app whose Android files nobody changed"
+  error: "No answer from the server, or a refusal → message on the page; a release build without an https address → Gradle stops"
+
+related_features:
+  - api (every request goes to /api/v1)
+  - command_line_tool (cli/android writes apps/android)
+  - live_updates (GET /api/v1/changes, through listen in clients/shared)
+
+notes: "clients/android has two shells in one package. compose/ is what new apps use, and all of its Kotlin and Java is copied by the app's build-blood, with Vault.java and Web.java from java/ and the Kotlin of native_screens from clients/screens/android, which shows the screens and knows nothing about Youngblood. The rest of java/, shell.blood and times.blood are for older apps, which must keep building without a change; there, Android's own text field covers the focused one, and Times.java shows Android's date and time dialogs. People write no Kotlin, except for views of their own. An app shows Compose views of its own on a record's page with MainActivity.kt, which extends ScreensActivity and overrides `views`, by the names in Resource.views; an item whose name isn't there shows as a value. An app whose manifest names ScreensActivity itself has none, and keeps working. The views stay out of Model, which outlives the activity. The activity puts the server's address in Web.java, and shell.blood asks for it through bridge.c. AGP brings its own Kotlin, and the Compose compiler plugin in build.gradle.kts has the same version; raise both together, and compileSdk when a newer Compose BOM asks for it. cli/update_android.blood knows an untouched older app by a hash of each file that changed, without the app's own words. After changing build-blood again, add the hash of the one before to OLDER_BUILDS there; other files from in between need hashes too. bin/test-android uses Bookshelf in an emulator; its words come from screen.blood and Screens.kt. The Android workflow runs it when started with emulator, on the x86_64 image of Android 11, which translates ARM code, because Blood builds for arm64 only. Live.java keeps one connection for live updates while someone is signed in and the app is on the screen. Requests go through HttpURLConnection, because Blood can't read Android's trusted certificates. Vault.java encrypts the session with a key in Android's key store. A debug build uses http://localhost:12080, which apps/android/run forwards to this computer with adb reverse."

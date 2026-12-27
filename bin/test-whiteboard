@@ -1,0 +1,235 @@
+#!/usr/bin/env node
+// Uses the whiteboard in a browser with a mouse and a keyboard, like a person does, while whiteboard.html changes under it.
+// Run it after changing cli/whiteboard/. It needs Node and Playwright with Chromium, which NODE_PATH can point at.
+"use strict";
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const root = path.dirname(__dirname);
+const START = '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <title>Shop</title>\n</head>\n<body>\n';
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+const checks = {
+  async "a box that an agent deletes while it is being dragged goes away"({ page, box, draw }) {
+    await draw('<section id="books" style="left: 100px; top: 100px"><h2>Books</h2></section>\n<section id="loans" style="left: 500px; top: 100px"><h2>Loans</h2></section>');
+    const at = await box("loans").boundingBox();
+    await page.mouse.move(at.x + 20, at.y + 15);
+    await page.mouse.down();
+    await page.mouse.move(at.x + 60, at.y + 60, { steps: 4 });
+    fs.writeFileSync("whiteboard.html", `${START}<section id="books" style="left: 100px; top: 100px"><h2>Books</h2></section>\n`);
+    await pause(900);
+    await page.mouse.up();
+    await until(async () => (await page.locator(".box").count()) === 1);
+  },
+
+  async "the editor is in view and readable, wherever the box is"({ page, box, draw }) {
+    const inView = async () => {
+      const [at, view] = await Promise.all([page.locator("#editor").boundingBox(), page.locator("#view").boundingBox()]);
+      return at && at.width >= 299 && at.x >= view.x && at.y >= view.y && at.x + at.width <= view.x + view.width && at.y + at.height <= view.y + view.height;
+    };
+    const row = (y) => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((x) => `<section id="b${x}_${y}" style="left: ${x * 400}px; top: ${y * 150}px"><h2>Box ${x} ${y}</h2></section>`).join("\n");
+    await draw([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(row).join("\n"));
+    await page.click("#fit");
+    await box("b9_9").dblclick();
+    assert(await inView(), "a box in the corner, with the whole whiteboard in view");
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.click("#level");
+    await page.click("#add");
+    assert(await inView(), "a new box in a narrow window");
+    await page.keyboard.press("Escape");
+    // Reached with Tab, which makes the browser scroll there.
+    await box("b0_0").focus();
+    await page.keyboard.press("Shift+Tab");
+    await box("b9_9").focus();
+    const at = await page.locator("#view").boundingBox();
+    assert.deepEqual(await page.locator("#view").evaluate((view) => new Promise((done) => setTimeout(() => done([view.scrollLeft, view.scrollTop]), 200))), [0, 0]);
+    await page.keyboard.press("Enter");
+    assert(await inView(), `a box that Tab went to, in ${JSON.stringify(at)}`);
+  },
+
+  async "editing the text of a box keeps the rest of what is in the file"({ page, box, draw, drawing }) {
+    const kept = [
+      "<!-- ask Ada -->", '<p>See <a href="https://example.com/spec">the spec</a> and <strong>this</strong></p>', '<img src="shelf.png" alt="">',
+      "<table><tbody><tr><td>one</td><td>two</td></tr></tbody></table>", "<li>title: <code>text</code></li>",
+    ];
+    await draw(`<section id="books" style="left: 100px; top: 100px">${kept[0]}<h2>Books</h2>${kept[1]}${kept[2]}${kept[3]}<ul>${kept[4]}<li>pages</li></ul><p>of <a href="#people">people</a> here</p></section>
+<section id="people" style="left: 600px; top: 100px"><h2>People</h2></section>`);
+    const isKept = () => kept.every((part) => drawing().includes(part));
+    await box("books").dblclick();
+    await page.fill("#name", "Library");
+    await page.keyboard.press("Enter");
+    await until(() => drawing().includes("<h2>Library</h2>"));
+    assert(isKept(), drawing());
+    await box("books").dblclick();
+    await page.fill("#text", (await page.inputValue("#text")).replace("- pages", "- pages: number\n- year"));
+    await page.click("#editor button.main");
+    await until(() => drawing().includes("<li>year</li>"));
+    assert(isKept() && drawing().includes("<li>pages: number</li>") && !drawing().includes("<li>pages</li>"), drawing());
+    assert.equal(drawing().split('href="#people"').length, 2);
+    assert.equal(await box("books").locator("li").count(), 3);
+  },
+
+  async "accents don't split the name of a box"({ page, box, draw, drawing }) {
+    await draw('<section id="a" style="left: 0px; top: 0px"><h2>A</h2></section>');
+    await page.click("#add");
+    await page.keyboard.type("Böcker på Café");
+    await page.keyboard.press("Enter");
+    await until(() => drawing().includes('id="bocker_pa_cafe"'));
+    assert.match(drawing(), /">\n    <h2>Böcker på Café<\/h2>\n  <\/section>\n/);
+  },
+
+  async "a file that can't be written is never called connected"({ page, box, draw, drawing }) {
+    await draw('<section id="a" style="left: 0px; top: 0px"><h2>A</h2></section>');
+    await page.evaluate(() => {
+      window.told = [];
+      const status = document.getElementById("status");
+      new MutationObserver(() => window.told.push(status.textContent)).observe(status, { childList: true });
+    });
+    let isBroken = true;
+    await page.route("**/whiteboard", (route) => (isBroken && route.request().method() === "PUT" ? route.fulfill({ status: 500, body: "whiteboard.html could not be written." }) : route.continue()));
+    await box("a").focus();
+    await page.keyboard.press("ArrowDown");
+    await pause(1500);
+    const told = await page.evaluate(() => window.told);
+    assert(told.length > 0 && told.every((text) => text.startsWith("whiteboard.html could not be written. Your last changes aren't saved yet")), told.join("\n"));
+    isBroken = false;
+    await until(() => drawing().includes("top: 20px"));
+    await until(async () => (await page.textContent("#status")) === "Connected again.");
+  },
+
+  async "a click that opens a menu never leaves a box or an arrow on the pointer"({ page, box, draw, drawing }) {
+    await draw('<section id="a" style="left: 100px; top: 100px"><h2>A</h2></section>\n<section id="b" style="left: 600px; top: 100px"><h2>B</h2></section>');
+    const start = await box("a").boundingBox();
+    const [x, y] = [start.x + 30, start.y + 20];
+    const isStill = async () => {
+      await page.mouse.move(x + 90, y + 120, { steps: 4 });
+      assert.deepEqual(await box("a").boundingBox(), start);
+      assert.equal(await page.locator(".dragged").count(), 0);
+    };
+    // On a Mac, Control and the left button open a menu, and the browser may not say when the button is let go.
+    for (const [button, modifier] of [["right", null], ["left", "Control"]]) {
+      await page.mouse.move(x, y);
+      if (modifier) await page.keyboard.down(modifier);
+      await page.mouse.down({ button });
+      await isStill();
+      await page.mouse.up({ button });
+      if (modifier) await page.keyboard.up(modifier);
+    }
+    for (const event of ["contextmenu", "pointercancel"]) {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 40, y + 40, { steps: 4 });
+      assert.equal(await page.locator(".dragged").count(), 1);
+      // The mouse is the pointer with id 1 in Chromium. Safari's contextmenu event has no id.
+      await box("a").evaluate((el, type) => el.dispatchEvent(type === "contextmenu" ? new MouseEvent(type, { bubbles: true }) : new PointerEvent(type, { bubbles: true, pointerId: 1 })), event);
+      await isStill();
+      await page.mouse.up();
+    }
+    // The same for an arrow that is being drawn.
+    await page.mouse.move(start.x + start.width - 1, start.y + start.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(400, 500, { steps: 4 });
+    await box("a").dispatchEvent("contextmenu");
+    await page.mouse.up();
+    assert(await page.locator("#editor").isHidden());
+    assert.equal(await page.locator("#arrows > path").count(), 0);
+    assert(drawing().includes("left: 100px; top: 100px"));
+    // An ordinary drag goes on working.
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 50, y + 60, { steps: 4 });
+    await page.mouse.up();
+    await until(() => drawing().includes("left: 150px; top: 160px"));
+  },
+
+  async "a pinch zooms the whiteboard around the pointer, in Safari too"({ page, box, draw }) {
+    await draw('<section id="a" style="left: 100px; top: 100px"><h2>A</h2></section>');
+    await page.click("#level");
+    const level = () => page.textContent("#level");
+    const at = await box("a").boundingBox();
+    // Safari's events, which no other browser has.
+    const pinch = (type, scale) => page.evaluate(([type, scale, x, y]) => {
+      const event = Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y }), { scale });
+      return !document.elementFromPoint(x, y).dispatchEvent(event);
+    }, [type, scale, at.x, at.y]);
+    assert(await pinch("gesturestart", 1), "the browser would zoom the page");
+    await pinch("gesturechange", 1.2);
+    assert(await pinch("gesturechange", 1.5));
+    assert.equal(await level(), "150%");
+    const now = await box("a").boundingBox();
+    assert(Math.abs(now.x - at.x) < 1 && Math.abs(now.y - at.y) < 1 && Math.abs(now.width - at.width * 1.5) < 1);
+    await pinch("gestureend", 1.5);
+    await pinch("gesturestart", 1);
+    await pinch("gesturechange", 0.5);
+    await pinch("gestureend", 0.5);
+    assert.equal(await level(), "75%");
+    // Other browsers.
+    await page.mouse.move(at.x, at.y);
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -30);
+    await page.keyboard.up("Control");
+    await until(async () => (await level()) === "101%");
+  },
+};
+
+/// Fails if `isTrue` doesn't hold within a few seconds.
+async function until(isTrue) {
+  for (let i = 0; i < 50; i++) {
+    if (await isTrue()) return;
+    await pause(100);
+  }
+  assert.fail(`this never happened: ${isTrue}`);
+}
+
+async function main() {
+  let chromium;
+  try { ({ chromium } = require("playwright")); } catch {
+    console.error("error: Playwright isn't here. Run npm install playwright in another folder, and set NODE_PATH to its node_modules");
+    process.exit(2);
+  }
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "youngblood whiteboard "));
+  const tool = path.join(folder, "youngblood");
+  execFileSync("blood", ["build", "youngblood_cli.main", "-o", tool], { cwd: root, stdio: "inherit" });
+  process.chdir(folder);
+  fs.writeFileSync("whiteboard.html", START);
+  const youngblood = (...words) => execFileSync(tool, words, { encoding: "utf8" });
+  const url = /http:\S+/.exec(youngblood("whiteboard"))[0];
+  const browser = await chromium.launch();
+  let failed = 0;
+  try {
+    for (const [name, check] of Object.entries(checks)) {
+      const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("dialog", (dialog) => dialog.accept());
+      const box = (id) => page.locator(`.box[data-id="${id}"]`);
+      /// Opens a drawing with these boxes.
+      const draw = async (boxes) => {
+        fs.writeFileSync("whiteboard.html", `${START}${boxes}\n`);
+        await page.goto(url);
+        await page.locator(".box").first().waitFor();
+      };
+      const drawing = () => fs.readFileSync("whiteboard.html", "utf8");
+      try {
+        await check({ page, box, draw, drawing });
+        assert.deepEqual(errors, []);
+        console.log(`ok      ${name}`);
+      } catch (error) {
+        failed++;
+        console.log(`FAILED  ${name}\n${error.stack}`);
+      }
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    youngblood("whiteboard", "stop");
+    fs.rmSync(folder, { recursive: true });
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+main();

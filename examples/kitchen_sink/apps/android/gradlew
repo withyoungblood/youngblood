@@ -1,0 +1,25 @@
+#!/bin/bash
+# Runs the version of Gradle that gradle/wrapper/gradle-wrapper.properties names, and downloads it the first time.
+#
+# Gradle's own script does the same with a program that isn't text. `./gradlew wrapper` replaces this file with that one.
+set -euo pipefail
+cd "$(dirname "$0")"
+setting() { sed -n "s/^$1=//p" gradle/wrapper/gradle-wrapper.properties | sed 's/\\:/:/g'; }
+url="$(setting distributionUrl)"
+sum="$(setting distributionSha256Sum)"
+name="$(basename "$url" -bin.zip)"
+home="${GRADLE_USER_HOME:-$HOME/.gradle}/youngblood/$sum"
+if [ ! -x "$home/$name/bin/gradle" ]; then
+    mkdir -p "$home"
+    work="$(mktemp -d "$home/new.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    echo "Downloading $url"
+    curl -fsSL --retry 3 "$url" -o "$work/gradle.zip"
+    found="$( (sha256sum "$work/gradle.zip" 2> /dev/null || shasum -a 256 "$work/gradle.zip") | cut -d ' ' -f 1)"
+    [ "$found" = "$sum" ] || { echo "error: the download of Gradle has the wrong checksum" >&2; exit 1; }
+    unzip -q "$work/gradle.zip" -d "$work"
+    [ -d "$home/$name" ] || mv "$work/$name" "$home/$name"
+    rm -rf "$work"
+    trap - EXIT
+fi
+exec "$home/$name/bin/gradle" "$@"

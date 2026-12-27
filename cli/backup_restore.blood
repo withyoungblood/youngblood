@@ -1,0 +1,181 @@
+/// `youngblood backup restore`, which puts an older database, or the newest copy, in place of the one on the server.
+///
+/// It deletes nothing there. The database from before is moved aside, and stays in the volume.
+namespace youngblood_cli
+
+/// What the bucket and the server have, before anything changes.
+@derive(Eq, Show)
+pub struct RestorePlan {
+    /// When the database on the server last changed, or `.None` if there is none.
+    pub current: Option<str>,
+    /// The first moment that the backup can go back to.
+    pub oldest: Option<str>,
+    /// The last change in the copy that comes back. `.None` if there is no copy from before the wanted time.
+    pub found: Option<str>,
+}
+
+/// `2026-12-27 14:30` in UTC, in the form that Litestream reads. `.None` if it isn't a time.
+pub fn restore_time(typed: str) -> Option<str> {
+    let text = typed.trim().replace(" ", "T")
+    if text.len() == 16 { text = "$text:00" }
+    if text.len() == 19 { text = "${text}Z" }
+    if text.len() != 20 || !text.ends_with("Z") { return .None }
+    let _ = std.time.parse_rfc3339(text) catch { _ => return .None }
+    .Some(text)
+}
+
+/// `2026-12-27T14:30:00Z` for a person.
+priv fn shown_time(time: str) -> str { if time.len() < 19 { time.clone() } else { "${time[0..10]} ${time[11..19]} UTC" } }
+
+priv fn restore_backup(typed: str, dry_run: bool) -> u8 needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let app = app_name()?
+    need_sqlite()?
+    let backup = backup_in(read_config()?, app) ?? fail problem("this app has no backup. To start one, run youngblood backup setup.")
+    require(backup_findings(.Sqlite, .Some(backup.clone())))?
+    let time = ""
+    if !typed.is_empty() { time = restore_time(typed) ?? fail problem("$typed is not a time. Write it in UTC, such as --at \"2026-12-27 14:30\".") }
+    if !dry_run && !can_ask() { fail problem("youngblood backup restore asks before it replaces the database, so it needs a terminal. To see what it would do, add --dry-run.") }
+
+    let (looked, answer) = in_container(plan_script(app, time), "Looking at the backup")?
+    if !looked { fail problem("cannot read the backup.\n\n$answer") }
+    let plan = plan_from(answer)
+    let found = plan.found.clone() ?? fail problem(match plan.oldest {
+        .Some(first) => "the backup has nothing from before ${shown_time(time)}. It starts at ${shown_time(first)}.",
+        .None => "there is no backup in ${backup.place()} yet.",
+    })
+    say("Restore the database of $app from ${backup.place()}:")
+    say("  From the backup  last change at ${shown_time(found)}")
+    say(match plan.current {
+        .Some(at) => "  On the server    last change at ${shown_time(at)}. This one is replaced, and stays there as a file.",
+        .None => "  On the server    no database",
+    })
+    say("\nThe app stops while this runs. Files that it deleted in the last 30 days come back, if this copy has records with them.")
+    if dry_run { say("Dry run: nothing changed."); return 0 }
+    if !ask_yes("Replace the database?")? { say("Nothing changed."); return 0 }
+
+    let (stopped, why) = on_server(stop_script(app), "Stopping $app")?
+    if !stopped { fail problem("cannot stop the app. The database did not change.\n\n$why") }
+    let (restored, output) = in_container(restore_script(app, time), "Restoring the database")?
+    if !restored {
+        start_old_version(app)?
+        fail problem("cannot restore the database. The app has the database from before.\n\n$output")
+    }
+    let (started, log) = on_server(start_script(app), "Starting $app")?
+    say("")
+    say_done("The app has the database from the backup.")
+    if after(output, "kept ") is .Some(file) { say("The one from before is /data/$file on the server.") }
+    if output.contains("files-missing") { warn("warning: cannot get deleted files from the backup, so some records can have a file that is gone. The reason:\n$output") }
+    if after(output, "before ") is .Some(moment) { say("To undo this: youngblood backup restore --at \"${moment.replace("T", " ").replace("Z", "")}\"") }
+    if !started { fail problem("the app does not start with this database. The end of its log:\n\n$log") }
+    0
+}
+
+// What runs on the server. Kamal passes a script on in single quotes, so there can be none in it.
+
+/// Runs in a new container of the app, which has its volume, settings and keys. Returns whether it succeeded, and what it printed.
+priv fn in_container(script: str, doing: str) -> (bool, str) needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    ask_kamal(["app", "exec", "--quiet", "sh -c '$script'"], doing)?
+}
+
+priv fn on_server(script: str, doing: str) -> (bool, str) needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    ask_kamal(["server", "exec", "--quiet", script.clone()], doing)?
+}
+
+priv fn ask_kamal(args: Vec<str>, doing: str) -> (bool, str) needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let command = std.sys.command("kamal")
+    command.args = args.clone()
+    command.stderr = .MergeStdout
+    let done = watch(command, doing, .Out) ?? fail not_started("kamal")
+    (status_of(done.status) == 0, done.stdout.trim())
+}
+
+priv fn until(time: str) -> str { if time.is_empty() { "" } else { " -timestamp $time" } }
+
+priv fn plan_script(app: str, time: str) -> str { PLAN.replace("APP", app).replace("UNTIL", until(time)) }
+
+/// A dry run of Litestream fails if there is nothing to restore. That is an answer here, and any other error is not.
+priv const PLAN: str = r#"file=/data/APP.db
+if [ -s $file ]; then
+  newest=$(ls -t $file $file-wal 2>/dev/null | head -n 1)
+  echo "current $(date -u -r $newest +%Y-%m-%dT%H:%M:%SZ)"
+fi
+echo oldest
+litestream ltx -level 9 -json $file || exit 1
+echo found
+if ! found=$(litestream restore -dry-run -json UNTIL -o /data/APP-restored-check.db $file 2>&1); then
+  case "$found" in
+    *"not available"*|*"does not exist"*) exit 0 ;;
+  esac
+  echo "$found"
+  exit 1
+fi
+echo "$found"
+"#
+
+/// Reads what `PLAN` prints.
+pub fn plan_from(answer: str) -> RestorePlan {
+    let parts = answer.split("\nfound")
+    let snapshots = parts[0].split("oldest")
+    let copies = times_in(if parts.len() > 1 { parts[1].clone() } else { "" })
+    let starts = times_in(if snapshots.len() > 1 { snapshots[1].clone() } else { "" })
+    RestorePlan { current: after(answer, "current "), oldest: starts.get_cloned(0), found: if copies.is_empty() { .None } else { copies.get_cloned(copies.len() - 1) } }
+}
+
+/// The times in Litestream's JSON, from the first to the last. As text they sort like the times.
+priv fn times_in(json: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let parts = json.split("\"timestamp\": \"")
+    for i in 1..parts.len() { found.push(parts[i].split("\"")[0].clone()) }
+    found.sort()
+    found
+}
+
+/// The rest of the line that starts with `start`.
+priv fn after(text: str, start: str) -> Option<str> {
+    for row in text.split("\n") { if row.starts_with(start) { return .Some("${row[start.len()..row.len()]}".trim()) } }
+    .None
+}
+
+priv fn stop_script(app: str) -> str { STOP.replace("SERVICE", service_of(app)) }
+
+/// Notes the container like the hook in deploy_templates.blood does, for `start_old_version`. The note is empty if none runs.
+priv const STOP: str = r#"running=$(docker ps --quiet --filter label=service=SERVICE --filter label=role=web)
+mkdir -p .kamal && printf %s "$running" > .kamal/SERVICE-stopped || exit 1
+if [ -n "$running" ]; then docker stop --time 30 $running; fi
+"#
+
+priv fn restore_script(app: str, time: str) -> str { RESTORE.replace("APP", app).replace("UNTIL", until(time)) }
+
+/// The copy arrives next to the database and is checked before it takes its place. Litestream's own notes in the volume belong to
+/// the old file, so they move with it. Without them, it goes on after the last change in the bucket, which keeps all from before.
+priv const RESTORE: str = r#"umask 077
+cd /data
+stamp=$(date -u +%Y%m%d-%H%M%S)
+new=APP-restored-$stamp.db
+kept=APP-before-restore-$stamp.db
+litestream restore -integrity-check full UNTIL -o /data/$new /data/APP.db || exit 1
+# Times count in whole seconds here, and the last change can be from this one.
+sleep 1
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if [ -e .APP.db-litestream ]; then mv .APP.db-litestream $kept-litestream || exit 1; fi
+if [ -e APP.db ]; then
+  mv APP.db $kept || exit 1
+  for end in wal shm; do if [ -e APP.db-$end ]; then mv APP.db-$end $kept-$end; fi; done
+  echo "kept $kept"
+  echo "before $now"
+fi
+mv $new APP.db || exit 1
+# An app from an earlier setup has no copies of its files.
+if command -v with-files > /dev/null; then with-files --get-deleted || echo files-missing; fi
+"#
+
+priv fn start_script(app: str) -> str { START.replace("SERVICE", service_of(app)) }
+
+/// Fails if the app stops again within some seconds, for example because the database doesn't fit its code.
+priv const START: str = r#"id=$(cat .kamal/SERVICE-stopped)
+if [ -z "$id" ]; then exit 0; fi
+state() { docker inspect --format "{{.State.Running}} {{.RestartCount}}" $id; }
+docker start $id && first=$(state) && sleep 5 && [ "$first" = "$(state)" ] && exit 0
+docker logs --tail 20 $id 2>&1
+exit 1
+"#

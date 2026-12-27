@@ -1,0 +1,84 @@
+/// What the tool writes for each database.
+///
+/// A real app for each server needs one, so bin/check-example covers only SQLite.
+namespace youngblood_cli
+
+priv fn new_with(words: Vec<str>) -> Database fails { Problem } {
+    match parse(words)? { .New { database, .. } => database, _ => fail problem("not new") }
+}
+
+test "every way to say which database" {
+    let cases: Vec<(Vec<str>, Database)> = [
+        (["new", "shop"], .Sqlite), (["new", "shop", "--database", "sqlite3"], .Sqlite), (["new", "--database=postgresql", "shop"], .Postgres),
+        (["new", "shop", "-d", "postgres"], .Postgres), (["new", "shop", "-d=mysql", "--dry-run"], .Mysql),
+    ]
+    for (words, database) in cases { assert new_with(words)? == database }
+    assert parse(["g", "scaffold", "person", "name:text", "--plural=people"])? == parse(["g", "scaffold", "person", "name:text", "--plural", "people"])?
+}
+
+test "another database is refused, with the closest one" {
+    let message = refusal_of(["new", "shop", "--database=postgers"])
+    assert message.contains("Did you mean postgres") && message.contains("Use sqlite")
+    let wrong: Vec<Vec<str>> = [["new", "shop", "-d"], ["new", "shop", "--database="], ["new", "shop", "--dry-run=yes"]]
+    for words in wrong { assert !refusal_of(words).is_empty() }
+}
+
+priv const EVERY_TYPE: str = "title:text note:text:optional body:longtext extra:longtext:optional count:number due:time:optional done:flag scan:file cover:file:optional book:reference shelf:reference:optional"
+
+test "an app has the packages and SQL of only its own database" {
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "" }, Known { names: Names.of("shelf", "")?, title: "" }]
+    let foreign: Vec<(Database, Vec<str>)> = [
+        (.Sqlite, ["youngblood.postgres", "youngblood.mysql", "BIGINT"]),
+        (.Postgres, ["sqlite", "AUTOINCREMENT", "unixepoch", "PRAGMA", "youngblood.mysql", "MEDIUMTEXT"]),
+        (.Mysql, ["sqlite", "AUTOINCREMENT", "unixepoch", "PRAGMA", "youngblood.postgres", "::bigint", "RETURNING"]),
+    ]
+    for (database, words) in foreign {
+        let files = new_app("shop", LIBRARY, database)?.files
+        for has_owner in [true, false] {
+            for f in scaffold("shop", Names.of("item", "")?, parse_fields(EVERY_TYPE.split(" "), known)?, has_owner, 9, true, true, database).files { files.push(f.clone()) }
+            for f in job("shop", "tidy", has_owner, true, database).files { files.push(f.clone()) }
+        }
+        for f in files {
+            if f.path.contains("skills/") { continue }
+            if f.path.ends_with("package.lock") {
+                assert f.text.contains("name: \"http\"") && f.text.starts_with("Lock {") && f.text.ends_with("  ]\n}\n")
+                for (other, name) in drivers() { if other != database || f.path.starts_with(APPS) { assert !f.text.contains("name: \"$name\"") } }
+                continue
+            }
+            for word in words { assert !f.text.contains(word) }
+            assert !f.text.contains("<<")
+            if f.path == "config/database.yml" { assert f.text.contains("development:") && f.text.contains(database.label()) }
+            if f.path == "package.blood" { assert Database.of_app(f.text) == database }
+        }
+    }
+}
+
+test "MySQL gets its foreign keys on lines of their own" {
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "" }]
+    let made = scaffold("shop", Names.of("item", "")?, parse_fields(["title:text", "scan:file", "book:reference:optional"], known)?, true, 9, false, false, .Mysql).files[0].text.clone()
+    assert made.contains("    FOREIGN KEY (scan_id) REFERENCES files(id) ON DELETE CASCADE,\n    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE SET NULL\n) ENGINE=InnoDB")
+    assert foreign_key_name("items", "book_id") == "items_book_id_fkey"
+    assert foreign_key_name("a".repeat(40), "b".repeat(40)).len() == 63
+}
+
+test "words that only one database reserves" {
+    let fields = parse_fields(["rank:number"], [])?
+    let names = Names.of("item", "")?
+    for database in [Database.Sqlite, Database.Postgres] { check_names(database, names, fields)? }
+    assert try { check_names(.Mysql, names, fields)?; false } catch { Problem { message } => message.contains("my_rank") }
+    assert try { check_names(.Mysql, Names.of("group", "")?, [])?; false } catch { Problem { message } => message.contains("groups") }
+}
+
+test "an update moves the database's package too, and finds its migrations" {
+    let new = Library.parse("https://example.com/y.git#v9.0.0")?
+    for file in new_app("shop", "https://example.com/y.git#main", .Postgres)?.files {
+        if file.path == "package.blood" {
+            let moved = with_library(file.text, new)?
+            assert moved.contains(new.source("databases/postgres")) && moved.contains(new.source("lib")) && !moved.contains("branch:")
+        }
+        if file.path == APP {
+            assert new_migrations(file.text, "pub const MIGRATION_1: str = 1\npub const MIGRATION_2: str = 1\npub const MIGRATION_3: str = 1\npub const MIGRATION_4: str = 1\npub const MIGRATION_5: str = 1\npub const MIGRATION_6: str = 1\npub const MIGRATION_7: str = 1\n", "youngblood.postgres")?
+                == [NewLine { marker: "migrations", text: "sql.Migration { version: 7, name: \"youngblood_7\", up: youngblood.postgres.MIGRATION_7 }," }]
+        }
+    }
+}

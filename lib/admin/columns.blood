@@ -1,0 +1,78 @@
+/// Reads a resource's columns from the database and decides how each one is shown.
+namespace youngblood.admin
+
+@derive(Eq)
+priv enum Kind { Id, Text, LongText, Number, Flag, Time, Choice { options: Vec<str> }, Reference { table: str }, Binary }
+
+priv struct Column {
+    name: str,
+    kind: Kind,
+    nullable: bool,
+    has_default: bool,
+    read_only: bool,
+    max_chars: u64,
+    max_bytes: u64,
+}
+
+/// The columns that admins may see. Anything that looks like a secret is always left out, so that a new
+/// table can't show one by accident.
+priv fn load_columns(resource: Table) -> Vec<Column> needs { sql.Db } fails { sql.Error } {
+    let raw = youngblood.db.columns(resource.table)?
+    let keys = youngblood.db.references_of(resource.table)?
+    let columns: Vec<Column> = []
+    for c in raw {
+        let input = Input.Auto
+        let max_chars: u64 = 0
+        let max_bytes: u64 = 0
+        for f in resource.fields {
+            if f.column == c.name { input = f.input.clone(); max_chars = f.max_chars; max_bytes = f.max_bytes }
+        }
+        if input == .Hidden || looks_secret(c.name) { continue }
+        let kind = match input {
+            .LongText => Kind.LongText,
+            .Choice { options } => Kind.Choice { options: options.clone() },
+            .Auto | .ReadOnly | .Hidden => guess_kind(c, keys),
+        }
+        let is_stamp = kind == .Time && c.required && c.has_default // such as created_at, which the database fills in
+        columns.push(Column {
+            name: c.name.clone(),
+            read_only: input == .ReadOnly || is_stamp || kind == .Id || kind == .Binary,
+            kind,
+            nullable: !c.required,
+            has_default: c.has_default,
+            max_chars,
+            max_bytes,
+        })
+    }
+    columns
+}
+
+priv fn looks_secret(name: str) -> bool {
+    for word in ["password", "secret", "token", "hash"] {
+        if name.contains(word) { return true }
+    }
+    false
+}
+
+priv fn guess_kind(c: youngblood.db.Column, keys: Vec<youngblood.db.Reference>) -> Kind {
+    for k in keys {
+        if k.column == c.name { return Kind.Reference { table: k.target.clone() } }
+    }
+    if c.is_key && c.kind == .Integer { return .Id }
+    if c.name.ends_with("_at") { return .Time }
+    if c.kind == .Binary { return .Binary }
+    if c.kind == .Integer { return if c.name.starts_with("is_") { .Flag } else { .Number } }
+    .Text
+}
+
+/// `created_by` as `Created by`.
+priv fn label_of(name: str) -> str {
+    let words = name.replace("_", " ")
+    if words.ends_with(" id") { return capitalize("${words[0..words.len() - 3]}") }
+    capitalize(words)
+}
+
+priv fn capitalize(text: str) -> str {
+    if text.is_empty() || !text.is_char_boundary(1) { return text.clone() }
+    "${std.text.upper(text[0..1])}${text[1..text.len()]}"
+}

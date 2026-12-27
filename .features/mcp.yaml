@@ -1,0 +1,23 @@
+feature_name: mcp
+purpose: "Letting AI assistants use an app's tools as one of its users, over HTTP or stdio."
+
+entry_points:
+  - lib/mcp/tools.blood
+  - lib/mcp/server.blood
+  - lib/mcp/http.blood
+  - lib/mcp/connect.blood
+  - lib/mcp/connect_script.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "User creates a token on /connect → client calls POST /mcp or starts `<app> mcp` → token identifies the user → App.call_tool → JSON text; an app without accounts needs no token"
+  error: "Unknown or revoked token → 401; Refusal or bad arguments → tool error with a message"
+
+related_features:
+  - app_contract (App.call_tool)
+  - accounts (access tokens)
+  - web (routes /mcp and /connect)
+
+notes: "The protocol itself is in Blood's mcp package. HTTP keeps no sessions. Tools always need a token in an app with accounts, also for a resource with visitors_can_read."

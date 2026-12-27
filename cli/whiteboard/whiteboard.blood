@@ -1,0 +1,181 @@
+/// `youngblood whiteboard`, which opens the drawing in whiteboard.html in the browser, and `youngblood whiteboard stop`.
+///
+/// The server runs in the background, so that an agent can start it and go on. It stops by itself some time after the
+/// last page is closed.
+namespace youngblood_cli.whiteboard
+
+/// Each folder has a port of its own to start from, so an open page finds its whiteboard again after a restart.
+priv const FIRST_PORT: u64 = 12_100
+priv const PORTS: u64 = 800
+priv const TRIES: u64 = 20
+
+/// What answers on a port.
+@derive(Eq)
+priv enum Found { Nothing, This, Other }
+
+pub fn show() -> u8
+    needs { youngblood_cli.Screen, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { youngblood_cli.Problem }
+{
+    let folder = std.sys.Fs.resolve(".") ?? fail problem("cannot read this folder.")
+    if !exists("app.blood") && !exists(".features") && !exists(FILE) {
+        fail problem("run this command in the folder of a Youngblood app. To create an app, run youngblood new NAME.")
+    }
+    if !exists(FILE) {
+        let parts = folder.split("/")
+        let app = parts[parts.len() - 1].clone()
+        create(new_whiteboard(youngblood_cli.label_of(app), first_boxes(app, boxes_of(read_maps()))))?
+        youngblood_cli.say_done("Created ${youngblood_cli.paint(FILE, youngblood_cli.GREEN, .Out)} from the feature maps.")
+    }
+    let port = find_or_start(folder)?
+    let url = "http://localhost:$port"
+    open_browser(url)
+    youngblood_cli.say_done("The whiteboard is at $url")
+    std.sys.Stdio.write_out("To draw without the browser, edit $FILE. The comment at the top of the file tells you how.\nTo stop the whiteboard, run youngblood whiteboard stop.\n") ?? ()
+    0
+}
+
+/// Returns the port of this folder's whiteboard.
+priv fn find_or_start(folder: str) -> u16
+    needs { youngblood_cli.Screen, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { youngblood_cli.Problem }
+{
+    let name = name_of(folder)
+    let start = std.hash.xxh64(std.bytes.of_str(folder), 0) % PORTS
+    provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }) } {
+        for i in 0..TRIES {
+            let port = (FIRST_PORT + (start + i) % PORTS).to_u16()
+            match ask(port, name) {
+                .This => return port,
+                .Other => continue,
+                .Nothing => {
+                    start_server(port)?
+                    defer youngblood_cli.clear_spinner(.Out)
+                    for i in 0..50u64 {
+                        youngblood_cli.spin(i, "Starting the whiteboard", .Out)
+                        std.sys.Clock.sleep(std.time.millis(100))
+                        if ask(port, name) == .This { return port }
+                    }
+                    fail problem("the whiteboard did not start on port $port. Run youngblood whiteboard again.")
+                }
+            }
+        }
+    }
+    fail problem("the whiteboard cannot find a free port from $FIRST_PORT to ${FIRST_PORT + PORTS - 1}. Stop the whiteboard of a different app. Then try again.")
+}
+
+/// Stops this folder's whiteboard, and returns when it has stopped. The drawing stays in the file.
+pub fn stop() -> u8
+    needs { youngblood_cli.Screen, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { youngblood_cli.Problem }
+{
+    let folder = std.sys.Fs.resolve(".") ?? fail problem("cannot read this folder.")
+    let name = name_of(folder)
+    let start = std.hash.xxh64(std.bytes.of_str(folder), 0) % PORTS
+    let found = false
+    youngblood_cli.spin(0, "Looking for the whiteboard", .Out)
+    provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }) } {
+        // It can be on a later port if another program had the first one when it started, and on any port if the folder was
+        // renamed since. Asking on a port where nothing listens takes no time.
+        for i in 0..PORTS {
+            let port = (FIRST_PORT + (start + i) % PORTS).to_u16()
+            if ask(port, name) != .This { continue }
+            found = true
+            stop_server(port, name)?
+        }
+    }
+    youngblood_cli.clear_spinner(.Out)
+    if found { youngblood_cli.say_done("Stopped the whiteboard. The drawing is in $FILE.") } else { youngblood_cli.say_current("No whiteboard runs for this folder.") }
+    0
+}
+
+priv fn stop_server(port: u16, name: str) needs { youngblood_cli.Screen, http.Client, std.sys.Clock, std.sys.Stdio } fails { youngblood_cli.Problem } {
+    let site = "http://127.0.0.1:$port"
+    defer youngblood_cli.clear_spinner(.Out)
+    let failed = problem("the whiteboard on port $port did not stop. Try again.")
+    let req = http.ClientRequest.post("$site$STOP_PATH").with_header("Origin", site) ?? fail failed
+    let answer = http.Client.execute(req) ?? fail failed
+    if answer.status != 200 { fail failed }
+    for i in 0..50u64 {
+        youngblood_cli.spin(i, "Stopping the whiteboard", .Out)
+        if ask(port, name) != .This { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail failed
+}
+
+/// With the version, so that a whiteboard from before an update of this tool isn't taken for the current one.
+priv fn name_of(folder: str) -> str { "youngblood whiteboard ${youngblood_cli.VERSION} $folder" }
+
+priv fn ask(port: u16, name: str) -> Found needs { http.Client } {
+    let req = http.ClientRequest.get("http://127.0.0.1:$port$NAME_PATH")
+    req.timeout = http.ClientTimeout { connect_ms: 1_000, headers_ms: 1_000, total_ms: 2_000, idle_ms: 1_000 }
+    try {
+        let answer = http.Client.execute(req)?
+        if (std.bytes.to_str(answer.body) ?? "") == name { .This } else { .Other }
+    } catch {
+        http.ClientError.Request { kind, .. } => if kind is .Connect { .. } { .Nothing } else { .Other },
+        http.ClientError.Response { .. } => .Other,
+    }
+}
+
+priv fn start_server(port: u16) needs { std.sys.Process } fails { youngblood_cli.Problem } {
+    let failed = problem("cannot start the whiteboard.")
+    let command = std.sys.command(std.sys.Process.self_path() ?? fail failed)
+    command.args = ["whiteboard-server", "$port"]
+    launch(command) ?? fail failed
+}
+
+/// The address is printed too, for a computer without a browser.
+priv fn open_browser(url: str) needs { std.sys.Process } {
+    let command = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+    command.args = [url.clone()]
+    launch(command) ?? ()
+}
+
+/// Starts a program that goes on when this one ends.
+priv fn launch(command: std.sys.Command) needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    })?
+    match child.detach() {
+        .Ok(_) => (),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: left, error } = move refused
+            left.abort()
+            fail error
+        }
+    }
+}
+
+/// Serves this folder's whiteboard until nobody has looked at it for a while.
+pub fn serve(port: u16) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { youngblood_cli.Problem }
+{
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        // It listens on 127.0.0.1 unless told otherwise.
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, tick_ms: .Some(TICK_MS) })?
+        defer handle.release()
+        provide { Idle.Counter, StopWhenIdle, Server(port), http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            server.run_on_signals(signals)?
+        }
+    } catch { _ => fail problem("cannot start the whiteboard on port $port.") }
+    0
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Fails rather than replace a file that has appeared since the check.
+priv fn create(text: str) needs { std.sys.Fs } fails { youngblood_cli.Problem } {
+    try {
+        let opened = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(FILE), .CreateNew, 420)? // 0644
+        let written = try std.sys.Fs.write_all(opened, std.bytes.of_str(text))
+        std.sys.Fs.close(move opened)?
+        written?
+    } catch { std.sys.IoError { .. } => fail problem("cannot create $FILE. Make sure that you have write access to this folder.") }
+}
+
+priv fn problem(message: str) -> youngblood_cli.Problem { youngblood_cli.Problem { message: message.clone() } }

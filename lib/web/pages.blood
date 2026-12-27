@@ -1,0 +1,190 @@
+/// What a resource uses to describe and answer its web pages.
+namespace youngblood.web
+
+/// A page that a resource serves. `action` picks the branch in its `show`. `{id}` in the path is what
+/// `path_id` reads.
+pub struct Page {
+    pub action: str,
+    pub method: http.Method,
+    pub path: str,
+    /// Whether its form can hold files. They are stored before `show` runs, which then reads their ids with
+    /// `file_field`.
+    pub takes_files: bool = false,
+    /// Whether visitors have to sign in even if they can read the resource, as for a page with a form.
+    pub needs_account: bool = false,
+    /// Whether it runs WebAssembly or scripts of the app's own, as a game does. They have to be files that this app serves.
+    /// All other pages keep the policy that forbids both. A page with this doesn't get the framework's script for live
+    /// updates, which would replace what the game draws in.
+    pub runs_wasm: bool = false,
+}
+
+/// What a page action answers with. The framework adds the frame around a page.
+pub enum Answer {
+    Page { status: u16, title: str, content: html.Html },
+    Redirect { path: str },
+    Other { response: http.Response },
+}
+
+/// The number in the path, as in `/books/7`.
+pub fn path_id(req: http.Request) -> i64 fails { youngblood.Refusal } {
+    let value = std.num.parse_i64(req.param(0) ?? "") ?? 0
+    if value <= 0 { fail youngblood.missing("There is nothing at this address.") }
+    value
+}
+
+/// The first value of a form field, or an empty string if it's missing. Browsers send line breaks as CRLF, and
+/// storing them as LF means that saving a form unchanged doesn't change the text.
+pub fn field(req: http.Request, name: str) -> str {
+    let form = http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "")
+    (http.Form.get_cloned(form, name) ?? "").replace("\r\n", "\n")
+}
+
+/// A whole number, or `.None` when the field is empty. `label` is how the message calls it.
+pub fn number_field(req: http.Request, name: str, label: str) -> Option<i64> fails { youngblood.Refusal } {
+    let text = field(req, name).trim()
+    if text.is_empty() { return .None }
+    .Some(std.num.parse_i64(text) ?? fail youngblood.invalid("$label must be a whole number."))
+}
+
+/// The id of the file that the person chose. If they chose none, it is the one that the record already had, unless
+/// they asked to remove that. The id can be anyone's, so check it with `youngblood.files.check` before storing it.
+pub fn file_field(req: http.Request, name: str, label: str) -> Option<i64> fails { youngblood.Refusal } {
+    let chosen = number_field(req, name, label)?
+    if chosen.is_some() || field(req, "$name.remove") == "1" { chosen } else { number_field(req, "$name.kept", label)? }
+}
+
+/// Whether the person chose yes.
+pub fn flag_field(req: http.Request, name: str) -> bool { field(req, name) == "1" }
+
+/// A date and time in UTC as Unix seconds, or `.None` when the field is empty.
+pub fn time_field(req: http.Request, name: str, label: str) -> Option<i64> fails { youngblood.Refusal } {
+    let text = field(req, name).trim()
+    if text.is_empty() { return .None }
+    .Some(parse_civil(text) ?? fail youngblood.invalid("$label must be a date and time, in a year from 1 to 9999."))
+}
+
+/// The Unix seconds of `2026-01-31T09:00`, with or without seconds.
+fn parse_civil(text: str) -> Option<i64> {
+    if !(text.len() is 16 | 19) || text.byte(4) != 45 { return .None }
+    let year = std.num.parse_i64(text[0..4]) ?? 0
+    if year < 1 { return .None }
+    let eras = (year + 200) / 400 - 5
+    let full = "${year - 400 * eras}${text[4..text.len()]}${if text.len() == 16 { ":00Z" } else { "Z" }}" // browsers leave out the seconds when they are 0
+    let at = std.time.parse_rfc3339(full) ?? { return .None }
+    .Some(at.ns / 1_000_000_000 + eras * ERA_SECONDS)
+}
+
+/// Unix seconds in the form that a `datetime-local` input takes, or an empty string for no value.
+/// Seconds are there only when they aren't 0, so that saving a form unchanged keeps them.
+pub fn time_value(seconds: Option<i64>) -> str {
+    match seconds { .Some(at) => civil(at, if at % 60 == 0 { "%Y-%m-%dT%H:%M" } else { "%Y-%m-%dT%H:%M:%S" }), .None => "" }
+}
+
+/// Times are in UTC, because a page without scripts can't know the reader's time zone.
+pub fn format_when(seconds: i64) -> str { civil(seconds, "%Y-%m-%d %H:%M UTC") }
+
+/// The calendar repeats every 400 years. A timestamp only holds the years from 1677 to 2262, so other years are read and
+/// written as the same date between 1800 and 2200.
+priv const ERA_SECONDS: i64 = 12_622_780_800
+/// The start of 1800.
+priv const NEAR_START: i64 = -5_364_662_400
+/// The first and last second that a browser's input can hold, in the years 1 and 9999.
+priv const FIRST_SECOND: i64 = -62_135_596_800
+priv const LAST_SECOND: i64 = 253_402_300_799
+
+/// `format` starts with the year. A time in no year from 1 to 9999 is shown as the plain number.
+fn civil(seconds: i64, format: str) -> str {
+    if seconds < FIRST_SECOND || seconds > LAST_SECOND { return "$seconds" }
+    let eras = (seconds - NEAR_START + 5 * ERA_SECONDS) / ERA_SECONDS - 5
+    let near = std.time.at_offset(std.time.Timestamp { ns: (seconds - eras * ERA_SECONDS) * 1_000_000_000 }, 0)
+    let text = std.time.format_civil(near, format)
+    let year = (std.num.parse_i64(text[0..4]) ?? 0) + 400 * eras
+    let zeros = "0".repeat(4 - "$year".len())
+    "$zeros$year${text[4..text.len()]}"
+}
+
+pub fn number_value(value: Option<i64>) -> str { match value { .Some(n) => "$n", .None => "" } }
+
+/// A message above a form, or nothing when `message` is empty.
+pub fn notice(message: str) -> html.Html {
+    if message.is_empty() { return html"" }
+    html"""
+        <p class="notice" role="alert">$message</p>
+        """
+}
+
+/// A choice between `options`, which are pairs of a value and its label. Built by hand because an `html`
+/// template leaves out markup inside `<select>`.
+pub fn select(name: str, options: Vec<(str, str)>, current: str, is_required: bool) -> html.Html {
+    let b = html.Buffer.new()
+    b.element_with("select", { mut t =>
+        t.attr("name", name)
+        t.flag("required", is_required)
+    }, { mut b =>
+        for o in options {
+            b.element_with("option", { mut t =>
+                t.attr("value", o.0)
+                t.flag("selected", o.0 == current)
+            }, { mut b => b.text(o.1) })
+        }
+    })
+    b.finish()
+}
+
+/// The label of an option, or an empty string if there is none with that value.
+pub fn label_of(options: Vec<(str, str)>, value: str) -> str {
+    for o in options { if o.0 == value && !value.is_empty() { return o.1.clone() } }
+    ""
+}
+
+/// The options for a flag.
+pub fn yes_or_no() -> Vec<(str, str)> { [("0", "No"), ("1", "Yes")] }
+
+/// An input for a date and time in UTC. It asks for seconds only when the value has them.
+pub fn time_input(name: str, value: Option<i64>, is_required: bool) -> html.Html {
+    let text = time_value(value)
+    // Without this, browsers refuse a time whose seconds differ from the ones they were given.
+    let step = html.attr_if("step", "1", text.len() > 16)
+    let required = html.flag("required", is_required)
+    html"<input type=\"datetime-local\" name=\"$name\" value=\"$text\" min=\"0001-01-01T00:00\" max=\"9999-12-31T23:59:59\" $step $required>"
+}
+
+/// An input for several lines.
+pub fn long_text(name: str, value: str, max_chars: u64, is_required: bool) -> html.Html {
+    let required = html.flag("required", is_required)
+    // Browsers drop one newline right after the tag, so this one protects the text's own.
+    html"<textarea name=\"$name\" rows=\"6\" maxlength=\"$max_chars\" $required>\n$value</textarea>"
+}
+
+/// An input for a file, with its label. Browsers can't show what a file input held before, so the current file is
+/// a link, and its id is sent along. The form needs `enctype="multipart/form-data"`.
+pub fn file_input(label: str, name: str, current: Option<i64>, is_required: bool) -> html.Html {
+    let required = html.flag("required", is_required && current.is_none())
+    let kept = match current {
+        .Some(id) => html"""
+            <input type="hidden" name="$name.kept" value="$id"><p class="muted">${file_link("Open the current file", current)}. Choosing another replaces it.</p>
+            """,
+        .None => html"",
+    }
+    let remove = if is_required || current.is_none() { html"" } else {
+        html"""
+            <label class="sure"><input type="checkbox" name="$name.remove" value="1"><span>Remove the current file</span></label>
+            """
+    }
+    html"""
+        <div class="file"><label>$label<input type="file" name="$name" $required></label>$kept$remove</div>
+        """
+}
+
+/// A link to a file, or nothing if there is none.
+pub fn file_link(text: str, file: Option<i64>) -> html.Html {
+    let .Some(id) = file else { return html"" }
+    html"""
+        <a href="$FILES_PATH/$id">$text</a>
+        """
+}
+
+/// Where people open their own files, and those that everyone can open.
+pub const FILES_PATH: str = "/files"
+
+pub fn redirect(path: str) -> http.Response { http.Response.empty(303).with_header("Location", path) }

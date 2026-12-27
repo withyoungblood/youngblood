@@ -1,0 +1,128 @@
+/// The part of `youngblood doctor` about the programs on this computer.
+namespace youngblood_cli
+
+/// The oldest Clang that Blood works with. Apple numbers its own, and its 15 is based on 16. install.sh has the same numbers.
+priv const OLDEST_CLANG: u64 = 16
+priv const OLDEST_APPLE_CLANG: u64 = 15
+priv const OLDEST_JAVA: u64 = 17
+
+priv fn check_tools() -> Vec<Finding> needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let on_mac = is_mac()
+    let package = if is_app_folder() { std.sys.Fs.read_text("package.blood") ?? "" } else { "" }
+    let found: Vec<Finding> = [
+        blood_finding(quick_answer("blood", ["--version"]), quoted_after(package, "toolchain:") ?? BLOOD_VERSION.clone()),
+        clang_finding(quick_answer("clang", ["--version"]), on_mac),
+        match quick_answer("git", ["--version"]) {
+            .Some(version) => good(capitalize(version)),
+            .None => bad(true, "Git is not installed.", if on_mac { "xcode-select --install" } else { "sudo apt install git" }),
+        },
+    ]
+    // New apps have the code for every phone, so that says nothing. Someone who has built it for one wants it to work.
+    found.push(check_xcode(on_mac, is_there("$APPS/ios/build")))
+    for f in check_android(on_mac, is_there("$APPS/android/app/build")) { found.push(f.clone()) }
+    // An example address is still in the settings until the first deploy.
+    let config = std.sys.Fs.read_text(DEPLOY_FILE) ?? ""
+    let is_deployed = is_app_folder() && !config.is_empty() && !needs_address(config, quoted_after(package, "name:") ?? "")
+    for f in deploy_programs(is_deployed) { found.push(f.clone()) }
+    found
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// `answer` is what `blood --version` prints, such as `blood 0.0.23 (#304e45c1)`.
+pub fn blood_finding(answer: Option<str>, wanted: str) -> Finding {
+    let fix = "curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v$wanted/tools/install/install.sh | sh -s -- --version $wanted\nexport PATH=\"$$HOME/.blood/bin:$$PATH\""
+    let .Some(text) = answer else { return bad(true, "Blood is not installed, or not on your PATH.", fix) }
+    let words = text.split(" ")
+    let version = words.get_cloned(1) ?? ""
+    if release_of(version).is_none() { return bad(true, "Cannot read the version of Blood.", fix) }
+    if is_older(version, wanted) { return bad(true, "Blood $version is too old. This needs $wanted.", fix) }
+    good("Blood $version")
+}
+
+/// `answer` is what `clang --version` prints. On a Mac without the Command Line Tools, that is nothing.
+pub fn clang_finding(answer: Option<str>, on_mac: bool) -> Finding {
+    let fix = if on_mac { "xcode-select --install" } else { "sudo apt install clang" }
+    let .Some(text) = answer else { return bad(true, "Clang is not installed. Blood needs it.", fix) }
+    let version = number_after(text, "clang version ")
+    let oldest = if text.contains("Apple") { OLDEST_APPLE_CLANG } else { OLDEST_CLANG }
+    if version is .Some(n) && n < oldest { return bad(true, "Clang $n is too old. Blood needs $oldest or later.", fix) }
+    good(match version { .Some(n) => "Clang $n", .None => "Clang" })
+}
+
+/// The whole number that follows `label`.
+priv fn number_after(text: str, label: str) -> Option<u64> {
+    let at = text.find(label) ?? return .None
+    let end = at + label.len()
+    let start = end
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    try std.num.parse_u64("${text[start..end]}")
+}
+
+priv fn check_xcode(on_mac: bool, is_needed: bool) -> Finding needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !on_mac { return bad(false, "The iPhone app needs a Mac with Xcode.", "") }
+    if quick_answer("xcodebuild", ["-version"]) is .Some(text) { return good("${text.split("\n")[0]}, for the iPhone app") }
+    if is_there("/Applications/Xcode.app") {
+        return bad(is_needed, "Xcode is installed, but not ready. The iPhone app needs it.", "sudo xcode-select --switch /Applications/Xcode.app\nsudo xcodebuild -license accept")
+    }
+    bad(is_needed, "Xcode is not installed. The iPhone app needs it.", "open https://apps.apple.com/app/xcode/id497799835")
+}
+
+priv fn check_android(on_mac: bool, is_needed: bool) -> Vec<Finding> needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let found: Vec<Finding> = [java_finding(quick_answer("java", ["--version"]), on_mac, is_needed)]
+    let set = std.sys.Env.var("ANDROID_HOME") ?? ""
+    if set.is_empty() || !is_there(set) {
+        let usual = "${std.sys.Env.var("HOME") ?? ""}/${if on_mac { "Library/Android/sdk" } else { "Android/Sdk" }}"
+        let what = if set.is_empty() { "ANDROID_HOME is not set." } else { "ANDROID_HOME is a folder that does not exist." }
+        found.push(if is_there(usual) { bad(is_needed, "$what The Android app needs it.", "export ANDROID_HOME=\"$usual\"") } else {
+            bad(is_needed, "The Android SDK is not installed. The Android app needs it.", "${if on_mac { "open" } else { "xdg-open" }} https://developer.android.com/studio")
+        })
+        return found
+    }
+    found.push(good("Android SDK, for the Android app"))
+    let version = ndk_version(std.sys.Fs.read_text("$APPS/android/app/build.gradle.kts") ?? "")
+    found.push(if is_there("$set/ndk/$version") { good("Android NDK $version, for the Android app") } else {
+        bad(is_needed, "The Android NDK $version is not installed. The Android app needs it.", "\"$$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager\" \"ndk;$version\"")
+    })
+    found
+}
+
+/// The version that the app's build asks for. Outside an app, it is the one that new apps get.
+pub fn ndk_version(gradle: str) -> str {
+    let label = "ndkVersion ="
+    if quoted_after(gradle, label) is .Some(version) { return version }
+    for file in youngblood_cli.android.files("app", BLOOD_VERSION, "") {
+        if quoted_after(file.text, label) is .Some(version) { return version }
+    }
+    ""
+}
+
+pub fn java_finding(answer: Option<str>, on_mac: bool, is_needed: bool) -> Finding {
+    let fix = if on_mac { "brew install --cask temurin@21" } else { "sudo apt install openjdk-21-jdk" }
+    let .Some(text) = answer else { return bad(is_needed, "Java $OLDEST_JAVA or later is not installed. The Android app needs it.", fix) }
+    // `openjdk 21.0.2 2024-01-16`, or `java 21.0.2` from Oracle.
+    let version = number_after(text, "openjdk ") ?? number_after(text, "java ") ?? 0
+    if version > 0 && version < OLDEST_JAVA { return bad(is_needed, "Java $version is too old. The Android app needs $OLDEST_JAVA or later.", fix) }
+    good("Java${if version > 0 { " $version" } else { "" }}, for the Android app")
+}
+
+/// What `youngblood deploy` needs on this computer. That command stops at the first one that doesn't work.
+priv fn deploy_programs(is_needed: bool) -> Vec<Finding> needs { Screen, std.sys.Process, std.sys.Stdio } {
+    let on_mac = is_mac()
+    let start = if on_mac { "open -a Docker" } else { "sudo systemctl start docker" }
+    let get = if on_mac { "open" } else { "xdg-open" }
+    let docker = if quick_answer("docker", ["--version"]).is_none() {
+        bad(is_needed, "Docker is not installed. youngblood deploy needs it.", "$get https://docs.docker.com/get-started/get-docker/")
+    } else if quick_answer("docker", ["info"]).is_none() {
+        bad(is_needed, "Docker does not answer. youngblood deploy needs it.", start)
+    } else if quick_answer("docker", ["buildx", "version"]).is_none() {
+        bad(is_needed, "Docker has no buildx. youngblood deploy needs it.", "$get https://docs.docker.com/build/install-buildx/")
+    } else { good("Docker, for youngblood deploy") }
+    [docker, kamal_finding(quick_answer("kamal", ["version"]), on_mac, is_needed)]
+}
+
+pub fn kamal_finding(answer: Option<str>, on_mac: bool, is_needed: bool) -> Finding {
+    let .Some(version) = answer else { return bad(is_needed, "Kamal is not installed. youngblood deploy needs it, and it needs Ruby 3.2 or later.", how_to_install_kamal(on_mac)) }
+    if is_older(version, OLDEST_KAMAL) { return bad(is_needed, "Kamal $version is too old. youngblood deploy needs $OLDEST_KAMAL or later.", how_to_install_kamal(on_mac)) }
+    good("Kamal $version, for youngblood deploy")
+}

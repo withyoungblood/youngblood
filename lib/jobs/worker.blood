@@ -1,0 +1,28 @@
+/// The thread that runs the queue while the app serves requests.
+namespace youngblood.jobs
+
+priv const CHECK_EVERY_NS: u64 = 1_000_000_000
+/// After a problem with the database, so that the log doesn't fill up with the same line.
+priv const PAUSE_NS: u64 = 15_000_000_000
+
+/// Runs jobs until `stop` is set. A job that is running then is finished first.
+pub fn work_until(stop: std.sync.WaitFlag) needs { youngblood.App, youngblood.mail.Mailer, sql.Db, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    while !stop.is_set() && !std.tasks.scope_cancelled() {
+        let pause = try {
+            work_through(stop)?
+            CHECK_EVERY_NS
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: background jobs: $e")
+                PAUSE_NS
+            }
+        }
+        let _ = stop.wait_cancel(.Some(pause))
+    }
+}
+
+priv fn work_through(stop: std.sync.WaitFlag) needs { youngblood.App, youngblood.mail.Mailer, sql.Db, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let jobs = all_jobs()
+    queue_scheduled(jobs)?
+    while !stop.is_set() && run_next(jobs)? {}
+}

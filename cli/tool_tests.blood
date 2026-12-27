@@ -1,0 +1,44 @@
+/// Replacing the installed command is tested by `bin/test-update`.
+namespace youngblood_cli
+
+priv const COMMIT: str = "a78b8f6d929e12192d23219d310ae74aa60a6db0"
+
+test "a program in bin can be the installed one" {
+    assert install_folder("/home/ann/.youngblood/bin/youngblood") == .Some("/home/ann/.youngblood")
+    for path in ["", "/bin/youngblood", "/tmp/work/youngblood", "/home/ann/bin/youngblood2", "/home/ann/.youngblood/bin/youngblood (deleted)"] {
+        assert install_folder(path) == .None
+    }
+}
+
+test "a tool from main is replaced unless it was built from the newest commit" {
+    let main = Library.parse("https://example.com/y.git#main")?
+    assert !is_newer(main, COMMIT, COMMIT)
+    for installed in ["changed", "unknown", "release", COMMIT.replace("a", "b")] { assert is_newer(main, installed, COMMIT) }
+}
+
+test "a released tool is replaced only by a newer release" {
+    let release = Library.parse("https://example.com/y.git#v0.2.0")?
+    assert is_newer(release, "release", "v0.10.0")
+    for newest in ["v0.2.0", "v0.1.9", "nightly"] { assert !is_newer(release, "release", newest) }
+}
+
+test "only a commit counts as an answer from Git" {
+    assert commit_in("$COMMIT\trefs/heads/main") == .Some(COMMIT)
+    for answer in ["", "main", "fatal: could not read Username for 'https://github.com', and so on", COMMIT.replace("a", "A")] {
+        assert commit_in(answer) == .None
+    }
+}
+
+test "the person can read what the tool was built from" {
+    assert origin_of(COMMIT) == "a78b8f6"
+    assert origin_of("changed").contains("clone with changes")
+    assert origin_of("unknown") == "an unknown commit"
+}
+
+test "the newest release is in the address that GitHub leads to" {
+    let releases = "https://github.com/youngbloodkit/youngblood/releases"
+    assert release_in("$releases/tag/v0.10.0") == .Some("v0.10.0")
+    for address in ["", releases, "$releases/latest", "$releases/tag/", "$releases/tag/nightly", "$releases/tag/0.10.0", "https://github.com/login"] {
+        assert release_in(address) == .None
+    }
+}

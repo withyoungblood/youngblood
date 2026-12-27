@@ -1,0 +1,250 @@
+/// Settings from environment variables, whose names start with the app's own: `BOOKSHELF_PORT` for `bookshelf`. Which database
+/// the app uses is normally in `config/database.yml`.
+namespace youngblood
+
+priv const DEFAULT_PORT: u64 = 12_080 // a blood pressure of 120/80
+priv const DEFAULT_SMTP_PORT: u64 = 587
+priv const OWNER_ONLY: u32 = 384 // 0600
+
+/// The kind of database that an app was made for.
+@derive(Copy, Eq, Show)
+pub enum Database { Sqlite, Postgres, Mysql }
+
+pub struct Settings {
+    pub id: str,
+    /// The file of a SQLite database, or the address of another one. An address can have a password in it, so use
+    /// `database_name()` in anything that people see.
+    pub database: str,
+    /// The folder that uploaded files are kept in.
+    pub files: str,
+    pub port: u16,
+    /// The IPv4 address to listen on, as a number.
+    pub bind: u32 = http.LOOPBACK,
+    pub site: youngblood.web.Site,
+    pub mail: youngblood.mail.MailSettings,
+    pub command: Command,
+    /// The folder with the app's own static files. It does not have to exist.
+    pub public: str = "public",
+}
+
+/// The database's file, or its address without the password and options.
+pub fn Settings.database_name(s: Settings) -> str { without_password(s.database) }
+
+priv fn without_password(address: str) -> str {
+    if !address.contains("://") { return address.clone() }
+    let parts = std.url.parse_view(address) catch { _ => return "at an address that is not valid" }
+    let port = match parts.port { .Some(p) => ":$p", .None => "" }
+    "${parts.scheme}://${parts.host}$port${parts.path}"
+}
+
+/// What the app was started to do.
+pub enum Command {
+    Serve,
+    CreateAdmin { email: str },
+    /// Answers one MCP client over stdin and stdout, as the user that the token belongs to.
+    Mcp { token: str },
+    /// Shows and changes records, for whoever controls the database file.
+    Console { options: youngblood.console.Options },
+}
+
+/// A setting that the person has to correct.
+@derive(Eq, Show)
+pub struct BadSettings { pub message: str }
+
+/// Reads the settings, and creates the database file if there is none. Only its owner can read it.
+///
+/// - `_ENV` is the section of `config/database.yml` that names the database, normally `development`.
+/// - `_DB` names the database file, instead of `config/database.yml`.
+/// - `_FILES` names the folder for uploaded files, which is normally next to the database.
+/// - `_PUBLIC` names the folder with the app's own static files, normally `public` in the folder that the app starts in.
+/// - `_PORT` sets the port. Only this computer can connect to it, unless `_BIND` says otherwise.
+/// - `_BIND` is the address to listen on, normally `127.0.0.1`. In a container it is `0.0.0.0`, so that the proxy outside it can connect.
+/// - `_URL` is the address that browsers use when an HTTPS proxy is in front, such as `https://books.example`.
+/// - `_SIGN_UP=closed` stops visitors from creating accounts.
+/// - `_ACCESS=everyone` lets an app without accounts have a `_URL`.
+/// - `_API_ORIGINS` lists other websites whose pages may use the JSON API, such as `https://game.example,http://localhost:5173`.
+/// - `_SMTP_PORT` is the port of a mail server on this computer. Without it, mail is written to the folder `mail`.
+/// - `_SMTP_HOST` is a mail server on another computer, such as a provider's. `_SMTP_PORT` is then 587 unless it is set.
+///   The connection is always encrypted: from the start on port 465, and with STARTTLS on every other port.
+/// - `_SMTP_USER` and `_SMTP_PASSWORD` sign in at `_SMTP_HOST`.
+/// - `_MAIL_FROM` is the address that mail comes from.
+/// - `_TOKEN` is the access token that the `mcp` command acts with.
+pub fn prepare(id: str) -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSettings } { prepare_for(id, .Sqlite)? }
+
+/// The same, for an app with another database. `_DB` is then an address such as `postgres://user:password@localhost:5432/bookshelf`.
+/// Without it, `DATABASE_URL` counts, which many hosts set, and then `config/database.yml`. An app without that file looks for a
+/// database with its own name on this computer.
+pub fn prepare_for(id: str, kind: Database) -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSettings } {
+    let prefix = std.text.upper(id)
+    let database = find_database(id, kind)?.address
+    let command = match std.sys.Env.arg(0) {
+        .None => Command.Serve,
+        .Some(word) if word == "mcp" => Command.Mcp { token: std.sys.Env.var("${prefix}_TOKEN") ?? "" },
+        .Some(word) if word == "create-admin" => {
+            let .Some(email) = std.sys.Env.arg(1) else { fail BadSettings { message: "give the email address of the admin: create-admin you@example.com" } }
+            Command.CreateAdmin { email }
+        }
+        .Some(word) if word == "console" => Command.Console { options: console_options()? },
+        .Some(word) => fail BadSettings { message: "unknown command $word. Use mcp, console or create-admin EMAIL. To start the web app, use no command." },
+    }
+    let port = std.num.parse_u64(std.sys.Env.var("${prefix}_PORT") ?? "$DEFAULT_PORT") ?? 0
+    if port == 0 || port > 65_535 { fail BadSettings { message: "${prefix}_PORT must be a number from 1 to 65535." } }
+    let .Some(site) = youngblood.web.Site.from_setting(std.sys.Env.var("${prefix}_URL") ?? "", port) else {
+        fail BadSettings { message: "${prefix}_URL must be an address such as https://$id.example, without a path, capital letters or :443." }
+    }
+    let bind = parse_ipv4(std.sys.Env.var("${prefix}_BIND") ?? "127.0.0.1") ?? fail BadSettings { message: "${prefix}_BIND is not an IPv4 address. Use 127.0.0.1, or 0.0.0.0 in a container." }
+    // Without a proxy, passwords would go over the network unprotected. The commands don't listen.
+    if command is .Serve && bind >> 24 != 127 && !site.behind_proxy {
+        fail BadSettings { message: "${prefix}_BIND lets other computers connect, but ${prefix}_URL is not set. Set ${prefix}_URL to the https address of the app." }
+    }
+    match std.sys.Env.var("${prefix}_SIGN_UP") ?? "open" {
+        "open" => (),
+        "closed" => { site.open_sign_up = false }
+        _ => fail BadSettings { message: "${prefix}_SIGN_UP must be open or closed." },
+    }
+    match std.sys.Env.var("${prefix}_ACCESS") ?? "accounts" {
+        "accounts" => (),
+        "everyone" => { site.open_to_everyone = true }
+        _ => fail BadSettings { message: "${prefix}_ACCESS must be accounts or everyone." },
+    }
+    site.api_origins = youngblood.web.api_origins_from(std.sys.Env.var("${prefix}_API_ORIGINS") ?? "") ?? fail BadSettings {
+        message: "${prefix}_API_ORIGINS must list addresses such as https://game.example,http://localhost:5173, without paths, capital letters or default ports. Only localhost and 127.0.0.1 can use http.",
+    }
+    let mail = mail_settings(prefix)?
+    let public = std.sys.Env.var("${prefix}_PUBLIC") ?? "public"
+    if kind != .Sqlite {
+        let files = std.sys.Env.var("${prefix}_FILES") ?? "$id-files"
+        return Settings { id: id.clone(), database, files, port: port.to_u16(), bind, site, mail, command, public }
+    }
+    try {
+        // A token comes from the web app, so its database has to exist. Creating one would hide a mistyped path.
+        if command is .Mcp { .. } && !std.sys.Fs.exists(database)? {
+            fail BadSettings { message: "there is no database at $database. Set ${prefix}_DB to the file that the web app uses." }
+        }
+        if command is .Console { .. } && !std.sys.Fs.exists(database)? {
+            fail BadSettings { message: "there is no database at $database. Start the app to create it, or set ${prefix}_DB to the correct file." }
+        }
+        create_private(database)?
+        create_private("$database-wal")? // recent changes live here until they are copied into the database
+    } catch {
+        std.sys.IoError { .. } => fail BadSettings { message: "cannot create the database $database. Check that you can write in its folder." },
+        BadSettings { message } => fail BadSettings { message },
+    }
+    let files = std.sys.Env.var("${prefix}_FILES") ?? "$database-files"
+    Settings { id: id.clone(), database, files, port: port.to_u16(), bind, site, mail, command, public }
+}
+
+/// `127.0.0.1` as a number, or `.None` if it isn't an address.
+priv fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let made: u32 = 0
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return .None
+        if n > 255 { return .None }
+        made = made * 256 + n.to_u32()
+    }
+    .Some(made)
+}
+
+/// Which database an app uses, and which setting says so.
+pub struct FoundDatabase {
+    /// The file or address, as in `Settings.database`. It can have a password in it.
+    pub address: str,
+    /// Such as `BOOKSHELF_DB`, or `development in config/database.yml`. Empty if there is no setting.
+    pub setting: str,
+}
+
+/// The database that `prepare_for` gives an app. This only reads the settings, and creates nothing.
+pub fn find_database(id: str, kind: Database) -> FoundDatabase needs { std.sys.Env, std.sys.Fs } fails { BadSettings } {
+    let prefix = std.text.upper(id)
+    let names: Vec<str> = if kind == .Sqlite { ["${prefix}_DB"] } else { ["${prefix}_DB", "DATABASE_URL"] }
+    for name in names {
+        let .Some(address) = std.sys.Env.var(name) else { continue }
+        // Never repeats the address, because it can have a password in it.
+        if !is_address_for(address, kind) { fail BadSettings { message: "$name must be ${example_address(kind)}." } }
+        return FoundDatabase { address, setting: name.clone() }
+    }
+    let environment = std.sys.Env.var("${prefix}_ENV")
+    let section = environment ?? "development"
+    if database_in_file(section, kind)? is .Some(address) { return FoundDatabase { address, setting: "$section in $DATABASE_FILE" } }
+    // Its own database would be the wrong one, and nobody would notice.
+    if environment is .Some(name) { fail BadSettings { message: "${prefix}_ENV is $name, but this folder has no $DATABASE_FILE. Start the app in its own folder." } }
+    let address = match kind {
+        .Sqlite => "$id.db",
+        .Postgres => "postgres://${default_user(kind)}@localhost:5432/$id",
+        .Mysql => "mysql://${default_user(kind)}@127.0.0.1:3306/$id",
+    }
+    FoundDatabase { address, setting: "" }
+}
+
+priv fn default_user(kind: Database) -> str needs { std.sys.Env } { if kind == .Mysql { "root" } else { std.sys.Env.var("USER") ?? "postgres" } }
+
+priv fn is_address_for(database: str, kind: Database) -> bool {
+    match kind {
+        .Sqlite => !database.contains("://"),
+        .Postgres => database.starts_with("postgres://") || database.starts_with("postgresql://"),
+        .Mysql => database.starts_with("mysql://"),
+    }
+}
+
+priv fn example_address(kind: Database) -> str {
+    match kind {
+        .Sqlite => "a file, because this app uses SQLite",
+        .Postgres => "an address like postgres://user:password@localhost:5432/name",
+        .Mysql => "an address like mysql://user:password@localhost:3306/name",
+    }
+}
+
+/// Reads the words after `console`. What it runs never starts with a dash.
+priv fn console_options() -> youngblood.console.Options needs { std.sys.Env } fails { BadSettings } {
+    let options = youngblood.console.Options {}
+    let at: u64 = 1
+    while std.sys.Env.arg(at) is .Some(word) {
+        at += 1
+        match word {
+            "--sandbox" => { options.sandbox = true }
+            "--json" => { options.as_json = true }
+            _ if word.starts_with("-") => fail BadSettings { message: "console has no option $word." },
+            _ if options.expression.is_some() => fail BadSettings { message: "put quotes around the text that the console runs." },
+            _ => { options.expression = .Some(word) }
+        }
+    }
+    options
+}
+
+priv fn mail_settings(prefix: str) -> youngblood.mail.MailSettings needs { std.sys.Env } fails { BadSettings } {
+    let from = std.sys.Env.var("${prefix}_MAIL_FROM") ?? ""
+    if !from.is_empty() && !youngblood.mail.is_address(from) {
+        fail BadSettings { message: "${prefix}_MAIL_FROM must be only an email address, such as app@example.com." }
+    }
+    let host = std.sys.Env.var("${prefix}_SMTP_HOST") ?? ""
+    let port_setting = std.sys.Env.var("${prefix}_SMTP_PORT")
+    let .Some(text) = (if host.is_empty() { port_setting } else { Option<str>.Some(port_setting ?? "$DEFAULT_SMTP_PORT") }) else {
+        return youngblood.mail.MailSettings { from: if from.is_empty() { "app@localhost" } else { from }, route: .Folder { path: "mail" } }
+    }
+    let port = std.num.parse_u64(text) ?? 0
+    if port == 0 || port > 65_535 { fail BadSettings { message: "${prefix}_SMTP_PORT must be a number from 1 to 65535." } }
+    if from.is_empty() { fail BadSettings { message: "set ${prefix}_MAIL_FROM to the email address that sends the mail." } }
+    if host.is_empty() { return youngblood.mail.MailSettings { from, route: .LocalServer { port: port.to_u16() } } }
+    if (try tls.ServerName.parse(host)) is .Err(_) {
+        fail BadSettings { message: "${prefix}_SMTP_HOST must be only a host name, such as smtp.example.com." }
+    }
+    let user = std.sys.Env.var("${prefix}_SMTP_USER") ?? ""
+    let password = std.sys.Env.var("${prefix}_SMTP_PASSWORD") ?? ""
+    if user.is_empty() != password.is_empty() {
+        let missing = if user.is_empty() { "USER" } else { "PASSWORD" }
+        fail BadSettings { message: "${prefix}_SMTP_$missing is missing. Set ${prefix}_SMTP_USER and ${prefix}_SMTP_PASSWORD, or none of them." }
+    }
+    let account = if user.is_empty() { Option<youngblood.mail.Account>.None } else {
+        Option.Some(youngblood.mail.Account { user, password: youngblood.mail.Password.of(password) })
+    }
+    youngblood.mail.MailSettings { from, route: .Provider { host, port: port.to_u16(), account } }
+}
+
+/// Creates a file that only its owner can read. An existing file keeps its permissions.
+priv fn create_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, OWNER_ONLY)?
+    std.sys.Fs.close(move file)?
+}

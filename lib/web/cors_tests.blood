@@ -1,0 +1,120 @@
+/// The JSON API as pages of other websites reach it.
+namespace youngblood.web
+
+priv const GAME: str = "https://game.example"
+priv const NOTES: str = "/api/v1/notes"
+priv const ADA: str = "{\"email\":\"ada@example.com\",\"password\":\"correct horse battery\"}"
+
+priv fn sent_from(origin: str, method: http.Method, path: str) -> http.TestReq { http.TestReq.new(method, path).header("Origin", origin) }
+
+priv fn preflight(origin: str, path: str) -> http.TestReq { sent_from(origin, .Options, path).header("Access-Control-Request-Method", "POST") }
+
+test "a listed website is an address as browsers write it" {
+    assert api_origins_from(" ") == .Some([])
+    assert api_origins_from("https://game.example , http://localhost:5173,http://127.0.0.1,https://a.example:8443").is_some()
+    for bad in [
+        "*", "null", "game.example", "https://", "https://game.example/", "https://game.example/play", "https://Game.example", "https://*.example",
+        "https://game.example:443", "http://localhost:80", "https://game.example:0443", "https://game.example:web", "https://game.example:1:2", "http://game.example",
+        "http://localhost.evil.example", "ftp://localhost", "https://game.example,", "https://game.example,*",
+    ] {
+        assert api_origins_from(bad).is_none()
+    }
+}
+
+test "a listed website uses the API with a token, and no other website can" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}),
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp, youngblood.live.Streams.Memory(0),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false, api_origins: [GAME.clone()] }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()),
+            http.Exchange.FromAppGated, WithStreams(site.clone(), plan.clone()),
+        } {
+            let server = http.TestServer.new()?
+            let session = youngblood.accounts.Auth.sign_up("ada@example.com", "Ada", "correct horse battery")?.value
+            let token = ("Authorization", "Bearer $session")
+            let cookie = ("Cookie", "notes_session=$session")
+
+            let asked = server.call(preflight(GAME, NOTES))
+            assert asked.status == 204
+            assert asked.header("access-control-allow-origin") == .Some(GAME.clone())
+            assert (asked.header("access-control-allow-methods") ?? "").contains("POST")
+            assert asked.header("access-control-allow-headers") == .Some("Authorization, Content-Type")
+            assert asked.header("access-control-max-age") == .Some("600")
+            assert server.call(preflight(GAME, "/api/v1/nothing")).status == 404
+            for other in [preflight("https://evil.example", NOTES), preflight(GAME, "/notes"), preflight(GAME, "/mcp")] {
+                let answer = server.call(other)
+                assert answer.status == 405
+                assert answer.header("access-control-allow-origin").is_none()
+            }
+
+            let entered = server.call(sent_from(GAME, .Post, "/api/v1/sessions").header("Content-Type", "application/json").body_text(ADA))
+            assert entered.status == 201
+            assert entered.header("access-control-allow-origin") == .Some(GAME.clone())
+            assert entered.header("access-control-allow-credentials").is_none() && entered.header("set-cookie").is_none()
+
+            // Errors, those from the gate and streams can be read too. A cookie alone changes nothing.
+            let large = std.text.repeat("x", 100_000)
+            let new_note = "{\"title\":\"Engine\"}"
+            let cases: Vec<(http.TestReq, u16)> = [
+                (sent_from(GAME, .Get, NOTES), 401),
+                (sent_from(GAME, .Get, "/api/v1/nothing"), 404),
+                (sent_from(GAME, .Post, NOTES).body_text(large), 401),
+                (sent_from(GAME, .Post, NOTES).header(cookie.0, cookie.1).body_text(new_note), 403),
+                (sent_from(GAME, .Post, NOTES).header(token.0, token.1).body_text("{}"), 422),
+                (sent_from(GAME, .Post, NOTES).header(token.0, token.1).header("Content-Type", "application/json").body_text(new_note), 201),
+                (sent_from(GAME, .Get, "/api/v1/changes"), 401),
+                (sent_from(GAME, .Get, "/api/v1/changes").header(token.0, token.1), 200),
+            ]
+            for (request, status) in cases {
+                let answer = server.call(request)
+                assert answer.status == status
+                assert answer.header("access-control-allow-origin") == .Some(GAME.clone())
+                assert (answer.header("access-control-expose-headers") ?? "").contains("Retry-After")
+                assert answer.header("vary") == .Some("Origin")
+            }
+            assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 1
+
+            let foreign = server.call(sent_from("https://evil.example", .Post, "/api/v1/sessions").body_text(ADA))
+            assert foreign.status == 403
+            assert foreign.header("access-control-allow-origin").is_none() && foreign.header("vary") == .Some("Origin")
+            // Forms and assistants keep their own checks.
+            assert server.call(sent_from(GAME, .Post, "/notes").header(cookie.0, cookie.1).body_text("title=Bad")).status == 403
+            assert server.call(sent_from(GAME, .Post, "/mcp").header(token.0, token.1).body_text("{}")).status == 403
+            assert server.call(sent_from(GAME, .Get, "/sign-in")).header("access-control-allow-origin").is_none()
+        }
+    }
+}
+
+test "without listed websites, the API answers as if there were none" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}),
+        sql.sqlite.MemoryWith(migrations: open_migrations()), OpenNotes(false), youngblood.live.Streams.Memory(0),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()),
+            http.Exchange.FromAppGated, WithStreams(site.clone(), plan.clone()),
+        } {
+            let server = http.TestServer.new()?
+            let cases: Vec<(http.TestReq, u16)> = [
+                (preflight(GAME, NOTES), 405), (sent_from(GAME, .Get, NOTES), 200),
+                (sent_from(GAME, .Post, NOTES).body_text("{\"title\":\"Bad\"}"), 403), (sent_from(GAME, .Get, "/api/v1/changes"), 200),
+            ]
+            for (request, status) in cases {
+                let answer = server.call((move request).host("localhost"))
+                assert answer.status == status
+                assert answer.header("access-control-allow-origin").is_none() && answer.header("vary").is_none()
+            }
+        }
+    }
+}

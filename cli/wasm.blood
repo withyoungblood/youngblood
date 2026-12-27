@@ -1,0 +1,31 @@
+/// What `youngblood new --wasm` adds: a page in features/game/ that runs WebAssembly, and the game that it shows in game/.
+///
+/// game/ is a package of its own, because it is compiled for the browser. bin/build-game does that, and writes public/game.wasm.
+namespace youngblood_cli
+
+/// Needs `app`, `App` and `blood` in `values`.
+priv fn wasm_files(values: Vec<(str, str)>) -> Vec<NewFile> {
+    [
+        file_from("$FEATURES/game/resource.blood", GAME_RESOURCE_BLOOD, values),
+        file_from("$FEATURES/game/pages.blood", GAME_PAGES_BLOOD, values),
+        file_from("$FEATURES/game/pages_tests.blood", GAME_PAGES_TESTS_BLOOD, values),
+        file_from("game/package.blood", GAME_PACKAGE_BLOOD, values),
+        NewFile { path: "game/game.blood", text: GAME_BLOOD.clone() },
+        NewFile { path: "game/browser.blood", text: GAME_BROWSER_BLOOD.clone() },
+        NewFile { path: "game/game_tests.blood", text: GAME_TESTS_BLOOD.clone() },
+        NewFile { path: "public/game.js", text: GAME_JS.clone() },
+        NewFile { path: "public/game.css", text: GAME_CSS.clone() },
+        NewFile { path: "bin/build-game", text: BUILD_GAME.clone(), is_program: true },
+        // Not game.yaml, which is the map of an app with the name game.
+        file_from(".features/game_page.yaml", GAME_MAP, values),
+    ]
+}
+
+/// app.blood with the page in it.
+priv fn with_game(app: str, name: str) -> str {
+    let (text, _) = insert_lines(app, [
+        NewLine { marker: "resources", text: "$name.game.resource()," },
+        NewLine { marker: "show", text: "\"game\" => $name.game.show(action)?," },
+    ])
+    text
+}

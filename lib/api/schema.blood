@@ -1,0 +1,213 @@
+/// Describes the JSON that the API reads and writes, as JSON Schema.
+///
+/// `@derive(youngblood.api.Schema)` builds the description from the struct itself, so the published docs
+/// can't disagree with the code. Doc comments on the struct and its fields become the descriptions.
+namespace youngblood.api
+
+@deriver(derive_schema, attrs: SchemaAttrs, uses: [Components.open, Components.property, Components.choices, reference])
+pub trait Schema {
+    /// Adds this type to `parts` if it has a name of its own, and returns how other schemas refer to it.
+    fn describe(mut parts: Components) -> std.json.Value from {}
+}
+
+/// What `@youngblood.api.Schema(..)` may set on a field.
+pub struct SchemaAttrs {
+    /// The fewest characters a text field may have, not counting spaces around it.
+    pub min_length: i64 = 0,
+    /// The most characters a text field may have.
+    pub max_length: i64 = 0,
+    /// A value for the docs to show, written as text whatever the field's type is. An optional field without one
+    /// is left out of the examples.
+    pub example: str = "",
+}
+
+/// The named schemas that a document needs, in the order they were first used.
+pub struct Components { pub all: Vec<Component> = [], pub clashes: Vec<str> = [] }
+
+pub struct Component { pub name: str, pub path: str, pub about: str, pub properties: Vec<Property> = [], pub choices: Vec<str> = [] }
+
+pub struct Property { pub name: str, pub about: str, pub required: bool, pub min_length: i64, pub max_length: i64, pub example: str, pub schema: std.json.Value, pub is_option: bool }
+
+/// Starts the schema of the type at `path`. Two types with the same short name are recorded as a clash.
+pub fn Components.open(mut parts: Components, name: str, path: str, about: str) {
+    for c in parts.all {
+        if c.name == name {
+            if c.path != path { parts.clashes.push("$path and ${c.path}") }
+            return
+        }
+    }
+    parts.all.push(Component { name: name.clone(), path: path.clone(), about: about.clone() })
+}
+
+pub fn Components.property<T: Schema>(mut parts: Components, path: str, name: str, about: str, required: bool, min_length: i64, max_length: i64, example: str, is_option: bool) {
+    let schema = Schema.describe<T>(mut parts)
+    let .Some(at) = parts.find(path) else { return }
+    if parts.all[at].properties.any({ p => p.name == name }) { return }
+    parts.all[at].properties.push(Property { name: name.clone(), about: about.clone(), required, min_length, max_length, example: example.clone(), schema, is_option })
+}
+
+/// Takes null out of the fields of an update that need a value. For an `Option`, null looks the same as a field that was left
+/// out, so the change would be lost without a word. Null stays for an optional text, and for `updated_at`, where it can only
+/// mean that the sender doesn't know the time.
+pub fn Components.require_values(mut parts: Components, update: std.json.Value) {
+    let .Some(at) = parts.named(update) else { return }
+    for i in 0..parts.all[at].properties.len() {
+        let p = parts.all[at].properties[i].clone()
+        let .Some(options) = p.schema.get_view("anyOf") else { continue }
+        let .Some(some) = options.at_view(0) else { continue }
+        let is_optional_text = p.min_length == 0 && some.get_view("type") is .Some(kind) && kind.as_str() == .Some("string")
+        if p.is_option && !is_optional_text && p.name != "updated_at" { parts.all[at].properties[i].schema = some.to_owned() }
+    }
+}
+
+/// The first field that is null in `sent`, although `require_values` took that out.
+pub fn Components.null_field(parts: Components, update: std.json.Value, sent: std.json.Value) -> Option<str> {
+    let .Some(at) = parts.named(update) else { return .None }
+    for p in parts.all[at].properties {
+        if !p.is_option || p.schema.get_view("anyOf").is_some() { continue }
+        if sent.get_view(p.name) is .Some(value) && value is .Null { return .Some(p.name.clone()) }
+    }
+    .None
+}
+
+/// Where the type is that `schema` refers to.
+priv fn Components.named(parts: Components, schema: std.json.Value) -> Option<u64> {
+    let .Some(target) = schema.get_view("$$ref") else { return .None }
+    for i in 0..parts.all.len() {
+        if target.as_str() == .Some("#/components/schemas/${parts.all[i].name}") { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Components.choices(mut parts: Components, path: str, name: str) {
+    let .Some(at) = parts.find(path) else { return }
+    if !parts.all[at].choices.contains(name) { parts.all[at].choices.push(name.clone()) }
+}
+
+priv fn Components.find(parts: Components, path: str) -> Option<u64> {
+    for i in 0..parts.all.len() {
+        if parts.all[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+pub fn reference(name: str) -> std.json.Value { object([("$$ref", text("#/components/schemas/$name"))]) }
+
+/// A value that `schema` describes, for the docs to show. `hint` is the field's own example, if it has one.
+pub fn Components.example(parts: Components, schema: std.json.Value, hint: str) -> std.json.Value {
+    if schema.get_view("$$ref") is .Some(target) {
+        for c in parts.all {
+            if target.as_str() != .Some("#/components/schemas/${c.name}") { continue }
+            if !c.choices.is_empty() { return text(if hint.is_empty() { c.choices[0] } else { hint }) }
+            return object([(p.name.clone(), parts.example(p.schema, p.example)) for p in c.properties if p.required || !p.example.is_empty()])
+        }
+        return std.json.Value.Null
+    }
+    if schema.get_view("anyOf") is .Some(options) && options.at_view(0) is .Some(some) { return parts.example(some.clone(), hint) }
+    if schema.get_view("items") is .Some(item) { return list([parts.example(item.clone(), hint)]) }
+    match (schema.get("type") ?? std.json.Value.Null).as_str() ?? "" {
+        "integer" => std.json.Value.from_i64(std.num.parse_i64(hint) ?? 1),
+        "boolean" => std.json.Value.Bool { value: hint == "true" },
+        _ => text(if hint.is_empty() { "text" } else { hint }),
+    }
+}
+
+impl Schema for str {
+    fn describe(mut _parts: Components) -> std.json.Value { object([("type", text("string"))]) }
+}
+
+impl Schema for i64 {
+    fn describe(mut _parts: Components) -> std.json.Value { object([("type", text("integer")), ("format", text("int64"))]) }
+}
+
+impl Schema for bool {
+    fn describe(mut _parts: Components) -> std.json.Value { object([("type", text("boolean"))]) }
+}
+
+impl<T: Schema> Schema for Vec<T> {
+    fn describe(mut parts: Components) -> std.json.Value {
+        let items = Schema.describe<T>(mut parts)
+        object([("type", text("array")), ("items", items)])
+    }
+}
+
+impl<T: Schema> Schema for Option<T> {
+    fn describe(mut parts: Components) -> std.json.Value {
+        let some = Schema.describe<T>(mut parts)
+        object([("anyOf", list([some, object([("type", text("null"))])]))])
+    }
+}
+
+pub fn text(value: str) -> std.json.Value { std.json.Value.Str { value: value.clone() } }
+
+pub fn object(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let made = std.json.object()
+    for (key, value) in members { made.push(key, value) }
+    std.json.ObjectBuilder.finish(move made)
+}
+
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items.items }
+}
+
+/// Compile-time deriver for `@derive(youngblood.api.Schema)`: structs with named fields, and enums whose
+/// variants have no fields. Pair such an enum with `@std.Json(rename_all: "lowercase")`.
+@budget(max_steps: 4000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_schema(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let open_fn = std.meta.declared_use(s, "youngblood.api.Components.open")?
+    let property_fn = std.meta.declared_use(s, "youngblood.api.Components.property")?
+    let choices_fn = std.meta.declared_use(s, "youngblood.api.Components.choices")?
+    let reference_fn = std.meta.declared_use(s, "youngblood.api.reference")?
+
+    let b = std.meta.builder(s)
+    let parts = std.meta.param(mut b, 0u32)
+    let name = std.meta.str_lit(mut b, info.name)
+    let path = std.meta.str_lit(mut b, info.path)
+    let about = std.meta.str_lit(mut b, info.doc.trim())
+    let steps: Vec<std.meta.Expr> = [
+        std.meta.fn_call(mut b, open_fn, [std.meta.inout_arg(parts), std.meta.read_arg(name), std.meta.read_arg(path), std.meta.read_arg(about)]),
+    ]
+    match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => {
+            for f in fields {
+                let is_optional = std.meta.is_instance(s, f.ty, "std.Option", 1)
+                let required = !is_optional && f.default is std.meta.Default.Required
+                let min_length = std.meta.attr_int(f.attrs, "min_length", 0)?
+                let max_length = std.meta.attr_int(f.attrs, "max_length", 0)?
+                let example = std.meta.attr_str(f.attrs, "example", "")?
+                let args: Vec<std.meta.CallArg> = [
+                    std.meta.inout_arg(parts),
+                    std.meta.read_arg(path),
+                    std.meta.read_arg(std.meta.str_lit(mut b, f.name)),
+                    std.meta.read_arg(std.meta.str_lit(mut b, f.doc.trim())),
+                    std.meta.read_arg(std.meta.bool_lit(mut b, required)),
+                    std.meta.read_arg(std.meta.uint_lit(mut b, min_length.to_u64())),
+                    std.meta.read_arg(std.meta.uint_lit(mut b, max_length.to_u64())),
+                    std.meta.read_arg(std.meta.str_lit(mut b, example)),
+                    std.meta.read_arg(std.meta.bool_lit(mut b, is_optional)),
+                ]
+                steps.push(std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: property_fn, type_args: [f.ty], has_member: false, member: "", args }))
+            }
+        }
+        std.meta.DefShape.Enum { linear: false, variants } => {
+            for v in variants {
+                if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "an API enum can't have fields" } }
+                let choice = std.meta.str_lit(mut b, std.text.lower(v.name))
+                steps.push(std.meta.fn_call(mut b, choices_fn, [std.meta.inout_arg(parts), std.meta.read_arg(path), std.meta.read_arg(choice)]))
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "only a struct or an enum can be described" },
+    }
+    let tail = std.meta.fn_call(mut b, reference_fn, [std.meta.read_arg(name)])
+    let body = std.meta.block_tail(mut b, steps, tail)
+    std.meta.emit(b, [std.meta.ImplFn { name: "describe", overflow: .Default, body }])
+}

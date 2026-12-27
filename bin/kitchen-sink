@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Runs the kitchen sink example with the library in this folder.
+
+  bin/kitchen-sink check           test the pages, API, assistant tools and admin, on a database of its own
+  bin/kitchen-sink start           serve it with sample data at http://localhost:12080, until Ctrl-C
+  bin/kitchen-sink start --fresh   the same, after deleting what was added earlier
+  bin/kitchen-sink mac             build the Mac app and open it, while start runs in another terminal
+  bin/kitchen-sink iphone          the same in the iPhone simulator, on a Mac with Xcode
+  bin/kitchen-sink android         the same in an Android emulator, or on a phone with USB debugging
+
+--port N picks another port, for start and for the apps. It needs Python 3.9 or later and nothing else besides Blood.
+"""
+import argparse
+import os
+import pathlib
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SOURCE = ROOT / "examples" / "kitchen_sink"
+# A copy, because the example gets the library from GitHub and this one gets it from lib/.
+COPY = ROOT / "build" / "kitchen_sink"
+sys.path.insert(0, str(ROOT / "examples" / "kitchen_sink_checks"))
+sys.dont_write_bytecode = True
+
+import checks  # noqa: E402
+import client  # noqa: E402
+import seed  # noqa: E402
+
+
+def replace(folder, source):
+    """Puts a copy of `source` in `folder`, and keeps the database that is there."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.iterdir():
+        if not old.name.startswith("kitchen_sink.db"):
+            shutil.rmtree(old) if old.is_dir() else old.unlink()
+    shutil.copytree(source, folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".blood", "*.db*", "apps"))
+
+
+def edit(file, pattern, text):
+    changed, count = re.subn(pattern, text, file.read_text(), count=1)
+    if count != 1:
+        sys.exit(f"error: could not find {pattern} in {file}")
+    file.write_text(changed)
+
+
+def run(command, folder):
+    try:
+        done = subprocess.run(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    except FileNotFoundError:
+        sys.exit(f"error: could not start {command[0]}. Install it, and add ~/.blood/bin to your PATH")
+    if done.returncode != 0:
+        sys.exit(f"{done.stdout}\nerror: {' '.join(map(str, command))} failed")
+
+
+def copy_native_apps():
+    """Copies the native apps, and makes them use the code in this folder. Returns where they are."""
+    # Their build scripts look for packages that came from a Git repository, so this puts the current code in one.
+    library = COPY / "library"
+    if library.exists():
+        shutil.rmtree(library)
+    for name in ("lib", "cli", "clients"):
+        shutil.copytree(ROOT / name, library / name, ignore=shutil.ignore_patterns(".blood"))
+    for name in ("workspace.blood", "package.lock"):
+        shutil.copy(ROOT / name, library)
+    git = ["git", "-c", "user.name=check", "-c", "user.email=check@example.com", "-c", "commit.gpgsign=false"]
+    for words in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "library"]):
+        run([*git, *words], library)
+
+    folder = COPY / "native"
+    replace(folder, SOURCE / "apps")
+    for manifest in folder.glob("*/package.blood"):
+        edit(manifest, r"https://github\.com/[^\"]*youngblood\.git", f"file://{library}")
+    run(["blood", "pkg", "lock"], folder)
+    return folder
+
+
+def build():
+    """Builds the app next to a copy of lib/, in a workspace of their own. Returns the program's path."""
+    replace(COPY / "lib", ROOT / "lib")
+    replace(COPY / "app", SOURCE)
+    edit(COPY / "app" / "package.blood", r"source: \.Git \{[^}]*youngblood\.git[^}]*\}", 'source: .Path { path: "../lib" }')
+    # In a workspace, these belong in workspace.blood.
+    edit(COPY / "app" / "package.blood", r"(?s)    // What the packages behind.*?\n    \]\n", "")
+    edit(COPY / "app" / "package.blood", r"    toolchain: .*\n", "")
+    shutil.copy(ROOT / "workspace.blood", COPY)
+    edit(COPY / "workspace.blood", r"members: \[.*\]", 'members: ["lib", "app"]')
+    program = COPY / "kitchen_sink"
+    print("Building the kitchen sink. The first time takes about a minute.", flush=True)
+    run(["blood", "pkg", "lock"], COPY)
+    run(["blood", "build", "kitchen_sink.main", "-o", str(program)], COPY)
+    return program
+
+
+def check_port(port):
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            sys.exit(f"error: something else is using port {port}. If that is the kitchen sink in another terminal, stop it with Ctrl-C there")
+
+
+class App:
+    """The program, with a database and a port."""
+
+    def __init__(self, program, database, port, log=None):
+        self.program, self.database, self.port, self.log = program, pathlib.Path(database), port, log
+        self.url = f"http://localhost:{port}"
+        self.folder = self.database.parent  # where the app writes its mail
+        self.process = None
+
+    def environment(self, **more):
+        kept = {k: v for k, v in os.environ.items() if not k.startswith("KITCHEN_SINK_")}
+        return {**kept, "KITCHEN_SINK_DB": str(self.database), "KITCHEN_SINK_PORT": str(self.port),
+                "KITCHEN_SINK_PUBLIC": str(SOURCE / "public"), "KITCHEN_SINK_API_ORIGINS": checks.OTHER_SITE, **more}
+
+    def start(self):
+        check_port(self.port)
+        output = open(self.log, "a") if self.log else None
+        self.process = subprocess.Popen([self.program], env=self.environment(), stdout=output, stderr=output, cwd=self.folder)
+        for _ in range(150):
+            if self.process.poll() is not None:
+                break
+            try:
+                client.Client(self.url).request("GET", "/")
+                return
+            except OSError:
+                time.sleep(0.1)
+        self.stop()
+        sys.exit(f"error: the app did not start\n{self.read_log()}")
+
+    def stop(self):
+        """Asks it to stop, and returns its exit status."""
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGTERM)
+            try:
+                self.process.wait(15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+        return self.process.wait()
+
+    def read_log(self):
+        return pathlib.Path(self.log).read_text() if self.log else ""
+
+    def run(self, *words, input=None, **more):
+        """Runs one of the program's own commands."""
+        return subprocess.run([self.program, *words], env=self.environment(**more), input=input, capture_output=True, text=True, timeout=60)
+
+    def create_admin(self, email):
+        done = self.run("create-admin", email)
+        if done.returncode != 0:
+            sys.exit(done.stderr)
+        return done.stdout.strip().splitlines()[-1]
+
+
+def check():
+    program = build()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with tempfile.TemporaryDirectory() as folder:
+        app = App(program, pathlib.Path(folder) / "check.db", port, pathlib.Path(folder) / "log")
+        app.start()
+        try:
+            failed = checks.run(app)
+        finally:
+            app.stop()
+        if failed:
+            print(f"\nWhat the app printed:\n{app.read_log()}")
+    return 1 if failed else 0
+
+
+def start(port, fresh):
+    check_port(port)  # before --fresh deletes the database of an app that is still running
+    program = build()
+    database = COPY / "kitchen_sink.db"
+    if fresh:
+        for old in COPY.glob("kitchen_sink.db*"):
+            shutil.rmtree(old) if old.is_dir() else old.unlink()  # uploads are in a folder
+        shutil.rmtree(COPY / "mail", ignore_errors=True)
+    is_new = not database.exists()
+    app = App(program, database, port)
+    try:
+        app.start()
+    except SystemExit:
+        if not is_new:
+            print("If the example's tables have changed since last time, use --fresh. It deletes what you added.", file=sys.stderr)
+        raise
+    try:
+        seed.add(app.url)
+        admin = app.create_admin(seed.ADMIN)
+        print(f"""
+  App      {app.url}
+           {seed.EMAIL} / {seed.PASSWORD}
+           {seed.OTHER_EMAIL} / {seed.PASSWORD} (has nothing yet)
+  API      {app.url}/api/v1/docs
+  MCP      {app.url}/mcp, with a token from {app.url}/connect
+  Admin    {app.url}/admin
+           {seed.ADMIN} / {admin}
+  Mail     written to {app.folder / "mail"}, and not sent
+
+These accounts are for this computer only. Press Ctrl-C to stop.
+examples/kitchen_sink/TESTING.md lists what to try.""", flush=True)
+        return app.process.wait()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        app.stop()
+
+
+def native(name, port):
+    """Builds one of the native apps and opens it."""
+    if name != "android" and sys.platform != "darwin":
+        sys.exit(f"error: the {'Mac' if name == 'mac' else 'iPhone'} app can only be built on a Mac")
+    os.environ["BLOOD_PKG_ALLOW_LOCAL"] = "1"  # Blood fetches from a repository on this computer only when asked
+    os.environ["KITCHEN_SINK_PORT"] = str(port)  # for the scripts of the phone apps
+    folder = copy_native_apps()
+    print("Building the app. The first time can take a few minutes.", flush=True)
+    if name != "mac":
+        return subprocess.call([folder / {"iphone": "ios", "android": "android"}[name] / "run"])
+    status = subprocess.call([folder / "desktop" / "build-app"])
+    if status == 0:
+        status = subprocess.call(["open", "--env", f"KITCHEN_SINK_SERVER=http://localhost:{port}", folder / "desktop" / "build" / "Kitchen sink.app"])
+    return status
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["check", "start", "mac", "iphone", "android"])
+    parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--port", type=int, default=12080)
+    options = parser.parse_args()
+    # Stopping this script stops the app too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if options.command == "check":
+        sys.exit(check())
+    if options.command == "start":
+        sys.exit(start(options.port, options.fresh))
+    sys.exit(native(options.command, options.port))
+
+
+main()

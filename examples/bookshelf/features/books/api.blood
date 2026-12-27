@@ -1,0 +1,106 @@
+/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace bookshelf.books
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct BookJson {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the book since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+    @youngblood.api.Schema(example: "Middlemarch")
+    pub title: str,
+    @youngblood.api.Schema(example: "George Eliot")
+    pub author: str,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct BookList { pub books: Vec<BookJson> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewBook {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: str,
+    @youngblood.api.Schema(max_length: 200, example: "George Eliot")
+    pub author: str = "",
+}
+
+/// Leave a field out to keep its current value.
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct BookUpdate {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: Option<str>,
+    @youngblood.api.Schema(max_length: 200, example: "George Eliot")
+    pub author: Option<str>,
+    /// What it was when you read the book. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/books", summary: "List books",
+            answer: youngblood.api.shape<BookList>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/books", summary: "Create a book",
+            body: youngblood.api.shape<NewBook>(mut parts),
+            status: 201, answer: youngblood.api.shape<BookJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/books/{id}", summary: "Get a book",
+            answer: youngblood.api.shape<BookJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/books/{id}", summary: "Update a book",
+            body: youngblood.api.shape<BookUpdate>(mut parts),
+            answer: youngblood.api.shape<BookJson>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/books/{id}", summary: "Delete a book",
+            detail: "Records that need this book are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, book_list(list_books()?)),
+        "create" => {
+            let sent = youngblood.api.body<NewBook>(req)?
+            let input = BookInput { title: sent.title, author: sent.author }
+            http.Response.json(201, book_json(create_book(input)?))
+        }
+        "get" => http.Response.json(200, book_json(get_book(youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<BookUpdate>(req)?
+            let old = get_book(youngblood.web.path_id(req)?)?
+            http.Response.json(200, book_json(update_book(old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_book(youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what a book already has for the fields that were left out.
+priv fn merged(move old: Book, move sent: BookUpdate) -> BookInput {
+    BookInput { title: sent.title ?? old.title, author: sent.author ?? old.author }
+}
+
+priv fn book_list(books: Vec<Book>) -> BookList {
+    BookList { books: [book_json(b) for b in books] }
+}
+
+priv fn book_json(b: Book) -> BookJson {
+    BookJson { id: b.id, updated_at: b.updated_at, title: b.title.clone(), author: b.author.clone() }
+}

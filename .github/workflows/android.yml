@@ -1,0 +1,78 @@
+# Builds an Android app from the templates, and uses it in an emulator if asked to. Started by hand only, to save Actions
+# minutes: Actions → Android → Run workflow, or `gh workflow run android.yml --ref BRANCH -f emulator=true`.
+name: Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      emulator:
+        description: Use the app in an emulator, and keep pictures of it
+        type: boolean
+        default: false
+      checklist:
+        description: With the emulator, use the example without Youngblood instead
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.emulator && 25 || 15 }}
+    env:
+      # Keep in step with ci.yml and `toolchain` in workspace.blood.
+      BLOOD_VERSION: 0.0.23
+      BLOOD_INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          echo "$BLOOD_INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - if: ${{ !inputs.emulator }}
+        run: bin/build-android "$RUNNER_TEMP/app"
+      # Blood builds for ARM only, and this computer isn't one. Google says that the x86_64 image of Android 11 (API 30) also runs
+      # 64-bit ARM apps, and says so of no newer one. The emulator starts while the app is built.
+      - name: Start an emulator
+        if: inputs.emulator
+        env:
+          IMAGE: system-images;android-30;google_apis;x86_64
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir "$ANDROID_AVD_HOME" "$RUNNER_TEMP/pictures"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$tools/sdkmanager" --licenses > /dev/null
+          "$tools/sdkmanager" emulator platform-tools "$IMAGE" > /dev/null
+          echo no | "$tools/avdmanager" create avd --name phone --package "$IMAGE" --device pixel_5
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -memory 2048 > "$RUNNER_TEMP/pictures/emulator.log" 2>&1 &
+      - name: Use the app in the emulator
+        if: inputs.emulator
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          timeout 300 "$adb" wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done' ||
+            { cat "$RUNNER_TEMP/pictures/emulator.log"; exit 1; }
+          for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
+            "$adb" shell settings put global "$scale" 0
+          done
+          bin/${{ inputs.checklist && 'test-checklist-android' || 'test-android' }} "$RUNNER_TEMP/pictures"
+      - name: Keep the pictures
+        if: inputs.emulator && always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-pictures
+          path: ${{ runner.temp }}/pictures
+          retention-days: 1

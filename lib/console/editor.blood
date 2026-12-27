@@ -1,0 +1,525 @@
+/// Reads lines from a terminal, with history and completion, or from a pipe.
+///
+/// What a key does is in `feed_typing`, which knows nothing about the terminal. Only `Editor.read` and what it calls use that.
+namespace youngblood.console
+
+/// A line may hold SQL that was pasted, but not a whole file.
+priv const MAX_LINE_BYTES: u64 = 1_048_576
+priv const MAX_HISTORY: u64 = 500
+
+/// Asks the terminal to mark what is pasted, with `\x1b[200~` before it and PASTE_END after it.
+priv const MARK_PASTES: str = "\x1b[?2004h"
+priv const DONT_MARK_PASTES: str = "\x1b[?2004l"
+priv const PASTE_END: str = "\x1b[201~"
+/// More than this isn't kept for the lines that come after.
+priv const MAX_UNREAD_BYTES: u64 = 16_777_216
+
+/// The lines so far, only in memory because they may hold people's data, and the bytes after the last line. `is_pasting` says
+/// whether those are in the middle of a paste.
+pub struct Editor { priv history: Vec<str>, priv unread: Vec<u8>, priv is_pasting: bool }
+
+@derive(Eq, Show)
+pub enum Line {
+    Typed(str),
+    /// Ctrl-C.
+    Cancelled,
+    /// Ctrl-D on an empty line, or the end of the input.
+    End,
+}
+
+pub fn Editor.new() -> Editor { Editor { history: [], unread: [], is_pasting: false } }
+
+/// Waits for a line. `names` are what Tab can complete. A line that is too long or isn't UTF-8 fails with `Invalid`, and the
+/// next call goes on after it. A request to stop the program counts as the end of the input, so that the terminal is restored.
+pub fn Editor.read(mut editor: Editor, prompt: str, names: Vec<str>) -> Line needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) { return editor.read_plain()? }
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    if std.sys.Stdio.is_tty(1) {
+        // Changing the mode throws away what the terminal has received and nobody has read.
+        editor.keep_waiting()?
+        let signals = std.sys.Signals.open([.Term, .Hup])?
+        defer signals.close() ?? ()
+        let raw: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(stdin)?) } catch { std.sys.IoError { .. } => .None }
+        if raw is .Some(mode) {
+            defer std.sys.Tty.restore(stdin, mode)?
+            print_raw(MARK_PASTES)?
+            defer print_raw(DONT_MARK_PASTES) ?? ()
+            let line = editor.read_keys(prompt, names, signals)?
+            editor.finish_paste()?
+            editor.keep_waiting()?
+            return line
+        }
+    }
+    // Not to standard output, which may be a file here.
+    std.sys.Stdio.write_err_bytes(prompt)?
+    editor.read_plain()?
+}
+
+// Without a terminal
+
+priv fn Editor.read_plain(mut editor: Editor) -> Line needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while true {
+        if line_feed_in(editor.unread) is .Some(end) {
+            let line = editor.unread.slice(0, end)
+            editor.unread = editor.unread.slice(end + 1, editor.unread.len())
+            return typed_line(line)?
+        }
+        if editor.unread.len() > MAX_LINE_BYTES {
+            editor.skip_line()?
+            fail unreadable()
+        }
+        if !editor.read_more()? { break }
+    }
+    if editor.unread.is_empty() { return .End }
+    typed_line(std.mem.take(mut editor.unread))?
+}
+
+/// The rest of a line that is too long must not count as the next one.
+priv fn Editor.skip_line(mut editor: Editor) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while true {
+        if line_feed_in(editor.unread) is .Some(end) {
+            editor.unread = editor.unread.slice(end + 1, editor.unread.len())
+            return
+        }
+        editor.unread.clear()
+        if !editor.read_more()? { return }
+    }
+}
+
+/// Returns false at the end of the input.
+priv fn Editor.read_more(mut editor: Editor) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let more = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in(mut more)?
+    editor.unread.append_move(std.bytes.Bytes.into_vec(move more))
+    count > 0
+}
+
+/// Reads what the terminal already has, without waiting for more.
+priv fn Editor.keep_waiting(mut editor: Editor) needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    while editor.unread.len() < MAX_UNREAD_BYTES && has_input() {
+        if !editor.read_more()? { return }
+    }
+}
+
+/// The next line must not run before all of a paste is here, because the rest of it would be lost with the change of mode.
+priv fn Editor.finish_paste(mut editor: Editor) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let checked: u64 = 0
+    while editor.is_pasting && editor.unread.len() < MAX_UNREAD_BYTES {
+        let end = editor.unread.len()
+        if std.bytes.find(editor.unread, checked, end, std.bytes.of_str(PASTE_END)) < end { return }
+        // The mark itself can be split over two reads.
+        checked = end - std.num.min(end, PASTE_END.len())
+        if !editor.read_more()? { return }
+    }
+}
+
+/// A terminal that can't tell counts as having nothing.
+priv fn has_input() -> bool needs { std.sys.Poll } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let ready: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut ready, .Some(0))? > 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Waits for a key or a signal, and returns whether it was a signal.
+priv fn must_stop(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Poll, std.sys.Signals } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? }
+        let ready: Vec<std.sys.PollEvent> = []
+        while true {
+            if std.sys.Signals.try_recv(signals)?.is_some() { return true }
+            if std.sys.Poll.wait(mut poller, mut ready, .None)? > 0 && ready.any({ e => e.token.raw == 0 }) { return false }
+        }
+        false
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn line_feed_in(bytes: Vec<u8>) -> Option<u64> { std.bytes.find_byte_opt(bytes, 10) }
+
+priv fn typed_line(line: Vec<u8>) -> Line fails { std.sys.IoError } {
+    let end = line.len()
+    if end > 0 && line[end - 1] == 13 { end -= 1 }
+    if end > MAX_LINE_BYTES { fail unreadable() }
+    let text = std.text.from_utf8_slice(line.view_of()[0..end]) catch { std.Malformed { .. } => fail unreadable() }
+    .Typed(text)
+}
+
+priv fn unreadable() -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "<stdin>" } }
+
+// With a terminal
+
+priv fn Editor.read_keys(mut editor: Editor, prompt: str, names: Vec<str>, signals: std.sys.SignalWatcher) -> Line needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let typing = start_typing(editor.history)
+    typing.is_pasting = editor.is_pasting
+    while true {
+        let event = feed_typing(mut typing, mut editor.unread, editor.history, names)
+        editor.is_pasting = typing.is_pasting
+        draw(prompt, typing)?
+        match event {
+            .Waiting => {
+                if must_stop(signals) || !editor.read_more()? {
+                    print_raw("\r\n")?
+                    return .End
+                }
+            }
+            .Listed(found) => {
+                print_raw("\r\n${std.text.join(found, "  ")}\r\n")?
+                draw(prompt, typing)?
+            }
+            .Cleared => {
+                print_raw("\x1b[H\x1b[2J")?
+                draw(prompt, typing)?
+            }
+            .TooLong => {
+                print_raw("\r\n")?
+                fail unreadable()
+            }
+            .Ended(line) => {
+                print_raw(if line is .Cancelled { "^C\r\n" } else { "\r\n" })?
+                if line is .Typed(text) { remember(mut editor.history, text) }
+                return line.clone()
+            }
+        }
+    }
+    .End
+}
+
+priv fn remember(mut history: Vec<str>, line: str) {
+    let count = history.len()
+    if line.trim().is_empty() || (count > 0 && history[count - 1] == line) { return }
+    history.push(line.clone())
+    if count >= MAX_HISTORY { let _ = history.remove(0) ?? "" }
+}
+
+priv fn draw(prompt: str, typing: Typing) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    // A line that was pasted in several parts is shown as one.
+    let (shown, column) = visible_part(prompt, typing.text.replace("\n", " "), typing.at, terminal_width())
+    let move_right = if column > 0 { "\x1b[${column}C" } else { "" }
+    print_raw("\r$shown\x1b[K\r$move_right")?
+}
+
+priv fn terminal_width() -> u64 needs { std.sys.Tty } {
+    let stdout = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move stdout) }
+    let columns: u64 = try { std.sys.Tty.winsize(stdout)?.cols.to_u64() } catch { std.sys.IoError { .. } => 0 }
+    if columns == 0 { 80 } else { columns }
+}
+
+/// A closed terminal has to give a failure here, not end the program before the terminal is itself again.
+priv fn print_raw(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out_no_sigpipe(text)? }
+
+/// What fits on one row, with the cursor in it, and the cursor's column. The last column stays free, so that the terminal
+/// never wraps. `prompt` is plain text, and is left out when it needs the whole row.
+priv fn visible_part(prompt: str, text: str, at: u64, columns: u64) -> (str, u64) {
+    let room = if columns > 0 { columns - 1 } else { 0 }
+    let start = std.text.str_width(prompt)
+    let shown = ""
+    if start < room {
+        shown = prompt.clone()
+        room -= start
+    } else {
+        start = 0
+    }
+    let (from, used) = loop (from: u64 = at, used: u64 = 0) {
+        if from == 0 { break (from, used) }
+        let before = std.text.prev_grapheme(text, from)
+        let width = std.text.str_width_range(text, before, from)
+        if used + width > room { break (from, used) }
+        continue(before, used + width)
+    }
+    let to = loop (to: u64 = at, filled: u64 = used) {
+        if to >= text.len() { break to }
+        let next = std.text.cluster_at(text, to)
+        if filled + next.width > room { break to }
+        continue(next.end, filled + next.width)
+    }
+    shown.push(text[from..to])
+    (shown, start + used)
+}
+
+// Editing
+
+/// The line being typed, with the cursor before byte `at`.
+priv struct Typing {
+    text: str,
+    at: u64,
+    /// Which line of the history is shown. Its length means the new line, which is in `draft` meanwhile.
+    entry: u64,
+    draft: str,
+    /// Whether the last key was a Tab that left several names to choose from.
+    choosing: bool,
+    is_pasting: bool,
+    too_long: bool,
+}
+
+priv fn start_typing(history: Vec<str>) -> Typing {
+    Typing { text: "", at: 0, entry: history.len(), draft: "", choosing: false, is_pasting: false, too_long: false }
+}
+
+@derive(Eq, Show)
+priv enum Event { Waiting, Listed(Vec<str>), Cleared, TooLong, Ended(Line) }
+
+/// Handles the keys in `unread` until one needs more than drawing the line again. What it didn't use stays in `unread`.
+priv fn feed_typing(mut typing: Typing, mut unread: Vec<u8>, history: Vec<str>, names: Vec<str>) -> Event {
+    let used: u64 = 0
+    let event: Event = .Waiting
+    while event is .Waiting {
+        let .Some((key, next)) = key_at(unread, used) else { break }
+        used = next
+        event = typing.press(key, history, names)
+    }
+    unread = unread.slice(used, unread.len())
+    event
+}
+
+priv fn Typing.press(mut typing: Typing, key: Key, history: Vec<str>, names: Vec<str>) -> Event {
+    if typing.is_pasting && !(key is .Cancel) { return typing.paste(key) }
+    if key is .Tab { return typing.complete(names) }
+    typing.choosing = false
+    let end = typing.text.len()
+    match key {
+        .Text(text) => typing.insert(text),
+        .Enter => return if typing.too_long { .TooLong } else { .Ended(.Typed(typing.text.clone())) },
+        .Cancel => return .Ended(.Cancelled),
+        .EndOrDelete => {
+            if end == 0 { return .Ended(.End) }
+            typing.delete_next()
+        }
+        .Clear => return .Cleared,
+        .Delete => typing.delete_next(),
+        .Backspace => { if typing.at > 0 { typing.cut(std.text.char_start_before(typing.text, typing.at), typing.at) } }
+        .CutToStart => typing.cut(0, typing.at),
+        .CutToEnd => typing.cut(typing.at, end),
+        .CutWord => typing.cut(word_before(typing.text, typing.at), typing.at),
+        .Left => { if typing.at > 0 { typing.at = std.text.prev_grapheme(typing.text, typing.at) } }
+        .Right => { if typing.at < end { typing.at = std.text.next_grapheme(typing.text, typing.at) } }
+        .WordLeft => { typing.at = word_before(typing.text, typing.at) }
+        .WordRight => { typing.at = word_after(typing.text, typing.at) }
+        .Start => { typing.at = 0 }
+        .End => { typing.at = end }
+        .Older => { if typing.entry > 0 { typing.show(typing.entry - 1, history) } }
+        .Newer => { if typing.entry < history.len() { typing.show(typing.entry + 1, history) } }
+        .PasteStart => { typing.is_pasting = true }
+        .Tab | .PasteEnd | .Unknown => {}
+    }
+    .Waiting
+}
+
+/// Takes a key from a paste. A statement in SQL goes on after a line break, until a `;`. The first line of
+/// `DELETE FROM books`, `WHERE id = 3` would delete every book if it ran by itself.
+priv fn Typing.paste(mut typing: Typing, key: Key) -> Event {
+    match key {
+        .Text(text) => typing.insert(text),
+        .Tab => typing.insert(" "),
+        .Enter => {
+            if typing.too_long { return .TooLong }
+            if !is_sql(typing.text.trim()) || ends_statement(typing.text) { return .Ended(.Typed(typing.text.clone())) }
+            typing.insert("\n")
+        }
+        .PasteEnd => { typing.is_pasting = false }
+        _ => {}
+    }
+    .Waiting
+}
+
+priv fn Typing.insert(mut typing: Typing, text: str) {
+    if typing.text.len() + text.len() > MAX_LINE_BYTES {
+        typing.too_long = true
+        return
+    }
+    typing.text = "${typing.text[..typing.at]}$text${typing.text[typing.at..]}"
+    typing.at += text.len()
+}
+
+priv fn Typing.cut(mut typing: Typing, from: u64, to: u64) {
+    typing.text = "${typing.text[..from]}${typing.text[to..]}"
+    typing.at = from
+}
+
+priv fn Typing.delete_next(mut typing: Typing) {
+    if typing.at < typing.text.len() { typing.cut(typing.at, std.text.next_grapheme(typing.text, typing.at)) }
+}
+
+priv fn Typing.show(mut typing: Typing, entry: u64, history: Vec<str>) {
+    if typing.entry == history.len() { typing.draft = typing.text.clone() }
+    typing.text = if entry == history.len() { typing.draft.clone() } else { history[entry].clone() }
+    typing.entry = entry
+    typing.at = typing.text.len()
+}
+
+/// Adds what all the matching names have in common. When that is nothing, a second Tab lists them.
+priv fn Typing.complete(mut typing: Typing, names: Vec<str>) -> Event {
+    let word = typing.text[skip_back(typing.text, typing.at, true)..typing.at].clone()
+    let found = [name.clone() for name in names if name.starts_with(word)]
+    found.sort()
+    found.dedup()
+    if found.is_empty() { return .Waiting }
+    let shared = shared_start(found)
+    if shared > word.len() {
+        typing.insert(found[0][word.len()..shared])
+    } else if typing.choosing {
+        return .Listed(found)
+    }
+    typing.choosing = found.len() > 1
+    .Waiting
+}
+
+/// How many bytes all of `names` start with. They are sorted, so the first and the last differ the most.
+priv fn shared_start(names: Vec<str>) -> u64 {
+    let first = names[0]
+    let last = names[names.len() - 1]
+    let shared: u64 = 0
+    while shared < first.len() && shared < last.len() && first.byte(shared) == last.byte(shared) { shared += 1 }
+    first.floor_char_boundary(shared)
+}
+
+priv fn word_before(text: str, at: u64) -> u64 { skip_back(text, skip_back(text, at, false), true) }
+
+priv fn word_after(text: str, at: u64) -> u64 { skip_ahead(text, skip_ahead(text, at, false), true) }
+
+/// Goes back over the characters that are in a word, or over those that aren't.
+priv fn skip_back(text: str, from: u64, in_word: bool) -> u64 {
+    let at = from
+    while at > 0 {
+        let before = std.text.char_start_before(text, at)
+        if is_in_word(std.text.decode_char(text, before).c) != in_word { break }
+        at = before
+    }
+    at
+}
+
+priv fn skip_ahead(text: str, from: u64, in_word: bool) -> u64 {
+    let at = from
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if is_in_word(next.c) != in_word { break }
+        at += next.len
+    }
+    at
+}
+
+priv fn is_in_word(c: std.text.Char) -> bool { c == 95 || std.text.is_alphanumeric(c) }
+
+// Keys
+
+@derive(Eq, Show)
+priv enum Key {
+    Text(str), Tab, Enter, Cancel, EndOrDelete, Clear,
+    Backspace, Delete, CutToStart, CutToEnd, CutWord,
+    Left, Right, WordLeft, WordRight, Start, End, Older, Newer, PasteStart, PasteEnd,
+    Unknown,
+}
+
+/// The key at `at` and where the next one starts, or nothing if its last bytes haven't arrived.
+priv fn key_at(bytes: Vec<u8>, at: u64) -> Option<(Key, u64)> {
+    if at >= bytes.len() { return .None }
+    let next = at + 1
+    if is_printable(bytes[at]) { return text_at(bytes, at) }
+    let key: Key = match bytes[at] {
+        1 => .Start,
+        2 => .Left,
+        3 => .Cancel,
+        4 => .EndOrDelete,
+        5 => .End,
+        6 => .Right,
+        8 | 127 => .Backspace,
+        9 => if is_pasted_tab(bytes, at) { .Text(" ") } else { .Tab },
+        10 => .Enter,
+        11 => .CutToEnd,
+        12 => .Clear,
+        // Pasted text may have both, for one line break.
+        13 => {
+            if next < bytes.len() && bytes[next] == 10 { next += 1 }
+            .Enter
+        }
+        14 => .Newer,
+        16 => .Older,
+        21 => .CutToStart,
+        23 => .CutWord,
+        27 => return escape_at(bytes, at),
+        _ => .Unknown,
+    }
+    .Some((key, next))
+}
+
+priv fn is_printable(byte: u8) -> bool { byte >= 32 && byte != 127 }
+
+/// A person's Tab comes alone. One with text right after it was pasted.
+priv fn is_pasted_tab(bytes: Vec<u8>, at: u64) -> bool {
+    let end = at
+    while end < bytes.len() && bytes[end] == 9 { end += 1 }
+    end < bytes.len() && is_printable(bytes[end])
+}
+
+/// All the text up to the next key, so that a long paste is one insertion.
+priv fn text_at(bytes: Vec<u8>, at: u64) -> Option<(Key, u64)> {
+    let end = at
+    while end < bytes.len() && is_printable(bytes[end]) { end += 1 }
+    // A character can be split over two reads.
+    if end == bytes.len() { end = std.bytes.utf8_rewind_incomplete(bytes, end) }
+    if end <= at { return .None }
+    let text = ""
+    for c in std.text.from_utf8_lossy(bytes.view_of()[at..end]).chars() {
+        let is_control = c >= 128 && c < 160
+        if !is_control { std.text.push_char(mut text, c) }
+    }
+    .Some((.Text(text), end))
+}
+
+/// An arrow or another key that sends several bytes after an Escape.
+priv fn escape_at(bytes: Vec<u8>, at: u64) -> Option<(Key, u64)> {
+    let start = at + 1
+    // Some terminals send a second Escape for Alt.
+    while start < bytes.len() && bytes[start] == 27 { start += 1 }
+    if start >= bytes.len() { return .None }
+    let with_alt = start > at + 1
+    match bytes[start] {
+        98 => .Some((.WordLeft, start + 1)),
+        102 => .Some((.WordRight, start + 1)),
+        // `[` and `O`.
+        91 | 79 => sequence_at(bytes, start + 1, with_alt),
+        _ => .Some((.Unknown, if is_printable(bytes[start]) && bytes[start] < 128 { start + 1 } else { start })),
+    }
+}
+
+/// The rest of a sequence: numbers that say more about the key, then one character that ends it.
+priv fn sequence_at(bytes: Vec<u8>, start: u64, with_alt: bool) -> Option<(Key, u64)> {
+    let end = start
+    while end < bytes.len() && bytes[end] >= 32 && bytes[end] < 64 { end += 1 }
+    if end >= bytes.len() { return .None }
+    // Something else came in between, such as Ctrl-C.
+    if !is_printable(bytes[end]) || bytes[end] >= 128 { return .Some((.Unknown, end)) }
+    // The function keys of Linux's own console have a second `[`.
+    if bytes[end] == 91 { return if end + 1 < bytes.len() { .Some((.Unknown, end + 2)) } else { .None } }
+    let numbers = std.text.from_utf8_lossy(bytes.view_of()[start..end])
+    .Some((named_key(numbers, bytes[end], with_alt), end + 1))
+}
+
+priv fn named_key(numbers: str, last: u8, with_alt: bool) -> Key {
+    // 3 is Alt and 5 is Ctrl.
+    let by_word = with_alt || numbers == "1;3" || numbers == "1;5" || numbers == "3" || numbers == "5"
+    match last {
+        65 => .Older,
+        66 => .Newer,
+        67 => if by_word { .WordRight } else { .Right },
+        68 => if by_word { .WordLeft } else { .Left },
+        70 => .End,
+        72 => .Start,
+        126 => match numbers {
+            "1" | "7" => .Start,
+            "3" => .Delete,
+            "4" | "8" => .End,
+            "200" => .PasteStart,
+            "201" => .PasteEnd,
+            _ => .Unknown,
+        },
+        _ => .Unknown,
+    }
+}

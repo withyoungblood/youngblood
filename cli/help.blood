@@ -1,0 +1,247 @@
+/// What each command is called, takes and does. The help, the parser in command.blood and the suggestions for a mistyped
+/// word all read `topics` and `flags`, so a new command needs a `Topic` here and a case in `command_from`.
+namespace youngblood_cli
+
+/// A command, or a generator such as `generate scaffold`.
+pub struct Topic {
+    /// The words after `youngblood`.
+    pub path: str,
+    /// Another word for it, or empty.
+    pub also: str,
+    /// What follows it: `NAME` is required, `[NAME]` is not, and `NAME...` can be repeated. The parser counts with this.
+    pub takes: str,
+    /// One line without a full stop, short enough for a list.
+    pub about: str,
+    /// More to know, in lines of up to 80 characters, or empty.
+    pub more: str,
+    /// Names from `flags`.
+    pub flags: Vec<str>,
+    /// Commands to copy.
+    pub examples: Vec<str>,
+}
+
+/// An option. `value` is what follows it, or empty.
+/// `short` is one letter for it, such as `-d`.
+pub struct Flag { pub name: str, pub value: str, pub about: str, pub short: str = "" }
+
+pub fn topics() -> Vec<Topic> {
+    [
+        Topic {
+            path: "new", also: "", takes: "NAME", about: "create an app",
+            more: "The app gets its own folder and Git repository.\nPostgreSQL and MySQL need a server. SQLite does not.",
+            flags: ["--database", "--wasm", "--dry-run", "--library"],
+            examples: ["youngblood new bookshelf", "youngblood new shop --database=postgresql", "youngblood new maze --wasm"],
+        },
+        Topic {
+            path: "generate", also: "g", takes: "GENERATOR", about: "add a resource, migration, job or accounts",
+            more: "", flags: ["--dry-run"], examples: ["youngblood generate scaffold book title:text author:text:optional"],
+        },
+        Topic {
+            path: "generate scaffold", also: "", takes: "NAME FIELD:TYPE...", about: "add a resource: table, pages, API and tools",
+            more: "Use a singular NAME: book, not books.\n\nField types:\n${field_type_rows()}\n\nA field is required. To make it optional, add :optional.",
+            flags: ["--plural", "--dry-run"],
+            examples: [
+                "youngblood generate scaffold book title:text author:text:optional",
+                "youngblood generate scaffold loan borrower:text returned:flag book:reference",
+            ],
+        },
+        Topic {
+            path: "generate migration", also: "", takes: "NAME", about: "add a change to the database, in SQL",
+            more: "Write the SQL at the end of app.blood. It runs when the app starts.",
+            flags: ["--dry-run"], examples: ["youngblood generate migration add_isbn"],
+        },
+        Topic {
+            path: "generate job", also: "", takes: "NAME", about: "add work that runs in the background",
+            more: "The job is a file in background/. The file tells you how to queue it.",
+            flags: ["--dry-run"], examples: ["youngblood generate job send_reminder"],
+        },
+        Topic {
+            path: "generate authentication", also: "", takes: "", about: "add accounts and sign-in",
+            more: "Without accounts, everyone can change all records.\nExisting resources stay shared. In new resources, each record has an owner.",
+            flags: ["--dry-run"], examples: ["youngblood generate authentication"],
+        },
+        Topic {
+            path: "serve", also: "s", takes: "", about: "build and start the app",
+            more: "New migrations run first. To stop the app, press Ctrl-C.", flags: [], examples: ["youngblood serve"],
+        },
+        Topic {
+            path: "deploy", also: "", takes: "", about: "put the app on a server, with Kamal",
+            more: "The server and the domain are in config/deploy.yml. The first deploy asks for\nthem. The server needs Linux and SSH. This computer needs Docker and Kamal.\n\nOnly what is in the last Git commit is deployed.",
+            flags: ["--dry-run", "--yes"], examples: ["youngblood deploy", "youngblood deploy --dry-run"],
+        },
+        Topic {
+            path: "backup", also: "", takes: "COMMAND", about: "back up a deployed app that uses SQLite",
+            more: "The database and the uploaded files go to a bucket of Amazon S3, or of a\nservice that works like it.",
+            flags: [], examples: ["youngblood backup setup", "youngblood backup restore"],
+        },
+        Topic {
+            path: "backup setup", also: "", takes: "", about: "choose the bucket for the backup",
+            more: "It asks for the bucket and its keys, and tries them. The backup starts with the\nnext deploy. An empty server gets its data from the backup.",
+            flags: [], examples: ["youngblood backup setup"],
+        },
+        Topic {
+            path: "backup restore", also: "", takes: "", about: "put a copy from the backup on the server",
+            more: "It shows what it replaces, and asks first. The app stops for a moment.\nThe database from before stays on the server as a file. Files that the app\ndeleted in the last 30 days come back too.\nAn empty server does not need this. The next deploy gets the newest copy.",
+            flags: ["--at", "--dry-run"], examples: ["youngblood backup restore", "youngblood backup restore --at 2026-12-27T14:30"],
+        },
+        Topic {
+            path: "doctor", also: "", takes: "", about: "find problems with this computer or the app",
+            more: "It changes nothing. For each problem, it shows the command to correct it.\nIt fails if something that the app needs does not work.\nIn other folders, it checks only the tools.",
+            flags: [], examples: ["youngblood doctor"],
+        },
+        Topic {
+            path: "whiteboard", also: "", takes: "[stop]", about: "draw the app in the browser",
+            more: "The drawing is in whiteboard.html. You or a coding agent can change this file.\nThe whiteboard stops half an hour after you close the page.",
+            flags: [], examples: ["youngblood whiteboard", "youngblood whiteboard stop"],
+        },
+        Topic {
+            path: "update", also: "", takes: "", about: "update Youngblood and the app",
+            more: "In an app folder, this updates the command, the library and the migrations.\nIn other folders, it updates only the command. Your pages do not change.",
+            flags: ["--dry-run", "--library"], examples: ["youngblood update --dry-run"],
+        },
+        Topic {
+            path: "create-admin", also: "", takes: "EMAIL", about: "create an admin or reset the password",
+            more: "It shows a password. Use it to sign in at /admin.", flags: [], examples: ["youngblood create-admin you@example.com"],
+        },
+        Topic {
+            path: "console", also: "c", takes: "[EXPRESSION]", about: "show and change records",
+            more: "For examples, type help in the console.\nPut quotes around an expression with spaces:\n  youngblood console 'books.where(author: \"George Eliot\")'",
+            flags: ["--sandbox", "--json"], examples: ["youngblood console", "youngblood console books.count --json", "youngblood console --sandbox"],
+        },
+        Topic {
+            path: "version", also: "", takes: "", about: "show the versions",
+            more: "", flags: [], examples: ["youngblood version"],
+        },
+    ]
+}
+
+pub fn flags() -> Vec<Flag> {
+    [
+        Flag { name: "--database", short: "-d", value: "NAME", about: "$DATABASE_CHOICES (default: sqlite)" },
+        Flag { name: "--wasm", value: "", about: "add a page that runs WebAssembly, such as a game" },
+        Flag { name: "--dry-run", value: "", about: "show the changes, but do not make them" },
+        Flag { name: "--plural", value: "WORD", about: "the plural of NAME, if it is irregular" },
+        Flag { name: "--library", value: "SPEC", about: "use a different library: GIT-URL#BRANCH or GIT-URL#TAG" },
+        Flag { name: "--sandbox", value: "", about: "undo all changes when the console stops" },
+        Flag { name: "--at", value: "TIME", about: "go back to this time, in UTC (default: the newest copy)" },
+        Flag { name: "--yes", value: "", about: "do not ask before the first deploy" },
+        Flag { name: "--json", value: "", about: "show the answer as JSON" },
+    ]
+}
+
+/// What `youngblood` and `youngblood --help` show.
+pub fn overview() -> str {
+    """
+        Batteries-included full-stack framework for Blood by @markschellhas
+        for making web, desktop, iOS, Android, API and MCP apps.
+
+        Usage: youngblood COMMAND
+
+        Commands:
+        ${command_rows("")}
+
+        To start:
+          youngblood new bookshelf
+          cd bookshelf
+          youngblood generate scaffold book title:text author:text:optional
+          youngblood serve
+
+        For more about a command, run youngblood COMMAND --help.
+        """
+}
+
+/// What `--help` shows for one command.
+pub fn help_for(topic: Topic) -> str {
+    let parts: Vec<str> = ["${usage_of(topic)}\n  ${topic.about}"]
+    if !topic.more.is_empty() { parts.push(topic.more.clone()) }
+    if is_group(topic) { parts.push("${group_title(topic)}:\n${command_rows(topic.path)}") }
+    if !topic.flags.is_empty() { parts.push("Options:\n${flag_rows(topic)}") }
+    let title = if topic.examples.len() == 1 { "Example" } else { "Examples" }
+    parts.push("$title:\n${std.text.join(["  $e" for e in topic.examples], "\n")}")
+    if topic.path == "generate" { parts.push("For more about a generator, run youngblood generate GENERATOR --help.") }
+    std.text.join(parts, "\n\n")
+}
+
+pub fn usage_of(topic: Topic) -> str { "Usage: youngblood ${topic.path} ${topic.takes}".trim() }
+
+/// Whether another word has to follow, as in `generate scaffold` and `backup setup`.
+pub fn is_group(topic: Topic) -> bool { topic.path == "generate" || topic.path == "backup" }
+
+pub fn group_title(topic: Topic) -> str { if topic.path == "generate" { "Generators" } else { "Commands" } }
+
+/// The commands in `group`, which is empty, `generate` or `backup`, with what they do.
+priv fn command_rows(group: str) -> str {
+    rows([("${names_of(t)} ${t.takes}".trim(), t.about.clone()) for t in topics_in(group)])
+}
+
+/// The command and its other word, as in `serve, s`.
+priv fn names_of(topic: Topic) -> str {
+    if topic.also.is_empty() { last_word(topic.path) } else { "${last_word(topic.path)}, ${topic.also}" }
+}
+
+priv fn flag_rows(topic: Topic) -> str {
+    rows([("${if f.short.is_empty() { "" } else { "${f.short}, " }}${f.name} ${f.value}".trim(), f.about.clone()) for f in flags() if topic.flags.contains(f.name)])
+}
+
+pub fn field_type_rows() -> str { rows([(t.name.clone(), t.about.clone()) for t in field_types()]) }
+
+pub fn topics_in(group: str) -> Vec<Topic> {
+    let found: Vec<Topic> = []
+    for t in topics() {
+        let is_inside = if group.is_empty() { !t.path.contains(" ") } else { t.path.starts_with("$group ") }
+        if is_inside { found.push(t.clone()) }
+    }
+    found
+}
+
+pub fn last_word(path: str) -> str {
+    let words = path.split(" ")
+    words[words.len() - 1].clone()
+}
+
+/// Two columns, the second one aligned.
+priv fn rows(pairs: Vec<(str, str)>) -> str {
+    let width: u64 = 0
+    for (name, _) in pairs { width = std.num.max(width, name.len()) }
+    std.text.join(["  $name${spaces(width + 2 - name.len())}$about" for (name, about) in pairs], "\n")
+}
+
+/// ` Did you mean X?` for the choice that looks most like `word`, or nothing if none does.
+pub fn did_you_mean(word: str, choices: Vec<str>) -> str {
+    match closest(word, choices) { .Some(found) => " Did you mean $found?", .None => "" }
+}
+
+/// The choice that `word` is the start of, or the one with the fewest typing mistakes. Up to a third of the word may be wrong.
+pub fn closest(word: str, choices: Vec<str>) -> Option<str> {
+    if word.len() >= 3 {
+        for choice in choices { if choice.starts_with(word) { return .Some(choice.clone()) } }
+    }
+    let best: Option<str> = .None
+    let fewest = std.num.max(word.len() / 3, 1) + 1
+    for choice in choices {
+        let count = mistakes(word, choice)
+        if count < fewest && count < choice.len() {
+            fewest = count
+            best = .Some(choice.clone())
+        }
+    }
+    best
+}
+
+/// How many letters to add, remove, replace or swap with the next one to get from `a` to `b`.
+priv fn mistakes(a: str, b: str) -> u64 {
+    let before: Vec<u64> = []
+    let last: Vec<u64> = [i for i in 0..b.len() + 1]
+    for i in 1..a.len() + 1 {
+        let row: Vec<u64> = [i]
+        for j in 1..b.len() + 1 {
+            let is_same = a.byte(i - 1) == b.byte(j - 1)
+            let count = std.num.min(std.num.min(last[j], row[j - 1]) + 1, last[j - 1] + if is_same { 0 } else { 1 })
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { count = std.num.min(count, before[j - 2] + 1) }
+            row.push(count)
+        }
+        before = last
+        last = row
+    }
+    last[b.len()]
+}

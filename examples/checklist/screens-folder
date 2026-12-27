@@ -1,0 +1,13 @@
+#!/bin/bash
+# Prints the folder of the package native_screens, where its Swift and Kotlin code is. The build scripts of both phones use it.
+set -euo pipefail
+cd "$(dirname "$0")"
+[ -f package.lock ] || blood pkg lock >&2
+blood pkg fetch >&2
+# Blood keeps each package in a folder named after its hash in package.lock.
+hash="$(sed -n 's/.*hash: "blake3:\(.*\)".*/\1/p' package.lock)"
+for cache in "$HOME/Library/Caches/blood/v1/pkgs" "$HOME/.cache/blood/v1/pkgs"; do
+    [ ! -d "$cache/$hash" ] || { echo "$cache/$hash"; exit; }
+done
+echo "error: Can't find the package native_screens." >&2
+exit 1

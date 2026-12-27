@@ -1,0 +1,14 @@
+/// PostgreSQL for apps built with Youngblood. An app that uses SQLite doesn't depend on it.
+///
+/// It sets up Blood's own `sql.pg`, whose cryptography and TLS nobody has audited yet, as Blood's documentation says.
+Package {
+    name: "youngblood.postgres"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

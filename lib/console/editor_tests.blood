@@ -1,0 +1,292 @@
+namespace youngblood.console
+
+/// A terminal that notes on standard error when its mode changes.
+layer NotedTty: std.sys.Tty needs { std.sys.Stdio } {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize { std.sys.Winsize { rows: 24, cols: 20, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes("raw,")?
+        std.sys.TtyMode { words: [0u64; 9] }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes("restored,")? }
+}
+
+/// A terminal that can't change its mode.
+layer PlainTty: std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { fail unreadable() }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail unreadable() }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) {}
+}
+
+/// A terminal that throws away unread input when its mode changes, as real ones do.
+layer ForgetfulTty: std.sys.Tty needs { std.sys.Stdio } {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize { std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        forget()?
+        std.sys.TtyMode { words: [0u64; 9] }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { forget()? }
+}
+
+priv fn forget() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let lost = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut lost)? > 0 {}
+}
+
+/// Gives a few bytes at a time.
+layer SlowInput: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in_max(mut into, 5)? }
+    ..
+}
+
+/// Says that there is something to read from the terminal.
+layer AlwaysReady: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.push(std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: false, error: false })
+        1
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+/// Standard output that breaks.
+layer BrokenOutput: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { fail unreadable() }
+    ..
+}
+
+/// The line after `keys`, with `|` for the cursor.
+fn after(keys: str) -> str {
+    let history: Vec<str> = ["books.count", "tables"]
+    let typing = start_typing(history)
+    let unread = std.bytes.of_str(keys)
+    let _ = feed_typing(mut typing, mut unread, history, ["books", "book_lists", "where(", "größe", "grün"])
+    "${typing.text[..typing.at]}|${typing.text[typing.at..]}"
+}
+
+fn event_after(keys: str) -> Event {
+    let typing = start_typing([])
+    let unread = std.bytes.of_str(keys)
+    feed_typing(mut typing, mut unread, [], ["books", "book_lists", "book_lists"])
+}
+
+/// What happens after a paste of `text`, and the line then.
+fn pasted(text: str) -> (Event, str) {
+    let typing = start_typing([])
+    let unread = std.bytes.of_str("\x1b[200~$text\x1b[201~")
+    let event = feed_typing(mut typing, mut unread, [], ["books"])
+    (event, typing.text.clone())
+}
+
+test "keys move the cursor and change the line" {
+    assert after("books\x1b[D\x1b[Dx") == "boox|ks"
+    assert after("abc\x1b[Hx\x1b[Fy") == "xabcy|"
+    assert after("abc\x1bOHx\x1b[4~y") == "xabcy|"
+    assert after("abc\x01\x1b[3~\x04") == "|c"
+    assert after("abc\x02\x02\x06\x7f") == "a|c"
+    assert after("one two\x17") == "one |"
+    assert after("one two\x1b[1;5D\x0b") == "one |"
+    assert after("one two\x1bb\x15") == "|two"
+    assert after("one two\x01\x1b[1;3C") == "one| two"
+    assert after("one two\x1b\x1b[D") == "one |two"
+}
+
+test "keys at the ends of a line do nothing" {
+    assert after("\x1b[D\x1b[C\x7f\x1b[3~\x0b\x15\x17\x1bb\x1bf\x1b[B") == "|"
+    assert after("a\x1b[C\x1b[3~\x1bf") == "a|"
+}
+
+test "a character is moved over and deleted as a whole" {
+    assert after("aé😀\x7f") == "aé|"
+    assert after("å世\x1b[D\x1b[Db") == "b|å世"
+}
+
+test "the history keeps the line that was being typed" {
+    assert after("new\x1b[A") == "tables|"
+    assert after("new\x1b[A\x1b[A\x1b[A") == "books.count|"
+    assert after("new\x10\x10\x0e\x0e\x0e") == "new|"
+}
+
+test "tab completes the word before the cursor, and lists the names the second time" {
+    assert after("books.wh\t") == "books.where(|"
+    assert after("bo\t") == "book|"
+    assert after("g\t") == "gr|"
+    assert after("other\t") == "other|"
+    assert event_after("bo\t") is .Waiting
+    assert event_after("bo\t\t") == .Listed(["book_lists", "books"])
+}
+
+test "a pasted tab is a space, and control characters and unknown keys are ignored" {
+    assert after("id\tname") == "id name|"
+    assert after("a\x00\x1a\u{9b}b") == "ab|"
+    assert after("a\x1b[23~\x1b[[A\x1bOP\x1b[24;5~\x1bxb") == "ab|"
+}
+
+test "a character or a key can be split anywhere" {
+    let whole = std.bytes.of_str("é世\x1b[1;5Dx\x1bOFy")
+    let typing = start_typing([])
+    let unread: Vec<u8> = []
+    for byte in whole {
+        unread.push(byte)
+        assert feed_typing(mut typing, mut unread, [], []) is .Waiting
+    }
+    assert typing.text == "xé世y"
+    assert unread.is_empty()
+}
+
+test "ctrl-c works after a key that was cut off, and ctrl-d ends only an empty line" {
+    assert event_after("abc\x1b[1;\x03") == .Ended(.Cancelled)
+    assert event_after("\x1b\x03") == .Ended(.Cancelled)
+    assert event_after("\x04") == .Ended(.End)
+    assert event_after("a\x04") is .Waiting
+}
+
+test "a line wider than the terminal shows the part with the cursor" {
+    assert visible_part("> ", "books", 5, 80) == ("> books", 7)
+    assert visible_part("> ", "0123456789", 10, 8) == ("> 56789", 7)
+    assert visible_part("> ", "0123456789", 0, 8) == ("> 01234", 2)
+    assert visible_part("> ", "世界世界", 12, 8) == ("> 世界", 6)
+    assert visible_part("> ", "ab", 2, 2) == ("b", 1)
+    assert visible_part("> ", "ab", 2, 0) == ("", 0)
+}
+
+test "pasted lines come one after another, and the terminal is restored after each" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture, NotedTty } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("one\r\ntwo\nthree\x03")
+        let editor = Editor.new()
+        assert editor.read("> ", [])? == .Typed("one")
+        assert editor.read("> ", [])? == .Typed("two")
+        assert editor.read("> ", [])? == .Cancelled
+        assert editor.read("> ", [])? == .End
+        assert std.sys.Stdio.Capture.stderr_text()? == "raw,restored,raw,restored,raw,restored,raw,restored,"
+        assert editor.history == ["one", "two"]
+    }
+}
+
+test "what was typed or pasted before a line has run isn't lost" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("one\ntwo is long\nthree")
+        provide { ForgetfulTty, SlowInput } {
+            let editor = Editor.new()
+            assert editor.read("> ", [])? == .Typed("one")
+            assert editor.read("> ", [])? == .Typed("two is long")
+            assert editor.unread == std.bytes.of_str("three")
+        }
+    }
+}
+
+test "a line from a paste waits for the rest of it" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        // Without this, the first change of mode would throw everything away.
+        let editor = Editor.new()
+        editor.unread = std.bytes.of_str("\x1b[200~one\ntw")
+        std.sys.Stdio.Capture.feed_text("o\nthree\nfour\x1b[201~five")
+        provide { SlowInput, NotedTty } {
+            assert editor.read("> ", [])? == .Typed("one")
+            assert std.text.from_utf8_lossy(editor.unread).contains(PASTE_END)
+        }
+        provide { NotedTty } {
+            assert editor.read("> ", [])? == .Typed("two")
+            assert editor.read("> ", [])? == .Typed("three")
+            assert editor.is_pasting
+        }
+    }
+}
+
+test "pasted SQL is one statement up to its semicolon, and other pasted lines run one by one" {
+    assert pasted("DELETE FROM books\nWHERE id = 3") == (Event.Waiting, "DELETE FROM books\nWHERE id = 3")
+    assert pasted("DELETE FROM books -- all;\n\tWHERE id = 3\n") == (Event.Waiting, "DELETE FROM books -- all;\n WHERE id = 3\n")
+    assert pasted("SELECT ';\n', id\nFROM books;\nSELECT 2").0 == .Ended(.Typed("SELECT ';\n', id\nFROM books;"))
+    assert pasted("books.count\nbooks").0 == .Ended(.Typed("books.count"))
+    assert pasted("a\tb\x01\x1b[A\x7fc") == (Event.Waiting, "a bc")
+    assert event_after("\x1b[200~DELETE\x1b[201~\n") == .Ended(.Typed("DELETE"))
+}
+
+/// Asks the program to stop once the terminal is in raw mode.
+layer StoppedTty: std.sys.Tty needs { std.sys.Signals.TestControl, std.sys.Stdio } {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize { std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.Signals.Test.inject(.Term)
+        std.sys.TtyMode { words: [0u64; 9] }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes("restored,")? }
+}
+
+test "the terminal is restored when the program has to stop" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        provide { StoppedTty } {
+            std.sys.Stdio.Capture.set_tty(true)
+            let editor = Editor.new()
+            assert editor.read("> ", [])? == .End
+            assert std.sys.Stdio.Capture.stderr_text()? == "restored,"
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+    }
+}
+
+test "the terminal is restored when writing fails" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture, NotedTty } {
+        std.sys.Stdio.Capture.set_tty(true)
+        provide { BrokenOutput } {
+            let editor = Editor.new()
+            assert (try editor.read("> ", [])) is .Err(_)
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "raw,restored,"
+    }
+}
+
+test "the history has no repeats and no empty lines, and forgets the oldest" {
+    let history: Vec<str> = []
+    for line in ["a", "a", " ", "b", "a"] { remember(mut history, line) }
+    assert history == ["a", "b", "a"]
+    for i in 0..600 { remember(mut history, "$i") }
+    assert history.len() == MAX_HISTORY
+    assert history[0] == "100"
+}
+
+test "lines from a pipe are read without a prompt" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture, PlainTty } {
+        std.sys.Stdio.Capture.feed_text("one\r\n\ntwo")
+        let editor = Editor.new()
+        assert editor.read("> ", [])? == .Typed("one")
+        assert editor.read("> ", [])? == .Typed("")
+        assert editor.read("> ", [])? == .Typed("two")
+        assert editor.read("> ", [])? == .End
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a terminal that can't change its mode gives plain lines" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture, PlainTty } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("tables\n")
+        let editor = Editor.new()
+        assert editor.read("> ", [])? == .Typed("tables")
+        assert std.sys.Stdio.Capture.stderr_text()? == "> "
+    }
+}
+
+test "a line that is too long or isn't UTF-8 fails, and the next one is read" {
+    provide { AlwaysReady, std.sys.Signals.Test, std.sys.Stdio.Capture, NotedTty } {
+        let long = Vec.filled<u8>(MAX_LINE_BYTES + 1, 97)
+        std.sys.Stdio.Capture.feed(long)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed([255u8, 10u8])
+        std.sys.Stdio.Capture.feed_text("tables\n")
+        let editor = Editor.new()
+        assert (try editor.read("> ", [])) is .Err(_)
+        assert (try editor.read("> ", [])) is .Err(_)
+        assert editor.read("> ", [])? == .Typed("tables")
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed(long)
+        std.sys.Stdio.Capture.feed_text("\ntables\n")
+        assert (try editor.read("> ", [])) is .Err(_)
+        assert editor.read("> ", [])? == .Typed("tables")
+    }
+}

@@ -1,0 +1,105 @@
+/// The model. Everyone who uses the app can read and change every loan.
+namespace bookshelf.loans
+
+pub const CREATE_LOANS: str = """
+CREATE TABLE loans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    borrower TEXT NOT NULL,
+    is_returned INTEGER NOT NULL DEFAULT 0 CHECK (is_returned IN (0, 1)),
+    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX loans_by_book ON loans(book_id)
+"""
+
+pub const MAX_CHARS: u64 = 200
+
+@derive(sql.Row)
+pub struct Loan {
+    pub id: i64,
+    pub updated_at: i64,
+    pub borrower: str,
+    pub is_returned: bool,
+    pub book_id: i64,
+}
+
+/// What a person can fill in.
+pub struct LoanInput { pub borrower: str, pub is_returned: bool = false, pub book_id: Option<i64> = .None }
+
+pub fn list_loans() -> Vec<Loan> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, borrower, is_returned, book_id FROM loans ORDER BY borrower".query_as<Loan>()?
+}
+
+pub fn get_loan(id: i64) -> Loan
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, borrower, is_returned, book_id FROM loans WHERE id = $id".query_opt<Loan>()?)?
+}
+
+pub fn create_loan(input: LoanInput) -> Loan
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let loan = check(input)?
+    sql"""
+        INSERT INTO loans(borrower, is_returned, book_id)
+        VALUES(${loan.borrower}, ${loan.is_returned}, ${loan.book_id})
+        RETURNING id, updated_at, borrower, is_returned, book_id
+        """.returning_one<Loan>()?
+}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the loan has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_loan(id: i64, seen: Option<i64>, input: LoanInput) -> Loan
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let loan = check(input)?
+    // It grows with every change, even within a second.
+    let saved = sql"""
+        UPDATE loans SET borrower = ${loan.borrower}, is_returned = ${loan.is_returned}, book_id = ${loan.book_id}, updated_at = max(updated_at + 1, unixepoch())
+        WHERE id = $id AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, borrower, is_returned, book_id
+        """.query_opt<Loan>()?
+    if saved.is_none() {
+        let _ = get_loan(id)?
+        fail youngblood.outdated("This loan was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_loan(id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    let deleted = sql"DELETE FROM loans WHERE id = $id".exec()?
+    if deleted == 0 { fail youngblood.missing("That loan doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+priv fn check(input: LoanInput) -> LoanInput
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let loan = LoanInput { borrower: input.borrower.trim(), is_returned: input.is_returned, book_id: input.book_id }
+    if loan.borrower.is_empty() { fail youngblood.invalid("Enter a borrower.") }
+    if loan.book_id.is_none() { fail youngblood.invalid("Choose a book.") }
+    if std.text.char_count(loan.borrower) > MAX_CHARS {
+        fail youngblood.invalid("Each field can have up to $MAX_CHARS characters.")
+    }
+    if loan.book_id is .Some(id) {
+        // The book may be gone by now.
+        let _ = try { bookshelf.books.get_book(id)? } catch {
+            youngblood.Refusal { .. } => fail youngblood.invalid("Choose a book that exists."),
+            _ => ?,
+        }
+    }
+    loan
+}
+
+/// Refuses if there is no such loan.
+priv fn found(move maybe: Option<Loan>) -> Loan fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(loan) => loan,
+        .None => fail youngblood.missing("That loan doesn't exist."),
+    }
+}

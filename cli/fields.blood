@@ -1,0 +1,122 @@
+/// A resource's fields, as in `author:text:optional`.
+namespace youngblood_cli
+
+@derive(Eq, Show)
+pub enum Kind {
+    Text,
+    LongText,
+    Number,
+    Flag,
+    Time,
+    /// The id of an uploaded file, which the library stores.
+    File,
+    /// Points at another resource. `title` is the column that names one of them, or empty if it has none. Without an
+    /// owner, everyone can change those, and their functions don't take who asks.
+    Reference { target: Names, title: str, has_owner: bool = true },
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    /// As the person typed it, such as `returned`.
+    pub name: str,
+    /// Its column, such as `is_returned`.
+    pub column: str,
+    pub kind: Kind,
+    pub is_optional: bool,
+}
+
+/// A resource that the app already has. `title` is the column that names one record, or empty if it has none.
+pub struct Known { pub names: Names, pub title: str, pub has_owner: bool = true }
+
+/// `also` has the words that other tools use for it.
+pub struct FieldType { pub name: str, pub about: str, pub also: str }
+
+/// Every type that `parse_field` knows, for the help and the suggestions.
+pub fn field_types() -> Vec<FieldType> {
+    [
+        FieldType { name: "text", about: "one line of text", also: "string str varchar" },
+        FieldType { name: "longtext", about: "more than one line of text", also: "textarea" },
+        FieldType { name: "number", about: "a whole number", also: "integer int bigint" },
+        FieldType { name: "flag", about: "yes or no", also: "boolean bool" },
+        FieldType { name: "time", about: "a date and time", also: "datetime date timestamp" },
+        FieldType { name: "file", about: "an uploaded file (the app needs accounts)", also: "attachment image upload" },
+        FieldType { name: "reference", about: "a record of the resource with the same name", also: "references belongs_to" },
+    ]
+}
+
+/// What to say about a type that doesn't exist.
+priv fn no_type(word: str) -> Problem {
+    let hint = did_you_mean(word, [t.name.clone() for t in field_types()])
+    for t in field_types() { if t.also.split(" ").contains(word) { hint = " Did you mean ${t.name}?" } }
+    problem("there is no field type $word.$hint\n\nField types:\n${field_type_rows()}")
+}
+
+pub fn parse_fields(words: Vec<str>, known: Vec<Known>) -> Vec<Field> fails { Problem } {
+    if words.is_empty() { fail problem("the resource needs a field. Example: title:text") }
+    let fields: Vec<Field> = []
+    for word in words {
+        let field = parse_field(word, known)?
+        if fields.any({ f => f.column == field.column }) { fail problem("two fields have the name ${field.column}. Change one name.") }
+        fields.push(field)
+    }
+    fields
+}
+
+/// Columns that every table gets.
+priv const OWN_COLUMNS: str = "id owner_id created_at updated_at"
+
+priv fn parse_field(word: str, known: Vec<Known>) -> Field fails { Problem } {
+    let parts = word.split(":")
+    let name = parts[0].clone()
+    if parts.len() < 2 { fail problem("$name needs a type. Example: $name:text\n\nField types:\n${field_type_rows()}") }
+    if parts.len() > 3 || (parts.len() == 3 && parts[2] != "optional") { fail problem("$word is not correct. Use $name:${parts[1]} or $name:${parts[1]}:optional.") }
+    let is_optional = parts.len() == 3
+    check_word(name, "a field")?
+    let (kind, column) = match parts[1] {
+        "text" => (Kind.Text, name.clone()),
+        "longtext" => (Kind.LongText, name.clone()),
+        "number" => (Kind.Number, name.clone()),
+        "flag" => (Kind.Flag, if name.starts_with("is_") { name.clone() } else { "is_$name" }),
+        "time" => (Kind.Time, if name.ends_with("_at") { name.clone() } else { "${name}_at" }),
+        "file" => (Kind.File, "${name}_id"),
+        "reference" => {
+            let .Some(at) = known.find_index({ k => k.names.one == name }) else {
+                fail problem("there is no resource $name. Create it first: youngblood generate scaffold $name title:text")
+            }
+            (Kind.Reference { target: known[at].names.clone(), title: known[at].title.clone(), has_owner: known[at].has_owner }, "${name}_id")
+        }
+        other => fail no_type(other),
+    }
+    if kind == .Flag && is_optional { fail problem("$name is a flag, and a flag cannot be optional. Delete :optional.") }
+    if BLOOD_WORDS.split(" ").contains(column) || OWN_COLUMNS.split(" ").contains(column) {
+        fail problem("Youngblood or Blood uses the name $column. Use a different name for $name.")
+    }
+    if is_sql_word(column) { fail problem("SQL uses the word $column. Use a different name. Example: my_$column") }
+    for secret in ["password", "secret", "token", "hash"] {
+        if column.contains(secret) { fail problem("$column looks like a secret, and the pages show all fields. Use a different name, or write this field by hand.") }
+    }
+    Field { name, column, kind, is_optional }
+}
+
+pub fn Field.is_text(f: Field) -> bool { f.kind is .Text | .LongText }
+
+/// Whether it holds the id of another record, which has to be the person's own.
+pub fn Field.is_link(f: Field) -> bool { f.kind is .File | .Reference { .. } }
+
+/// Whether it is stored as a number that can be missing from a form.
+pub fn Field.is_number(f: Field) -> bool { f.kind is .Number | .Time | .File | .Reference { .. } }
+
+/// What the forms and messages call it.
+pub fn Field.label(f: Field) -> str {
+    match f.kind {
+        .Flag if f.name.starts_with("is_") => label_of("${f.name[3..f.name.len()]}"),
+        .Time if f.name.ends_with("_at") => label_of("${f.name[0..f.name.len() - 3]}"),
+        _ => label_of(f.name),
+    }
+}
+
+/// The field that names a record: the first required line of text.
+pub fn title_of(fields: Vec<Field>) -> Option<Field> {
+    for f in fields { if f.kind == .Text && !f.is_optional { return .Some(f.clone()) } }
+    .None
+}

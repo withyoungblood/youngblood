@@ -1,0 +1,394 @@
+/// The databases that an app can use, and everything in the templates that differs between them.
+///
+/// An app has the SQL of its own database. Which one that is can be read from the packages in its package.blood.
+namespace youngblood_cli
+
+@derive(Copy, Eq, Show)
+pub enum Database { Sqlite, Postgres, Mysql }
+
+/// What the help and the messages offer.
+priv const DATABASE_CHOICES: str = "sqlite, postgresql or mysql"
+
+/// The words that `--database` takes. Rails and others say `postgres` and `sqlite3` as well.
+priv const DATABASES: str = "sqlite postgresql postgres mysql"
+
+pub fn Database.parse(word: str) -> Database fails { Problem } {
+    match word {
+        "" | "sqlite" | "sqlite3" => .Sqlite,
+        "postgresql" | "postgres" => .Postgres,
+        "mysql" => .Mysql,
+        _ => fail problem("Youngblood cannot use the database $word.${did_you_mean(std.text.lower(word), DATABASES.split(" "))} Use $DATABASE_CHOICES."),
+    }
+}
+
+/// The database of the app with this package.blood.
+pub fn Database.of_app(package: str) -> Database {
+    for database in [Database.Postgres, Database.Mysql] {
+        if package.contains("name: \"${database.package()}\"") { return database }
+    }
+    .Sqlite
+}
+
+/// The database of the app in the current folder.
+priv fn app_database() -> Database needs { std.sys.Fs } { Database.of_app(std.sys.Fs.read_text("package.blood") ?? "") }
+
+/// The package that holds what Youngblood needs for this database. For SQLite, that is the library itself.
+pub fn Database.package(database: Database) -> str {
+    match database { .Sqlite => "youngblood", .Postgres => "youngblood.postgres", .Mysql => "youngblood.mysql" }
+}
+
+/// The folder of that package in Youngblood's repository.
+pub fn Database.folder(database: Database) -> str {
+    match database { .Sqlite => "lib", .Postgres => "databases/postgres", .Mysql => "databases/mysql" }
+}
+
+pub fn Database.label(database: Database) -> str {
+    match database { .Sqlite => "SQLite", .Postgres => "PostgreSQL", .Mysql => "MySQL" }
+}
+
+/// The command that makes the database of a new app. SQLite needs none, because the app makes the file itself.
+priv fn create_command(database: Database, app: str) -> str {
+    match database { .Sqlite => "", .Postgres => "createdb $app", .Mysql => "mysqladmin -u root create $app" }
+}
+
+priv fn url_scheme(database: Database) -> str { if database == .Mysql { "mysql" } else { "postgres" } }
+
+/// What `new` says about the database, or nothing for SQLite.
+pub fn about_database(database: Database, app: str) -> str {
+    if database == .Sqlite { return "" }
+    let note = if database == .Mysql { " Add -p if root has a password." } else { "" }
+    """
+        The app uses ${database.label()}. Create its database before you start the app.$note
+
+          ${create_command(database, app)}
+
+        To use a different server or user, change config/database.yml.
+        """
+}
+
+/// The layer in main.blood that opens the database.
+priv fn open_layer(database: Database) -> str {
+    if database == .Sqlite { "sql.sqlite.Open(settings.database, .{})" } else { "${database.package()}.Open(settings.database)" }
+}
+
+/// What to know about a migration that someone writes by hand.
+priv fn migration_note(database: Database) -> str {
+    match database {
+        .Sqlite => "",
+        .Postgres => " Use PostgreSQL's SQL.",
+        .Mysql => " Use MySQL's SQL. Put only one change in each migration, because MySQL cannot undo a migration that fails.",
+    }
+}
+
+// A new app.
+
+/// Blood's packages that only one database needs. An app has none of the others' in its package.lock, so it never downloads or
+/// builds them. MySQL's driver is all in Youngblood's repository.
+priv fn drivers() -> Vec<(Database, str)> {
+    [(.Sqlite, "sql.sqlite"), (.Sqlite, "bsqlite"), (.Postgres, "sql.pg"), (.Postgres, "pg"), (.Postgres, "pool")]
+}
+
+/// LOCKED_PACKAGES without the drivers, except the one for `database`.
+pub fn locked_packages(database: Option<Database>) -> str {
+    let start = "    LockedDep {\n"
+    let end = "  ]\n}\n"
+    let parts = LOCKED_PACKAGES.replace(end, "").split(start)
+    let made = parts[0].clone()
+    for i in 1..parts.len() {
+        let name = quoted_after(parts[i], "name:") ?? ""
+        if !drivers().any({ d => d.1 == name && database != .Some(d.0) }) { made.push("$start${parts[i]}") }
+    }
+    "$made$end"
+}
+
+/// The parts of a new app's files that depend on the database. They hold placeholders of their own, so they come first.
+priv fn database_values(database: Database, library: Library) -> Vec<(str, str)> {
+    let values: Vec<(str, str)> = [("framework", database.package())]
+    if database == .Sqlite {
+        for value in [
+            ("database_dep", "        Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }\n"),
+            ("database_grants", "        Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Stdio] }\n"),
+            ("create_database", ""), ("agents_database", ""), ("map_database", ""),
+            ("ignored_files", "*.db-files"), ("files", "<<app>>.db-files"),
+            ("database_setting", "| `<<APP>>_ENV` | The section of `config/database.yml` to use, normally `development` |\n| `<<APP>>_DB` | The database file, instead of the one in `config/database.yml` |\n"),
+        ] { values.push((value.0.clone(), value.1.clone())) }
+        return values
+    }
+    for value in [
+        ("database_dep", """
+                    Dep {
+                        name: "${database.package()}"
+                        source: ${library.source(database.folder())}
+                        caps: [${if database == .Mysql { ".Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty" } else { ".Clock, .Env, .Fs, .Net, .Random" }}]
+                    }
+
+            """),
+        ("database_grants", grants(database)),
+        ("create_database", """
+            The records are in ${database.label()}. Create the database once, on a server that runs on this computer:
+
+            ```bash
+            ${create_command(database, "<<app>>")}
+            ```
+
+            Then start the app:
+
+
+            """),
+        ("agents_database", """
+
+            - The database is ${database.label()}. Queries and migrations are in its SQL. `blood test` needs a server: the one in
+              the section `test` of `config/database.yml`, or in `TEST_DATABASE_URL`. Every test gets an empty database there and drops it at the end.
+            """),
+        ("ignored_files", "/<<app>>-files"), ("files", "<<app>>-files"),
+        ("map_database", " The database is ${database.label()}, through the package ${database.package()}."),
+        ("database_setting", """
+            | `<<APP>>_ENV` | The section of `config/database.yml` to use, normally `development` |
+            | `<<APP>>_DB` | The address of the database, instead of `config/database.yml`. It looks like `${url_scheme(database)}://user:password@host/<<app>>` |
+            | `DATABASE_URL` | The same, where a host sets it. `<<APP>>_DB` comes first |
+            | `TEST_DATABASE_URL` | The address of the server for `blood test`, instead of the section `test` |
+
+            """),
+    ] { values.push((value.0.clone(), value.1.clone())) }
+    values
+}
+
+/// What the packages behind the database's one may access. Blood wants one line for each, and the lines for `http` have `tls`.
+priv fn grants(database: Database) -> str {
+    if database != .Postgres { return "" }
+    concat(["        Grant { via: [\"youngblood.postgres\", \"$name\"], caps: [.Clock, .Fs, .Net, .Random] }\n" for name in ["sql.pg", "pg"]])
+}
+
+// config/database.yml, which lib/database_file.blood reads.
+
+priv fn database_file(database: Database) -> str {
+    if database == .Sqlite { return SQLITE_FILE.clone() }
+    let is_mysql = database == .Mysql
+    let values: Vec<(str, str)> = [
+        ("label", database.label()), ("host", if is_mysql { "127.0.0.1" } else { "localhost" }), ("port", if is_mysql { "3306" } else { "5432" }),
+        ("user", if is_mysql { "root" } else { "# empty means your user name on this computer" }),
+        ("made", if is_mysql { "a database" } else { "a schema" }), ("system", if is_mysql { "mysql" } else { "postgres" }),
+        ("option", if is_mysql { "ssl-mode=DISABLED" } else { "sslmode=disable" }),
+    ]
+    let text = SERVER_FILE.clone()
+    for (name, value) in values { text = text.replace("<<database_$name>>", value) }
+    text
+}
+
+priv const SQLITE_FILE: str = r#"# The SQLite file that the app keeps its records in. The app creates it. Uploaded files go in a folder next to it.
+#
+# The app uses development, unless you start it with <<APP>>_ENV=production.
+# If <<APP>>_DB is set, it comes before this file.
+
+development:
+  database: <<app>>.db
+
+production:
+  database: <<app>>_production.db
+
+# There is no section for tests. Each one gets an empty database in memory.
+"#
+
+priv const SERVER_FILE: str = r#"# The <<database_label>> database that the app keeps its records in.
+#
+# The app uses development, unless you start it with <<APP>>_ENV=production.
+# If <<APP>>_DB or DATABASE_URL has an address, that comes before this file.
+#
+# This file is in Git, so keep passwords out of it. A value such as $<<APP>>_DATABASE_PASSWORD is read from the
+# environment variable with that name.
+
+development:
+  host: <<database_host>>
+  port: <<database_port>>
+  database: <<app>>
+  username: <<database_user>>
+  password:
+
+# Each test makes <<database_made>> of its own on this server, and drops it at the end.
+test:
+  host: <<database_host>>
+  port: <<database_port>>
+  database: <<database_system>>
+  username: <<database_user>>
+  password:
+
+production:
+  host: <<database_host>>
+  port: <<database_port>>
+  database: <<app>>_production
+  username: <<app>>
+  password: $<<APP>>_DATABASE_PASSWORD
+  # A server on another computer has to use TLS. For one without it, on a network that you trust:
+  # options: <<database_option>>
+"#
+
+priv fn main_template(database: Database) -> str { if database == .Sqlite { MAIN_BLOOD } else { SERVER_MAIN_BLOOD.replace("<<Database>>", if database == .Mysql { "Mysql" } else { "Postgres" }) } }
+
+/// For a database on a server. Opening it can fail for many reasons, so the database's package says which.
+priv const SERVER_MAIN_BLOOD: str = r#"namespace <<app>>
+
+/// `<<app>>` serves the app, `<<app>> create-admin EMAIL` makes an admin, and `<<app>> mcp` serves MCP over stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            // Reads the settings. The address of the database is in config/database.yml.
+            let settings = youngblood.prepare_for("<<app>>", .<<Database>>)?
+            try {
+                provide {
+                    <<framework>>.Open(settings.database), std.tasks.PoolTasks, youngblood.mail.FromSettings(settings.mail.clone()), <<App>>,
+                } {
+                    youngblood.run(settings)
+                }
+            } catch { e => { std.sys.Stdio.eprintln("error: ${<<framework>>.explain(settings.database, e)}"); 1 } }
+        } catch { youngblood.BadSettings { message } => { std.sys.Stdio.eprintln("error: $message"); 1 } }
+    }
+}
+"#
+
+// Tests.
+
+/// What a test provides to get an empty database. A server is reached with the real clock and network, so those are provided
+/// outside the ones that stand in for them.
+priv fn test_values_of(database: Database, migrations: str) -> Vec<(str, str)> {
+    if database == .Sqlite { return [("test_start", "provide { "), ("test_memory", ", sql.sqlite.MemoryWith(migrations: $migrations)"), ("test_end", "")] }
+    [("test_start", "provide { std.sys.Host } { provide { ${database.package()}.Test(youngblood.test_database(.${if database == .Mysql { "Mysql" } else { "Postgres" }})?, $migrations), "), ("test_memory", ""), ("test_end", " }")]
+}
+
+/// Stores a record that points at others that aren't there.
+priv fn test_insert(database: Database, table: str, links: Vec<str>, has_owner: bool) -> str {
+    let insert = if has_owner { "INSERT INTO <<many>>(owner_id, <<columns>>) VALUES(1, <<test_values>>)" } else { "INSERT INTO <<many>>(<<columns>>) VALUES(<<test_values>>)" }
+    let before = match database {
+        .Sqlite => "PRAGMA foreign_keys = OFF",
+        .Postgres => "ALTER TABLE $table ${std.text.join(["DROP CONSTRAINT ${foreign_key_name(table, c)}" for c in links], ", ")}",
+        // This setting is one of the connection, so both statements need the same one.
+        .Mysql => return """
+                    sql.tx_write(|mut tx: sql.Tx| -> () {
+                        let _ = tx.exec(sql"SET foreign_key_checks = 0")?
+                        let _ = tx.exec(sql"$insert")?
+                        let _ = tx.exec(sql"SET foreign_key_checks = 1")?
+                    })?
+
+            """,
+    }
+    "        let _ = sql\"$before\".exec()?\n        let _ = sql\"$insert\".exec()?\n"
+}
+
+/// What PostgreSQL calls the foreign key of a column. It shortens the longer of the two names to stay within 63 bytes.
+priv fn foreign_key_name(table: str, column: str) -> str {
+    let (a, b) = (table.len(), column.len())
+    while a + b > 57 { if a > b { a -= 1 } else { b -= 1 } }
+    "${table[0..a]}_${column[0..b]}_fkey"
+}
+
+// The table and the model.
+
+priv fn integer_type(database: Database) -> str { if database == .Sqlite { "INTEGER" } else { "BIGINT" } }
+
+priv fn text_type(database: Database, is_long: bool) -> str {
+    if database != .Mysql { "TEXT" } else if is_long { "MEDIUMTEXT" } else { "VARCHAR(255)" }
+}
+
+/// MySQL wants brackets around the default of a long text.
+priv fn empty_text(database: Database, is_long: bool) -> str { if database == .Mysql && is_long { "('')" } else { "''" } }
+
+/// The time in Unix seconds.
+priv fn sql_now(database: Database) -> str {
+    match database { .Sqlite => "unixepoch()", .Postgres => "floor(extract(epoch FROM clock_timestamp()))::bigint", .Mysql => "unix_timestamp()" }
+}
+
+/// What follows a column to make it point at another table. MySQL ignores this there, and gets `foreign_key_lines`.
+priv fn references_table(database: Database, target: str, on_delete: str) -> str {
+    if database == .Mysql { "" } else { " REFERENCES $target(id)${if on_delete.is_empty() { "" } else { " ON DELETE $on_delete" }}" }
+}
+
+/// `links` has the column, the table that it points at, and what happens when that record is deleted.
+priv fn foreign_key_lines(database: Database, links: Vec<(str, str, str)>) -> str {
+    if database != .Mysql { return "" }
+    // When a person is deleted, MySQL may get to their files before the records that hold those. It checks at once, so a record
+    // that needs a file has to go with it.
+    concat([",\n    FOREIGN KEY ($column) REFERENCES $target(id) ON DELETE ${if on_delete.is_empty() { "CASCADE" } else { on_delete.clone() }}" for (column, target, on_delete) in links])
+}
+
+/// What follows the bracket that ends a table.
+priv fn table_options(database: Database) -> str {
+    if database == .Mysql { " ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs" } else { "" }
+}
+
+/// What to know about the table of a resource, above its SQL.
+priv fn table_note(database: Database, fields: Vec<Field>) -> str {
+    if database != .Mysql || !fields.any({ f => f.kind == .File && !f.is_optional }) { return "" }
+    "/// Deleting a file deletes the <<many_words>> that need it. Without that, MySQL refuses to delete a person who has both.\n"
+}
+
+/// SQLite takes a name of any length, and the others up to 63 or 64 bytes. `number` keeps two shortened ones apart.
+priv fn index_name(database: Database, name: str, number: u64) -> str {
+    if database == .Sqlite || name.len() <= 63 { name.clone() } else { "${name[0..58]}_$number" }
+}
+
+/// The parts of a resource's model that depend on the database. They hold placeholders of their own.
+priv fn model_values(database: Database) -> Vec<(str, str)> {
+    let id = match database {
+        .Sqlite => "INTEGER PRIMARY KEY AUTOINCREMENT",
+        .Postgres => "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+        .Mysql => "BIGINT AUTO_INCREMENT PRIMARY KEY",
+    }
+    [
+        ("insert", if database == .Mysql { INSERT_AND_READ } else { INSERT_RETURNING }),
+        ("save", if database == .Mysql { SAVE_AND_READ } else { SAVE_RETURNING }),
+        ("larger", if database == .Sqlite { "max" } else { "greatest" }),
+        ("sql_id", id), ("sql_integer", integer_type(database)), ("sql_now", sql_now(database)),
+    ]
+}
+
+priv const INSERT_RETURNING: str = r##"    sql"""
+        INSERT INTO <<many>>(<<insert_columns>>)
+        VALUES(<<insert_values>>)
+        RETURNING id, updated_at, <<columns>>
+        """.returning_one<<<Kind>>>()?
+"##
+
+priv const SAVE_RETURNING: str = r##"    let saved = sql"""
+        UPDATE <<many>> SET <<update_values>>, updated_at = <<larger>>(updated_at + 1, <<sql_now>>)
+        WHERE id = $id<<and_writable>> AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, <<columns>>
+        """.query_opt<<<Kind>>>()?
+"##
+
+/// MySQL has no RETURNING. The transaction keeps both statements on one connection, which `last_insert_id` belongs to.
+priv const INSERT_AND_READ: str = r##"    sql.tx_write(|mut tx: sql.Tx| -> <<Kind>> {
+        let _ = tx.exec(sql"""
+            INSERT INTO <<many>>(<<insert_columns>>)
+            VALUES(<<insert_values>>)
+            """)?
+        tx.query_one<<<Kind>>>(sql"SELECT id, updated_at, <<columns>> FROM <<many>> WHERE id = last_insert_id()")?
+    })?
+"##
+
+/// The record stays locked until the transaction ends, so what is read is what was saved.
+priv const SAVE_AND_READ: str = r##"    let saved = sql.tx_write(|mut tx: sql.Tx| -> Option<<<Kind>>> {
+        let count = tx.exec(sql"""
+            UPDATE <<many>> SET <<update_values>>, updated_at = <<larger>>(updated_at + 1, <<sql_now>>)
+            WHERE id = $id<<and_writable>> AND updated_at = coalesce($seen, updated_at)
+            """)?
+        if count == 0 { .None } else { tx.query_opt<<<Kind>>>(sql"SELECT id, updated_at, <<columns>> FROM <<many>> WHERE id = $id")? }
+    })?
+"##
+
+// Names.
+
+/// What the database can't read as the name of a table or column without quotes, besides SQL_WORDS. The first list is from
+/// `pg_get_keywords()` in PostgreSQL 16, with the columns that every table has there. The second is from
+/// `information_schema.keywords` in MySQL 8.0.
+priv const POSTGRES_WORDS: str = "analyse analyze any array asc asymmetric authorization binary both column concurrently cross current_catalog current_role current_schema current_user desc do end false fetch for freeze full grant ilike initially inner lateral leading left like localtime localtimestamp natural offset only outer overlaps placing right session_user similar some symmetric system_user tablesample trailing true user variadic verbose window with tableoid xmin cmin xmax cmax ctid"
+priv const MYSQL_WORDS: str = "accessible analyze asc asensitive before bigint binary blob both by call cascade change char character column condition continue convert cross cube cume_dist current_user cursor database databases day_hour day_microsecond day_minute day_second dec decimal declare delayed dense_rank desc describe deterministic distinctrow div double dual each elseif empty enclosed escaped exit explain false fetch first_value float float4 float8 for force fulltext function generated get grant grouping groups high_priority hour_microsecond hour_minute hour_second ignore infile inner inout insensitive int int1 int2 int3 int4 int8 integer interval io_after_gtids io_before_gtids iterate json_table key keys kill lag last_value lateral lead leading leave left like linear lines load localtime localtimestamp lock long longblob longtext loop low_priority master_bind master_ssl_verify_server_cert match maxvalue mediumblob mediumint mediumtext middleint minute_microsecond minute_second mod modifies natural no_write_to_binlog nth_value ntile numeric of optimize optimizer_costs option optionally out outer outfile over partition percent_rank precision procedure purge range rank read read_write reads real recursive regexp release rename repeat replace require resignal restrict return revoke right rlike row row_number rows schema schemas second_microsecond sensitive separator show signal smallint spatial specific sql sql_big_result sql_calc_found_rows sql_small_result sqlexception sqlstate sqlwarning ssl starting stored straight_join system terminated tinyblob tinyint tinytext trailing trigger true undo unlock unsigned usage use utc_date utc_time utc_timestamp varbinary varchar varcharacter varying virtual while window with write xor year_month zerofill"
+
+/// Refuses names that only this database keeps for itself. `parse_fields` and `Names.of` have checked the rest.
+pub fn check_names(database: Database, names: Names, fields: Vec<Field>) fails { Problem } {
+    let words = match database { .Sqlite => return, .Postgres => POSTGRES_WORDS, .Mysql => MYSQL_WORDS }.split(" ")
+    if words.contains(names.many) || (database == .Postgres && names.many.starts_with("pg_")) {
+        fail problem("${database.label()} uses the table name ${names.many}. Use a different name, or give a different plural with --plural.")
+    }
+    for f in fields {
+        if words.contains(f.column) { fail problem("${database.label()} uses the word ${f.column}. Use a longer name, such as my_${f.column}.") }
+    }
+}

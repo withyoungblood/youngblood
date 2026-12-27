@@ -1,0 +1,19 @@
+/// The Mac app. It is a package of its own, so that the server builds without the windowing code.
+Package {
+    name: "bookshelf.desktop"
+    version: "0.1.0"
+    entry: "bookshelf.desktop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bookshelf.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep {
+            name: "youngblood.desktop"
+            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/desktop" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+        // The window and the Keychain, which only `main` can provide.
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,67 @@
+/// A small app of its own, so that these tests show what the package needs from one: nothing but its `Msg` and its names for fields.
+namespace native_screens
+
+enum Msg { Open(i64), Add, Close, Save, Again }
+
+@derive(Copy, Eq)
+enum Field { Title, Due, Done }
+
+priv fn list() -> Screen<Msg, Field> {
+    let items: Vec<Item<Msg, Field>> = [Item { key: "one", label: "Milk", control: .Row { about: "Today", press: .Open(1) } }]
+    Screen {
+        key: "list", title: "To do", refresh: .Some(.Again), sections: [Section { key: "all", items }]
+        action: .Some(Button { key: "add", label: "Add", role: .Add, press: .Add })
+    }
+}
+
+priv fn form() -> Screen<Msg, Field> {
+    let items: Vec<Item<Msg, Field>> = [
+        Item { key: "title", label: "Title", control: .Text { to: .Title, value: "", hint: "", writes: .Words } }
+        Item { key: "due", label: "Due", control: .Time { to: .Due, seconds: .None, is_optional: true } }
+        Item { key: "done", label: "Done", control: .Switch { to: .Done, on: false } }
+    ]
+    Screen {
+        key: "form", title: "New", sections: [Section { key: "fields", items }], submit: "save"
+        close: .Some(Button { key: "close", label: "Cancel", role: .Cancel, press: .Close })
+        action: .Some(Button { key: "save", label: "Save", role: .Confirm, press: .Save })
+    }
+}
+
+test "a press gives back the app's own message" {
+    let shown = Screens<Msg, Field> { stack: [list()] }
+    assert shown.used("one", "") is .Some(.Pressed(.Open(id))) && id == 1
+    assert shown.used("add", "") is .Some(.Pressed(.Add))
+    assert shown.used("refresh", "") is .Some(.Pressed(.Again))
+    assert shown.used("back", "") is .None && shown.used("gone", "") is .None
+}
+
+test "a control says which field changed, and what it holds" {
+    let shown = Screens<Msg, Field> { stack: [list()], sheet: .Some(form()) }
+    assert shown.used("title", "Bread") is .Some(.Wrote { to, text }) && to == .Title && text == "Bread"
+    assert shown.used("due", "60") is .Some(.Chose { to, number }) && to == .Due && number == .Some(60)
+    assert shown.used("due", "") is .Some(.Chose { number, .. }) && number is .None
+    assert shown.used("due", "soon") is .None
+    assert shown.used("done", "1") is .Some(.Switched { to, on }) && to == .Done && on
+    assert shown.used("one", "") is .None // it is under the sheet
+}
+
+test "a question comes before the rest of its screen" {
+    let asking = form()
+    asking.question = .Some(Question { words: "Discard it?", answers: [Button { key: "yes", label: "Discard", role: .Destructive, press: .Close }] })
+    let shown = Screens<Msg, Field> { stack: [list()], sheet: .Some(asking) }
+    assert shown.used("yes", "") is .Some(.Pressed(.Close))
+    assert shown.used("save", "") is .None
+}
+
+test "nothing is used when there are no screens" {
+    let shown = Screens<Msg, Field> { stack: [] }
+    assert shown.used("one", "") is .None
+}
+
+test "the JSON has every part under the names that the phones read" {
+    let json = Screens<Msg, Field> { stack: [list()], sheet: .Some(form()) }.json()
+    let read = std.json.Value.parse(json)?
+    assert read.get("stack")? is .List { items } && items[0].get("title")?.as_str() == .Some("To do")
+    assert read.get("sheet")?.get("submit")?.as_str() == .Some("save")
+    assert json.contains("\"kind\":\"row\"") && json.contains("\"kind\":\"time\"") && json.contains("\"kind\":\"switch\"")
+}

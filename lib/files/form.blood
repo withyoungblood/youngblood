@@ -1,0 +1,42 @@
+/// Turns a form with files in it into one without, so that a resource reads a file like any other field.
+namespace youngblood.files
+
+/// What a form without files can hold, which is the web server's own limit for other pages.
+priv const MAX_PLAIN_FORM_BYTES: u64 = 1_048_576
+
+/// Stores each file in the form, and returns the same request with the file's id in its field. A field where
+/// nothing was chosen is left out. Returns `.None` for a form that wasn't sent as `multipart/form-data`.
+pub fn receive(req: http.Request, viewer: youngblood.User, max_bytes: u64) -> Option<http.Request>
+    needs { Storage, sql.Db, std.sys.Random, std.sys.Stdio }
+    fails { youngblood.Refusal, StorageFailed, sql.Error }
+{
+    let body = req.body_bytes()
+    let content_type = req.header("content-type") ?? ""
+    if !std.text.lower(content_type).starts_with("multipart/form-data") {
+        if body.len() > MAX_PLAIN_FORM_BYTES { fail youngblood.invalid("That form is too large.") }
+        return .None
+    }
+    let .Some(parts) = multipart(content_type, body) else { fail youngblood.invalid("The form didn't arrive in full. Send it again.") }
+    let form = ""
+    for part in parts {
+        let content = body[part.from..part.to]
+        // A browser sends an empty part without a file name when nothing was chosen.
+        if part.is_file && part.file_name.is_empty() && content.is_empty() { continue }
+        let value = if part.is_file { "${store(viewer, part.file_name, content, max_bytes)?.id}" } else {
+            std.bytes.to_str(content) ?? fail youngblood.invalid("The form holds text that can't be read.")
+        }
+        if !form.is_empty() { form.push("&") }
+        std.enc.push_percent(mut form, part.name, .Form)
+        form.push("=")
+        std.enc.push_percent(mut form, value, .Form)
+    }
+    // The head stays where it is, because the request refers to it by position.
+    let start = req.body_span.off
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(req.rx.view_range(0, start.to_u64()))
+    bytes.push_str(form)
+    .Some(http.Request {
+        head: req.head, body_span: std.bytes.Span { off: start, len: form.len().to_u32() }, params: req.params, param_count: req.param_count,
+        route_id: req.route_id, match_status: req.match_status, allow: req.allow.clone(), pattern: req.pattern.clone(), rx: bytes,
+    })
+}

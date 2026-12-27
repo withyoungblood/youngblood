@@ -1,0 +1,413 @@
+/// The admin's pages, with a frame and stylesheet of their own.
+namespace youngblood.admin
+
+priv fn frame(title: str, body: html.Html) -> html.Html {
+    html"""
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="light dark">
+        <title>$title · Admin</title>
+        <link rel="stylesheet" href="/admin/style.css">
+        </head>
+        <body>$body</body>
+        </html>
+        """
+}
+
+priv fn shell(admin: Admin, title: str, current: str, content: html.Html) -> html.Html needs { AdminSite } {
+    let app = html.Html.concat([menu_item(r, current) for r in listed_tables()])
+    let own = html.Html.concat([menu_item(r, current) for r in own_tables()])
+    frame(title, html"""
+        <header><a class="brand" href="/admin">Admin</a><div class="who"><span>${admin.email}</span><form method="post" action="/admin/sign-out"><button class="plain">Sign out</button></form></div></header>
+        <div class="columns">
+        <nav aria-label="Resources"><ul>$app</ul><h2>Admin</h2><ul>$own</ul></nav>
+        <main>$content</main>
+        </div>
+        """)
+}
+
+priv fn menu_item(r: Table, current: str) -> html.Html {
+    let mark = html.attr_if("aria-current", "page", r.table == current)
+    html"""
+        <li><a href="/admin/${r.table}" $mark>${capitalize(r.plural)}</a></li>
+        """
+}
+
+priv fn warning(message: str) -> html.Html {
+    if message.is_empty() { return html"" }
+    html"""
+        <p class="warning" role="alert">$message</p>
+        """
+}
+
+priv fn message_page(title: str, detail: str) -> html.Html {
+    frame(title, html"""
+        <div class="card"><h1>$title</h1><p>$detail</p><p><a href="/admin">Go to the admin</a></p></div>
+        """)
+}
+
+priv fn sign_in_page(email: str, message: str) -> html.Html {
+    frame("Sign in", html"""
+        <div class="card">
+        <h1>Admin</h1>
+        ${warning(message)}
+        <form method="post" action="/admin/sign-in">
+        <label>Email<input type="email" name="email" value="$email" autocomplete="username" required autofocus></label>
+        <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+        <button>Sign in</button>
+        </form>
+        <p class="hint">Admin accounts are separate from app accounts.</p>
+        </div>
+        """)
+}
+
+priv fn home_page(admin: Admin, summaries: Vec<Summary>, changes: Vec<Change>) -> html.Html needs { AdminSite } {
+    let rows = html.Html.concat([html"""
+        <tr><td><a href="/admin/${s.resource.table}">${capitalize(s.resource.plural)}</a>${attention_link(s)}</td><td class="number">${s.count}</td></tr>
+        """ for s in summaries])
+    let recent = html.Html.concat([html"""
+        <li>${describe(c)}<small>${youngblood.web.format_when(c.created_at)}</small></li>
+        """ for c in changes])
+    let log = if changes.is_empty() {
+        html"""
+            <p class="hint">Nothing has been changed here yet.</p>
+            """
+    } else {
+        html"""
+            <ul class="changes">$recent</ul>
+            """
+    }
+    shell(admin, "Overview", "", html"""
+        <h1>Overview</h1>
+        <div class="split">
+        <table><thead><tr><th>Resource</th><th class="number">Records</th></tr></thead><tbody>$rows</tbody></table>
+        <section><h2>Latest changes</h2>$log</section>
+        </div>
+        """)
+}
+
+/// How many records need attention, with a link to them.
+priv fn attention_link(s: Summary) -> html.Html {
+    let .Some(a) = s.resource.attention else { return html"" }
+    if s.waiting == 0 { return html"" }
+    html"""
+        <a class="attention" href="${page_url(s.resource, a.value, 1)}">${s.waiting} ${a.value}</a>
+        """
+}
+
+priv fn describe(c: Change) -> str needs { AdminSite } {
+    let who = c.admin ?? "Someone at the server's command line"
+    let what = match find_table(c.resource) { .Some(r) => r.singular, .None => c.resource }
+    let fields = if c.fields.is_empty() || c.action != "edited" { "" } else { " (${c.fields})" }
+    "$who ${c.action} the $what “${c.record}”$fields"
+}
+
+priv fn list_page(admin: Admin, r: Table, columns: Vec<Column>, shown: Vec<Column>, listing: Listing, search: str, page: i64) -> html.Html
+    needs { AdminSite }
+{
+    let heads = html.Html.concat([html"""
+        <th>${label_of(c.name)}</th>
+        """ for c in shown])
+    let rows = html.Html.concat([entry_row(r, shown, e) for e in listing.entries])
+    let add = if r.can_create {
+        html"""
+            <a class="button" href="/admin/${r.table}/new">Add ${r.singular}</a>
+            """
+    } else { html"" }
+    let search_form = if columns.any({ c => is_searchable(c) }) {
+        html"""
+            <form class="search" method="get" action="/admin/${r.table}"><input type="search" name="q" value="$search" aria-label="Search ${r.plural}"><button class="plain">Search</button></form>
+            """
+    } else { html"" }
+    let table = if listing.entries.is_empty() {
+        html"""
+            <p class="hint">Nothing to show.</p>
+            """
+    } else {
+        html"""
+            <div class="scroll"><table><thead><tr><th>${capitalize(r.singular)}</th>$heads</tr></thead><tbody>$rows</tbody></table></div>
+            """
+    }
+    let newer = if page > 1 {
+        html"""
+            <a href="${page_url(r, search, page - 1)}">Newer</a>
+            """
+    } else { html"" }
+    let older = if page * PAGE_SIZE < listing.total {
+        html"""
+            <a href="${page_url(r, search, page + 1)}">Older</a>
+            """
+    } else { html"" }
+    shell(admin, capitalize(r.plural), r.table, html"""
+        <div class="title"><h1>${capitalize(r.plural)}</h1>$add</div>
+        $search_form
+        $table
+        <p class="pages"><span class="hint">${listing.total} in total</span>$newer$older</p>
+        """)
+}
+
+priv fn page_url(r: Table, search: str, page: i64) -> html.Url {
+    html.Url.parse("/admin/${r.table}?q=${encode(search)}&page=$page") ?? html.Url.invalid()
+}
+
+priv fn entry_row(r: Table, columns: Vec<Column>, e: Entry) -> html.Html {
+    let cells = html.Html.concat([html"""
+        <td>${show_value(columns[i], e.cells[i])}</td>
+        """ for i in 0..columns.len()])
+    html"""
+        <tr><td><a href="/admin/${r.table}/${e.id}">${e.label}</a></td>$cells</tr>
+        """
+}
+
+priv fn show_value(c: Column, value: Option<str>) -> str {
+    let .Some(text) = value else { return "–" }
+    match c.kind {
+        .Flag => if text == "1" { "Yes" } else { "No" },
+        .Time => text.replace("T", " "),
+        _ => text.clone(),
+    }
+}
+
+/// The page for one record, which is also the page for a new one.
+priv fn form_page(admin: Admin, r: Table, columns: Vec<Column>, id: Option<i64>, e: Entry, inputs: Vec<Option<Vec<Choice>>>, is_waiting: bool, message: str) -> html.Html
+    needs { AdminSite }
+{
+    let is_locked = id.is_some() && !r.can_edit
+    let fields: Vec<html.Html> = []
+    for i in 0..columns.len() {
+        if columns[i].read_only || is_locked || e.too_big[i] {
+            // A new record has no id or creation time yet.
+            if id.is_some() { fields.push(fixed_field(columns[i], e.cells[i], inputs[i])) }
+        } else {
+            fields.push(input_field(columns[i], e.cells[i], inputs[i], id.is_none()))
+            if id.is_some() {
+                fields.push(html"""
+                    <input type="hidden" name="${fingerprint_name(columns[i])}" value="${e.prints[i]}">
+                    """)
+            }
+        }
+    }
+    if !is_locked {
+        for s in r.secrets {
+            fields.push(html"""
+                <label>${s.label}<input type="password" name="${s.name}" autocomplete="new-password"><small>${s.help}</small></label>
+                """)
+        }
+    }
+    let path = match id { .Some(value) => "/admin/${r.table}/$value", .None => "/admin/${r.table}/new" }
+    let save_button = if is_locked { html"" } else {
+        html"""
+            <button>Save</button>
+            """
+    }
+    let delete_link = if id.is_some() && r.can_delete {
+        html"""
+            <a class="danger" href="$path/delete">Delete</a>
+            """
+    } else { html"" }
+    let attend = match r.attention {
+        .Some(a) if is_waiting => html"""
+            <form method="post" action="$path/attend"><button>${a.button}</button></form>
+            """,
+        _ => html"",
+    }
+    let name = if id.is_some() { e.label.clone() } else { "Add ${r.singular}" }
+    shell(admin, name, r.table, html"""
+        <p class="trail"><a href="/admin/${r.table}">${capitalize(r.plural)}</a></p>
+        <h1>$name</h1>
+        ${warning(message)}
+        $attend
+        <form class="record" method="post" action="$path">
+        ${html.Html.concat(fields)}
+        <div class="actions">$save_button$delete_link</div>
+        </form>
+        """)
+}
+
+/// Whether sending this value back in a form could pass the web server's limit of 1 MiB. Forms write most
+/// characters outside plain English as three times as many. Such a value is shown but can't be edited here.
+priv fn is_too_big(value: Option<str>) -> bool {
+    let .Some(text) = value else { return false }
+    text.len() > 100_000 && encode(text).len() > 900_000
+}
+
+/// Text as a form or a web address carries it.
+priv fn encode(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Form)
+    out
+}
+
+priv fn fixed_field(c: Column, value: Option<str>, choices: Option<Vec<Choice>>) -> html.Html {
+    let text = show_value(c, value)
+    if choices is .Some(options) {
+        for o in options { if "${o.id}" == text { text = o.label.clone() } }
+    }
+    html"""
+        <div class="fixed"><span>${label_of(c.name)}</span><output>$text</output></div>
+        """
+}
+
+priv fn input_field(c: Column, value: Option<str>, choices: Option<Vec<Choice>>, is_new: bool) -> html.Html {
+    let text = value ?? ""
+    let label = label_of(c.name)
+    let required = html.flag("required", !c.nullable && !c.has_default)
+    let limit = html.attr_if("maxlength", "${c.max_chars}", c.max_chars > 0)
+    let options: Vec<(str, str)> = []
+    // A blank option means no value, or for a new record, the column's default.
+    if c.nullable || is_new { options.push(("", if c.nullable { "None" } else if c.has_default { "Default" } else { "Choose…" })) }
+    match c.kind {
+        .Flag => { options.push(("1", "Yes")); options.push(("0", "No")) }
+        .Choice { options: names } => { for n in names { options.push((n.clone(), capitalize(n))) } }
+        .Reference { .. } => { if choices is .Some(found) { for o in found { options.push(("${o.id}", o.label.clone())) } } }
+        _ => (),
+    }
+    let has_options = match c.kind { .Flag | .Choice { .. } => true, .Reference { .. } => choices.is_some(), _ => false }
+    if has_options {
+        let select = select_input(c.name, options, text, !c.nullable && !c.has_default)
+        return html"""
+            <label>$label$select</label>
+            """
+    }
+    if c.kind == .LongText {
+        // Browsers drop one newline right after the tag, so this one protects the text's own.
+        return html"<label>$label<textarea name=\"${c.name}\" rows=\"6\" $required $limit>\n$text</textarea></label>"
+    }
+    let input_type = match c.kind { .Time => "datetime-local", .Number | .Reference { .. } => "number", _ => "text" }
+    // Without this, browsers refuse a time whose seconds differ from the ones they were given.
+    let step = html.attr_if("step", "1", c.kind == .Time && text.len() > 16)
+    let hint = if c.kind == .Time { "UTC" } else { "" }
+    html"""
+        <label>$label<input type="$input_type" name="${c.name}" value="$text" $step $required $limit><small>$hint</small></label>
+        """
+}
+
+/// Built by hand because an `html` template refuses to put markup inside `<select>`.
+priv fn select_input(name: str, options: Vec<(str, str)>, current: str, is_required: bool) -> html.Html {
+    let b = html.Buffer.new()
+    b.element_with("select", { mut t =>
+        t.attr("name", name)
+        t.flag("required", is_required)
+    }, { mut b =>
+        for o in options {
+            b.element_with("option", { mut t =>
+                t.attr("value", o.0)
+                t.flag("selected", o.0 == current)
+            }, { mut b => b.text(o.1) })
+        }
+    })
+    b.finish()
+}
+
+priv fn delete_page(admin: Admin, r: Table, e: Entry, related: Vec<Related>) -> html.Html needs { AdminSite } {
+    let blockers = html.Html.concat([html"""
+        <li>${x.label}</li>
+        """ for x in related if x.blocks])
+    let others = html.Html.concat([html"""
+        <li>${x.label}</li>
+        """ for x in related if !x.blocks])
+    let path = "/admin/${r.table}/${e.id}"
+    let content = if related.any({ x => x.blocks }) {
+        html"""
+            <p class="warning" role="alert">This ${r.singular} can't be deleted while other records use it. Change or delete these first:</p>
+            <ul>$blockers</ul>
+            <p><a href="$path">Back</a></p>
+            """
+    } else {
+        let also = if related.is_empty() { html"" } else {
+            html"""
+                <p>These, and anything that belongs to them, are deleted or unlinked too:</p><ul>$others</ul>
+                """
+        }
+        html"""
+            <p>This can't be undone.</p>
+            $also
+            <form method="post" action="$path/delete"><div class="actions"><button class="destroy">Delete ${r.singular}</button><a href="$path">Cancel</a></div></form>
+            """
+    }
+    shell(admin, "Delete ${e.label}", r.table, html"""
+        <p class="trail"><a href="/admin/${r.table}">${capitalize(r.plural)}</a></p>
+        <h1>Delete “${e.label}”?</h1>
+        $content
+        """)
+}
+
+priv const STYLESHEET: str = r##"
+:root {
+  --bg: #f4f6f8; --panel: #ffffff; --line: #d8dee4; --text: #17212b; --muted: #5b6875;
+  --bar: #16324a; --bar-text: #ffffff; --accent: #0b63a5; --accent-text: #ffffff; --selected: #e3eef7;
+  --danger: #b3261e; --warning: #fdf0d5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10161c; --panel: #18212a; --line: #2d3945; --text: #e8edf2; --muted: #9babb9;
+    --bar: #0b2234; --bar-text: #ffffff; --accent: #74b8ee; --accent-text: #0b1a26; --selected: #213548;
+    --danger: #ff9a92; --warning: #3b2f14;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); }
+header { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 52px; padding: 8px 20px; background: var(--bar); color: var(--bar-text); }
+header .brand { color: inherit; font-size: 17px; font-weight: 650; text-decoration: none; }
+header .who { display: flex; align-items: center; gap: 12px; min-width: 0; }
+header .who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header button.plain { color: inherit; border-color: rgb(255 255 255 / .4); }
+.columns { display: grid; grid-template-columns: 210px minmax(0, 1fr); min-height: calc(100vh - 52px); }
+nav { padding: 16px 0; background: var(--panel); border-right: 1px solid var(--line); }
+nav h2 { margin: 20px 20px 4px; color: var(--muted); font-size: 12px; font-weight: 600; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav a { display: block; padding: 7px 20px; color: var(--text); text-decoration: none; border-left: 3px solid transparent; }
+nav a:hover { background: var(--bg); }
+nav a[aria-current] { background: var(--selected); border-color: var(--accent); font-weight: 600; }
+main { padding: 24px 28px 64px; min-width: 0; }
+h1 { margin: 0 0 16px; font-size: 22px; line-height: 1.3; overflow-wrap: anywhere; }
+main h2, .split h2 { margin: 0 0 8px; font-size: 15px; }
+.title { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.trail { margin: 0 0 4px; }
+.hint, small { color: var(--muted); }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; align-items: start; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); }
+th, td { padding: 8px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); overflow-wrap: break-word; }
+th { color: var(--muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--selected); }
+.number { text-align: right; font-variant-numeric: tabular-nums; }
+.changes { list-style: none; margin: 0; padding: 0; }
+.changes li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.changes small { display: block; }
+.pages { display: flex; gap: 16px; margin-top: 12px; }
+form { margin: 0; }
+.search { display: flex; gap: 8px; max-width: 420px; margin-bottom: 16px; }
+.record, .card form { display: grid; gap: 16px; }
+.record { max-width: 680px; padding: 20px; background: var(--panel); border: 1px solid var(--line); }
+label, .fixed { display: grid; gap: 4px; font-weight: 600; }
+label small { font-weight: 400; }
+label small:empty { display: none; }
+output { font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; }
+input, select, textarea { width: 100%; min-height: 38px; padding: 7px 10px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font: inherit; font-weight: 400; }
+textarea { resize: vertical; }
+button, .button { display: inline-block; min-height: 38px; padding: 8px 16px; color: var(--accent-text); background: var(--accent); border: 1px solid transparent; border-radius: 4px; font: inherit; font-weight: 600; text-decoration: none; white-space: nowrap; cursor: pointer; }
+button.plain { color: var(--text); background: transparent; border-color: var(--line); }
+button.destroy { color: var(--bg); background: var(--danger); }
+button:hover, .button:hover { filter: brightness(1.1); }
+.actions { display: flex; align-items: center; gap: 20px; }
+.danger { color: var(--danger); }
+.attention { margin-left: 8px; color: var(--danger); }
+.warning { padding: 10px 14px; background: var(--warning); border-radius: 4px; }
+.card { max-width: 380px; margin: 12vh auto 0; padding: 28px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 760px) {
+  .columns { display: block; }
+  nav { padding: 8px 0; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap; }
+  nav h2 { display: none; }
+  nav ul, nav li, nav a { display: inline-block; }
+  nav a { padding: 7px 12px; border-left: 0; }
+  main { padding: 20px 16px 48px; }
+  .split { grid-template-columns: minmax(0, 1fr); }
+}
+"##

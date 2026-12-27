@@ -1,0 +1,194 @@
+/// Turns the values of a statement into bytes, and those of its rows into `sql.Val`.
+namespace youngblood.mysql
+
+priv const TINY: u8 = 0x01
+priv const SHORT: u8 = 0x02
+priv const LONG: u8 = 0x03
+priv const FLOAT: u8 = 0x04
+priv const DOUBLE: u8 = 0x05
+priv const NULL: u8 = 0x06
+priv const TIMESTAMP: u8 = 0x07
+priv const LONGLONG: u8 = 0x08
+priv const INT24: u8 = 0x09
+priv const DATE: u8 = 0x0a
+priv const TIME: u8 = 0x0b
+priv const DATETIME: u8 = 0x0c
+priv const YEAR: u8 = 0x0d
+priv const NEWDATE: u8 = 0x0e
+priv const BIT: u8 = 0x10
+priv const JSON: u8 = 0xf5
+priv const BLOB: u8 = 0xfc
+priv const VAR_STRING: u8 = 0xfd
+priv const GEOMETRY: u8 = 0xff
+
+/// The character set that says that a string is bytes. Dates, numbers and JSON have it too.
+priv const BINARY: u16 = 63
+priv const UNSIGNED: u16 = 0x20
+
+@derive(Copy, Eq, Show)
+priv struct Kind { code: u8, charset: u16 = 45, is_unsigned: bool = false, decimals: u8 = 0 }
+
+priv struct Column { name: str, kind: Kind }
+
+priv fn parse_column(packet: [u8]) -> Column fails { Failure } {
+    let at: u64 = 0
+    // The catalog, the schema, and the table with and without its alias.
+    for _ in 0..4 { let _ = take_counted(packet, mut at)? }
+    let name = text_of(take_counted(packet, mut at)?)?
+    let _original_name = take_counted(packet, mut at)?
+    let _length_of_the_rest = take_length(packet, mut at)?
+    let charset = take_u16(packet, mut at)?
+    let _width = take_u32(packet, mut at)?
+    let code = take_u8(packet, mut at)?
+    let flags = take_u16(packet, mut at)?
+    Column { name, kind: Kind { code, charset, is_unsigned: flags & UNSIGNED != 0, decimals: take_u8(packet, mut at)? } }
+}
+
+/// The body of COM_STMT_EXECUTE. The values travel apart from the SQL, which has a `?` for each.
+priv fn push_execute(mut out: std.bytes.Bytes, statement: u32, params: [sql.Val]) fails { Failure } {
+    out.push_u32_le(statement)
+    out.push_byte(0)
+    out.push_u32_le(1)
+    if params.len() == 0 { return }
+    let nulls = Vec.filled<u8>((params.len() + 7) / 8, 0)
+    for i in 0..params.len() { if params[i] is .Null { nulls[i / 8] = nulls[i / 8] | (1u8 << (i % 8).to_u8()) } }
+    out.push_bytes(nulls)
+    out.push_byte(1)
+    for i in 0..params.len() {
+        out.push_byte(match params[i] {
+            .Null => NULL,
+            .Bool(_) | .Int(_) => LONGLONG,
+            .Real(_) => DOUBLE,
+            .Text(_) => VAR_STRING,
+            .Bytes(_) => BLOB,
+            .Ext { .. } => fail unusable(),
+        })
+        out.push_byte(0)
+    }
+    for i in 0..params.len() {
+        match params[i] {
+            .Null | .Ext { .. } => (),
+            .Bool(b) => out.push_u64_le(if b { 1 } else { 0 }),
+            .Int(n) => out.push_u64_le(n.to_u64()),
+            .Real(x) => {
+                if !x.is_finite() { fail unusable() }
+                out.push_u64_le(x.to_bits())
+            }
+            .Text(s) => push_counted(mut out, s),
+            .Bytes(b) => push_counted(mut out, b),
+        }
+    }
+}
+
+priv fn unusable() -> Failure { Failure { error: .Usage, broken: false } }
+
+priv fn undecodable() -> Failure { Failure { error: .Decode, broken: false } }
+
+/// A row of a prepared statement.
+priv fn binary_row(packet: [u8], columns: [Column]) -> sql.Record fails { Failure } {
+    let at: u64 = 1
+    let nulls = take(packet, mut at, (columns.len() + 9) / 8)?
+    let vals: Vec<sql.Val> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        let is_null = nulls[(i + 2) / 8] & (1u8 << ((i + 2) % 8).to_u8()) != 0
+        vals.push(if is_null { .Null } else { binary_value(packet, mut at, columns[i].kind)? })
+    }
+    sql.Record { vals }
+}
+
+priv fn binary_value(packet: [u8], mut at: u64, kind: Kind) -> sql.Val fails { Failure } {
+    match kind.code {
+        TINY => { let n = take_u8(packet, mut at)?; .Int(if kind.is_unsigned { n.to_i64() } else { n.to_i8().to_i64() }) }
+        SHORT | YEAR => { let n = take_u16(packet, mut at)?; .Int(if kind.is_unsigned { n.to_i64() } else { n.to_i16().to_i64() }) }
+        LONG | INT24 => { let n = take_u32(packet, mut at)?; .Int(if kind.is_unsigned { n.to_i64() } else { n.to_i32().to_i64() }) }
+        LONGLONG => { let n = take_u64(packet, mut at)?; if kind.is_unsigned { whole(n)? } else { .Int(n.to_i64()) } }
+        FLOAT => .Real(std.f32.from_bits(take_u32(packet, mut at)?).to_f64()),
+        DOUBLE => .Real(std.f64.from_bits(take_u64(packet, mut at)?)),
+        DATE | NEWDATE | DATETIME | TIMESTAMP => .Text(date_text(take_counted(packet, mut at)?, kind)?),
+        TIME => .Text(time_text(take_counted(packet, mut at)?, kind)?),
+        NULL => .Null,
+        _ => string_value(take_counted(packet, mut at)?, kind)?,
+    }
+}
+
+/// A row of a statement that wasn't prepared, where everything is written out.
+priv fn text_row(packet: [u8], columns: [Column]) -> sql.Record fails { Failure } {
+    let at: u64 = 0
+    let vals: Vec<sql.Val> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        if at < packet.len() && packet[at] == 0xfb {
+            at += 1
+            vals.push(.Null)
+        } else {
+            vals.push(text_value(take_counted(packet, mut at)?, columns[i].kind)?)
+        }
+    }
+    sql.Record { vals }
+}
+
+priv fn text_value(bytes: [u8], kind: Kind) -> sql.Val fails { Failure } {
+    match kind.code {
+        // One that is too large for `Int` fails here too.
+        TINY | SHORT | LONG | INT24 | LONGLONG | YEAR => .Int(std.num.parse_i64(text_of(bytes)?) catch { _ => fail undecodable() }),
+        FLOAT | DOUBLE => .Real(std.num.parse_f64(text_of(bytes)?) catch { _ => fail undecodable() }),
+        DATE | NEWDATE | DATETIME | TIMESTAMP | TIME => .Text(text_of(bytes)?),
+        _ => string_value(bytes, kind)?,
+    }
+}
+
+priv fn string_value(bytes: [u8], kind: Kind) -> sql.Val fails { Failure } {
+    if kind.code == BIT {
+        if bytes.len() > 8 { fail undecodable() }
+        let n: u64 = 0
+        for i in 0..bytes.len() { n = (n << 8) | bytes[i].to_u64() }
+        return whole(n)?
+    }
+    // A decimal says that it is binary, and so does JSON.
+    let is_bytes = kind.code == GEOMETRY || kind.charset == BINARY && kind.code != JSON && kind.code != 0x00 && kind.code != 0xf6
+    if is_bytes { return sql.bytes(bytes) }
+    .Text(text_of(bytes)?)
+}
+
+priv fn whole(n: u64) -> sql.Val fails { Failure } {
+    if n > std.i64.MAX.to_u64() { fail undecodable() }
+    .Int(n.to_i64())
+}
+
+/// As the server writes it: `2026-12-27`, and with a time `2026-12-27 09:05:00.120`.
+priv fn date_text(bytes: [u8], kind: Kind) -> str fails { Failure } {
+    let at: u64 = 0
+    let year = if bytes.len() == 0 { 0 } else { take_u16(bytes, mut at)?.to_u64() }
+    let month = if bytes.len() == 0 { 0 } else { take_u8(bytes, mut at)?.to_u64() }
+    let day = if bytes.len() == 0 { 0 } else { take_u8(bytes, mut at)?.to_u64() }
+    let date = "${padded(year, 4)}-${padded(month, 2)}-${padded(day, 2)}"
+    if kind.code == DATE || kind.code == NEWDATE { return date }
+    "$date ${clock_text(bytes, mut at, 0, kind)?}"
+}
+
+/// A time can also be a duration, up to `838:59:59` and with a minus sign.
+priv fn time_text(bytes: [u8], kind: Kind) -> str fails { Failure } {
+    let at: u64 = 0
+    if bytes.len() == 0 { return clock_text(bytes, mut at, 0, kind)? }
+    let sign = if take_u8(bytes, mut at)? == 0 { "" } else { "-" }
+    let days = take_u32(bytes, mut at)?.to_u64()
+    "$sign${clock_text(bytes, mut at, days * 24, kind)?}"
+}
+
+priv fn clock_text(bytes: [u8], mut at: u64, more_hours: u64, kind: Kind) -> str fails { Failure } {
+    let is_set = at < bytes.len()
+    let hours = if is_set { take_u8(bytes, mut at)?.to_u64() } else { 0 }
+    let minutes = if is_set { take_u8(bytes, mut at)?.to_u64() } else { 0 }
+    let seconds = if is_set { take_u8(bytes, mut at)?.to_u64() } else { 0 }
+    let micros = if at < bytes.len() { take_u32(bytes, mut at)?.to_u64() } else { 0 }
+    let text = "${padded(more_hours + hours, 2)}:${padded(minutes, 2)}:${padded(seconds, 2)}"
+    let digits = padded(micros, 6)
+    // An expression doesn't always say how many decimals it has.
+    let count: u64 = if kind.decimals <= 6 { kind.decimals.to_u64() } else if micros > 0 { 6 } else { 0 }
+    if count == 0 { text } else { "$text.${digits[0..count]}" }
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let text = "$n"
+    while text.len() < width { text = "0$text" }
+    text
+}

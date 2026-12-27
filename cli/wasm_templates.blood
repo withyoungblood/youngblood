@@ -1,0 +1,539 @@
+/// The files that `youngblood new --wasm` adds. `wasm_files` fills in `<<app>>` and the like.
+namespace youngblood_cli
+
+priv const GAME_RESOURCE_BLOOD: str = r##"/// What the game adds to the app: a page and a menu entry. It has no table, so it needs no migration.
+namespace <<app>>.game
+
+pub fn resource() -> youngblood.Resource {
+    youngblood.Resource {
+        name: "game",
+        menu: .Some(("Game", PATH)),
+        pages: pages(),
+        // In an app with accounts, this lets people play without signing in:
+        // visitors_can_read: true,
+    }
+}
+"##
+
+priv const GAME_PAGES_BLOOD: str = r##"/// The page of the game. The game itself is in game/, and public/game.js connects the two.
+namespace <<app>>.game
+
+/// The address of the page. The menu and the route both use this, so change it only here.
+pub const PATH: str = "/game"
+
+/// `runs_wasm` lets the browser run WebAssembly and the script files in public/ on this page. No other page may.
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [youngblood.web.Page { action: "play", method: .Get, path: PATH, runs_wasm: true }]
+}
+
+pub fn show(action: str) -> youngblood.web.Answer fails { youngblood.Refusal } {
+    match action {
+        // .Page would put the header and the menu of the other pages around the game.
+        "play" => .Other { response: http.Response.html(200, game_page()) },
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// The whole document, so that the game has the window to itself.
+/// public/game.js draws in the canvas. It hides the notice when the game starts, and says there what is wrong if it can't.
+priv fn game_page() -> html.Html {
+    html"""
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+        <title>Game</title>
+        <link rel="stylesheet" href="/game.css">
+        </head>
+        <body>
+        <canvas id="game" role="img" aria-label="A heart runs along the line of a heart monitor and jumps over the beats."></canvas>
+        <p id="game-notice" role="status">Loading the game. It needs JavaScript.</p>
+        <p id="game-hint">Press space or tap to start and to jump</p>
+        <script type="module" src="/game.js"></script>
+        </body>
+        </html>
+        """
+}
+"##
+
+priv const GAME_PAGES_TESTS_BLOOD: str = r##"namespace <<app>>.game
+
+test "the page has only the game, without the header and the menu of the app" {
+    assert show("play")? is .Other { .. }
+    let text = html.Html.into_str(game_page())
+    assert text.contains("<canvas id=\"game\"") && text.contains("src=\"/game.js\"")
+    assert !text.contains("<header") && !text.contains("<nav") && !text.contains("/style.css")
+}
+"##
+
+priv const GAME_PACKAGE_BLOOD: str = r##"/// What runs in the browser on the page of features/game. bin/build-game compiles it to public/game.wasm. It is apart
+/// from the server, so that each builds without the other.
+Package {
+    name: "game"
+    caps: []
+    ffi: Ffi { symbols: ["game_*"] }
+    toolchain: "<<blood>>"
+}
+"##
+
+priv const GAME_BLOOD: str = r##"/// The game: a heart runs along the line of a heart monitor and jumps over the beats. A hit makes the line go flat, and a press
+/// starts the heart again. It decides what moves and how that looks, and knows nothing about the browser. Start here.
+namespace game
+
+/// Everything that the game remembers from one frame to the next. Lengths are in cells, the squares that the picture is made of.
+pub struct Game {
+    pub alive: bool,
+    /// Seconds since the heart started or stopped.
+    pub since: f32,
+    /// Beats per minute. It is the speed and the score.
+    pub pulse: f32,
+    pub best: f32,
+    /// How far the heart has run, how high it is above the line, and how fast it rises.
+    pub way: f32,
+    pub height: f32,
+    pub rise: f32,
+    /// Seconds for which a press still counts, so that one just before landing isn't lost.
+    pub asked: f32,
+    /// From 0 to 1 in each beat of the heart.
+    pub beat: f32,
+    pub spikes: Vec<Spike>,
+    pub luck: u64,
+}
+
+/// A beat on the line, which the heart has to jump over. `at` is measured like `way`.
+@derive(Copy)
+pub struct Spike { pub at: f32, pub height: f32 }
+
+@derive(Copy)
+priv struct Color { red: f32, green: f32, blue: f32 }
+
+// Change these to change how the game feels.
+priv const FIRST_PULSE: f32 = 60.0
+priv const PULSE_PER_SECOND: f32 = 1.5
+/// Cells per second, for each beat per minute.
+priv const PACE: f32 = 0.9
+priv const JUMP: f32 = 125.0
+priv const GRAVITY: f32 = 300.0
+/// Seconds between two spikes: at least the first, and up to the second more. A jump takes 0.83.
+priv const GAP: f32 = 1.15
+priv const EXTRA_GAP: f32 = 0.9
+/// How long the line stays flat before a press starts the heart, so that a late jump doesn't.
+priv const REST: f32 = 0.4
+
+priv const RED: Color = Color { red: 0.90, green: 0.16, blue: 0.22 }
+priv const CREAM: Color = Color { red: 1.0, green: 0.93, blue: 0.84 }
+priv const GRAY: Color = Color { red: 0.42, green: 0.42, blue: 0.46 }
+
+pub fn new_game() -> Game {
+    Game { alive: false, since: REST, pulse: 0.0, best: 0.0, way: 0.0, height: 0.0, rise: 0.0, asked: 0.0, beat: 0.0, spikes: [], luck: 1 }
+}
+
+/// The only control: it jumps, or starts the heart.
+pub fn Game.press(mut g: Game) {
+    if g.alive {
+        g.asked = 0.12
+    } else if g.since >= REST {
+        g.alive = true
+        g.since = 0.0
+        g.pulse = FIRST_PULSE
+        g.way = 0.0
+        g.spikes = []
+    }
+}
+
+/// Moves the game on by `seconds`.
+pub fn Game.step(mut g: Game, seconds: f32) {
+    g.since += seconds
+    // It also changes while the line is flat, so each run differs with the moment of the press.
+    g.luck = g.luck * 48271 % 2147483647
+    if g.alive {
+        g.pulse += PULSE_PER_SECOND * seconds
+        g.way += g.pulse * PACE * seconds
+        g.beat += g.pulse / 60.0 * seconds
+        if g.beat >= 1.0 { g.beat -= 1.0 }
+        g.add_spikes()
+    }
+
+    g.asked -= seconds
+    if g.alive && g.height == 0.0 && g.asked > 0.0 {
+        g.rise = JUMP
+        g.asked = 0.0
+    }
+    g.rise -= GRAVITY * seconds
+    g.height = std.num.max(g.height + g.rise * seconds, 0.0)
+    if g.height == 0.0 { g.rise = 0.0 }
+
+    if g.alive && g.hit() {
+        g.alive = false
+        g.since = 0.0
+        g.best = std.num.max(g.best, g.pulse)
+    }
+}
+
+/// Keeps spikes ready further ahead than any window shows, and forgets those that are behind.
+priv fn Game.add_spikes(mut g: Game) {
+    if g.spikes.len() > 0 && g.spikes[0].at < g.way - 60.0 { g.spikes = g.spikes.slice(1, g.spikes.len()) }
+    let last = if g.spikes.len() > 0 { g.spikes[g.spikes.len() - 1].at } else { g.way + 60.0 }
+    if last < g.way + 400.0 {
+        let luck = (g.luck % 1000).to_f32() / 1000.0
+        let gap = (GAP + EXTRA_GAP * luck) * g.pulse * PACE
+        g.spikes.push(Spike { at: std.f32.floor(last + gap), height: 10.0 + (g.luck % 11).to_f32() })
+    }
+}
+
+/// The heart is a point at the bottom and gets wider by a cell on each side with each row, so the line may come that close.
+priv fn Game.hit(g: Game) -> bool {
+    for i in 0..11 {
+        let side = i.to_f32() - 5.0
+        if g.line(g.way + side) > g.height + std.f32.abs(side) + 1.0 { return true }
+    }
+    false
+}
+
+/// How high the line is at a place: a spike, then a small dip. It sinks when the heart stops.
+priv fn Game.line(g: Game, at: f32) -> f32 {
+    let left = if g.alive { 1.0 } else { std.num.max(1.0 - g.since / REST, 0.0) }
+    for spike in g.spikes {
+        let past = at - spike.at
+        if std.f32.abs(past) < 4.0 { return left * spike.height * (1.0 - std.f32.abs(past) / 4.0) }
+        if std.f32.abs(past - 6.0) < 2.0 { return left * -5.0 * (1.0 - std.f32.abs(past - 6.0) / 2.0) }
+    }
+    0.0
+}
+
+/// How many numbers a corner of a triangle takes: x, y, red, green and blue. public/game.js reads them in this order.
+pub const CORNER: u64 = 5
+
+/// How far the heart is from the left side of the window.
+priv const LEFT: f32 = 22.0
+
+priv const HEART: str = r#"..xxx...xxx..
+.xxxxx.xxxxx.
+xxxxxxxxxxxxx
+xxxxxxxxxxxxx
+xxxxxxxxxxxxx
+xxxxxxxxxxxxx
+.xxxxxxxxxxx.
+..xxxxxxxxx..
+...xxxxxxx...
+....xxxxx....
+.....xxx.....
+......x......"#
+
+/// The digits from 0 to 9.
+priv const DIGITS: [str; 10] = [
+    "xxx/x.x/x.x/x.x/xxx", ".x./xx./.x./.x./xxx", "xxx/..x/xxx/x../xxx", "xxx/..x/xxx/..x/xxx", "x.x/x.x/xxx/..x/..x",
+    "xxx/x../xxx/..x/xxx", "xxx/x../xxx/x.x/xxx", "xxx/..x/..x/..x/..x", "xxx/x.x/xxx/x.x/xxx", "xxx/x.x/xxx/..x/xxx",
+]
+
+/// The picture that `draw` fills with triangles. The line is at the height 0.
+priv struct Picture { across: f32, up: f32, made: Vec<f32> }
+
+/// The game as triangles. `width` is that of the picture when its height is 1.
+pub fn Game.draw(g: Game, width: f32) -> Vec<f32> {
+    // An upright phone shows more cells above the line, so that enough of the way ahead is in view.
+    let up = std.num.max(90.0, 110.0 / width)
+    let picture = Picture { across: up * width, up, made: [] }
+
+    let first = std.f32.floor(g.way - LEFT)
+    for i in 0..picture.across.to_u64() + 2 {
+        // Each cell reaches to the height of the next one, so that the line has no holes.
+        let at = first + i.to_f32()
+        let (here, next) = (g.line(at), g.line(at + 1.0))
+        let low = std.num.min(here, next)
+        picture.add(at - g.way + LEFT, low - 1.0, 1.0, std.num.max(here, next) - low + 1.0, if g.alive { RED } else { GRAY })
+    }
+
+    // It grows at each beat, and shrinks until the next.
+    let cell = if g.alive { 1.08 - 0.08 * g.beat } else { 1.0 }
+    picture.dots(HEART, LEFT + 0.5 - 6.5 * cell, g.height + 12.0 * cell, cell, if g.alive { RED } else { GRAY })
+
+    let top = up * 0.65 - 6.0
+    picture.number(g.pulse, top, 2.0, CREAM)
+    if g.best > 0.0 { picture.number(g.best, top - 14.0, 1.0, GRAY) }
+    picture.made
+}
+
+/// A number at the right side of the picture.
+priv fn Picture.number(mut p: Picture, value: f32, top: f32, cell: f32, color: Color) {
+    let rest = value.to_u64()
+    let x = p.across - 6.0 - 3.0 * cell
+    loop {
+        p.dots(DIGITS[rest % 10], x, top, cell, color)
+        rest = rest / 10
+        x -= 4.0 * cell
+        if rest == 0 { break }
+    }
+}
+
+/// Draws a cell for each `x` in `shape`. A `/` or a new line starts the next row. `left` and `top` are its upper left corner.
+priv fn Picture.dots(mut p: Picture, shape: str, left: f32, top: f32, cell: f32, color: Color) {
+    let (x, y) = (left, top - cell)
+    for c in shape.chars() {
+        if c == '/' || c == '\n' {
+            x = left
+            y -= cell
+            continue
+        }
+        if c == 'x' { p.add(x, y, cell, cell, color) }
+        x += cell
+    }
+}
+
+/// A rectangle, as two triangles. `x` and `y` are its lower left corner.
+priv fn Picture.add(mut p: Picture, x: f32, y: f32, width: f32, height: f32, color: Color) {
+    // The browser wants numbers from -1 to 1. The line is at 35% of the height.
+    let (left, right) = (x * 2.0 / p.across - 1.0, (x + width) * 2.0 / p.across - 1.0)
+    let (low, high) = (y * 2.0 / p.up - 0.3, (y + height) * 2.0 / p.up - 0.3)
+    for (a, b) in [(left, low), (right, low), (right, high), (left, low), (right, high), (left, high)] {
+        for value in [a, b, color.red, color.green, color.blue] { p.made.push(value) }
+    }
+}
+"##
+
+priv const GAME_BROWSER_BLOOD: str = r##"/// What public/game.js calls. The browser keeps the number that `game_open` gives, and passes it to every call.
+namespace game
+
+@export("game_open")
+pub fn open() -> u64 { std.hot.box_new<Game>(new_game()) }
+
+@export("game_press")
+pub fn press(game: u64) { std.hot.with_box_mut<Game, ()>(game, { mut g => g.press() }) }
+
+/// Moves on by `seconds`, writes the triangles to `out` and returns how many numbers that took.
+@export("game_frame")
+pub fn frame(game: u64, seconds: f32, width: f32, mut out: [f32]) -> u32 {
+    std.hot.with_box_mut<Game, u32>(game, { mut g =>
+        g.step(seconds)
+        let made = g.draw(width)
+        let count = std.num.min(made.len(), out.len())
+        for i in 0..count { out[i] = made[i] }
+        count.to_u32()
+    })
+}
+"##
+
+priv const GAME_TESTS_BLOOD: str = r##"namespace game
+
+/// One picture at 60 per second.
+priv const FRAME: f32 = 1.0 / 60.0
+
+priv fn started() -> Game {
+    let g = new_game()
+    g.press()
+    g
+}
+
+test "without a jump the line goes flat, and a press starts the heart again after a moment" {
+    let g = started()
+    while g.alive { g.step(FRAME) }
+    assert g.best > FIRST_PULSE
+    g.press()
+    assert !g.alive
+    for _ in 0..60 { g.step(FRAME) }
+    g.press()
+    assert g.alive && g.pulse == FIRST_PULSE && g.best > FIRST_PULSE
+}
+
+test "whoever jumps in time gets past every spike" {
+    for wait in 0..20 {
+        let g = new_game()
+        for _ in 0..wait { g.step(FRAME) }
+        g.press()
+        while g.alive && g.pulse < 200.0 {
+            // The top of the jump is 0.42 seconds after the press.
+            let reach = g.pulse * PACE * 0.42
+            if g.spikes.any({ s => s.at > g.way && s.at < g.way + reach }) { g.press() }
+            g.step(FRAME)
+        }
+        assert g.alive
+    }
+}
+
+test "a picture is made of whole triangles, on a wide window and on an upright phone" {
+    let g = started()
+    g.step(FRAME)
+    for width in [2.0f32, 0.46] { assert g.draw(width).len() > 0 && g.draw(width).len() % (3 * CORNER) == 0 }
+}
+"##
+
+priv const GAME_CSS: str = r##"/* The page of the game. The canvas fills the window. The other pages of the app don't use this file. */
+html, body { height: 100%; margin: 0; overflow: hidden; background: #0d0d0f; color: #f2f2f3; font: 16px/1.5 system-ui, sans-serif; }
+[hidden] { display: none !important; }
+#game { display: block; width: 100%; height: 100%; touch-action: none; }
+#game-notice { position: fixed; inset: 0; display: grid; place-content: center; margin: 0; padding: 24px; text-align: center; }
+#game-hint { position: fixed; inset: auto 0 0; margin: 0; padding: 24px; text-align: center; color: #9a9aa2; pointer-events: none; }
+#game-notice:not([hidden]) ~ #game-hint { display: none; }
+"##
+
+priv const GAME_JS: str = r##"// Connects the page to the game. The game is in game/, and bin/build-game compiles it to game.wasm. This file passes on each
+// press, and draws the triangles that it gets back. What moves, and how it looks, belongs in game/.
+
+const canvas = document.getElementById("game");
+const notice = document.getElementById("game-notice");
+
+// The most numbers that one picture can have. Raise it if parts of a bigger game are missing.
+const ROOM = 1_000_000;
+
+// Each corner has 5 numbers: x and y, then red, green and blue.
+const PLACE_SHADER = `#version 300 es
+in vec2 place; in vec3 color; out vec3 shown;
+void main() { gl_Position = vec4(place, 0.0, 1.0); shown = color; }`;
+const COLOR_SHADER = `#version 300 es
+precision mediump float;
+in vec3 shown; out vec4 color;
+void main() { color = vec4(shown, 1.0); }`;
+
+function fail(error) {
+  console.error(error);
+  notice.textContent = error.message;
+  notice.hidden = false;
+  canvas.hidden = true;
+}
+
+async function load() {
+  const file = await fetch("/game.wasm");
+  if (file.status === 404) throw new Error("The game is not built. Run bin/build-game in the folder of the app. Then load this page again.");
+  if (!file.ok) throw new Error(`Cannot load /game.wasm. The server answered ${file.status}.`);
+  const { instance } = await WebAssembly.instantiateStreaming(file);
+  instance.exports.__wasm_call_ctors?.();
+  return instance.exports;
+}
+
+// Returns a function that draws `numbers`.
+function drawer() {
+  const gl = canvas.getContext("webgl2");
+  if (!gl) throw new Error("This browser cannot draw the game, because it has no WebGL2.");
+  const program = gl.createProgram();
+  for (const [kind, source] of [[gl.VERTEX_SHADER, PLACE_SHADER], [gl.FRAGMENT_SHADER, COLOR_SHADER]]) {
+    const shader = gl.createShader(kind);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("This browser cannot run the shaders of the game.");
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  for (const [name, size, start] of [["place", 2, 0], ["color", 3, 8]]) {
+    const at = gl.getAttribLocation(program, name);
+    gl.enableVertexAttribArray(at);
+    gl.vertexAttribPointer(at, size, gl.FLOAT, false, 20, start);
+  }
+  return (numbers) => {
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bufferData(gl.ARRAY_BUFFER, numbers, gl.STREAM_DRAW);
+    gl.drawArrays(gl.TRIANGLES, 0, numbers.length / 5);
+  };
+}
+
+function listen(wasm, game) {
+  addEventListener("keydown", (event) => {
+    if (event.key !== " " && event.key !== "ArrowUp") return;
+    event.preventDefault(); // The page would scroll.
+    if (!event.repeat) wasm.game_press(game);
+  });
+  canvas.addEventListener("pointerdown", () => wasm.game_press(game));
+}
+
+async function start() {
+  const wasm = await load();
+  const draw = drawer();
+  const game = wasm.game_open();
+  const out = wasm.blood_alloc(ROOM * 4, 16) >>> 0;
+  if (!out) throw new Error("There is not enough memory for the game.");
+  listen(wasm, game);
+  notice.hidden = true;
+
+  let last = performance.now();
+  const frame = (now) => {
+    const sharpness = devicePixelRatio;
+    const [width, height] = [Math.round(canvas.clientWidth * sharpness), Math.round(canvas.clientHeight * sharpness)];
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+    // A window without a size has nothing to draw.
+    if (!width || !height) return requestAnimationFrame(frame);
+    // After a pause, such as in another tab, the game goes on where it was.
+    const seconds = Math.min(Math.max(now - last, 0) / 1000, 0.05);
+    last = now;
+    const count = wasm.game_frame(game, seconds, width / height, out, ROOM);
+    draw(new Float32Array(wasm.memory.buffer, out, count));
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
+addEventListener("error", (event) => fail(event.error ?? new Error(event.message)));
+start().catch(fail);
+"##
+
+priv const BUILD_GAME: str = r##"#!/bin/sh
+# Compiles game/ to public/game.wasm. Run it after each change in game/, and commit the result: a deployed app has only the
+# files that are in Git.
+set -eu
+cd "$(dirname "$0")/../game"
+
+# The Clang from Xcode cannot make WebAssembly, but the one from Homebrew can.
+if [ "$(uname)" = Darwin ] && [ -z "${BLOOD_CC:-}" ]; then
+  tools=/opt/homebrew/opt
+  if [ ! -x "$tools/llvm/bin/clang" ] || [ ! -x "$tools/lld/bin/wasm-ld" ]; then
+    echo "error: Clang for WebAssembly is not installed. Run brew install llvm lld. Then try again." >&2
+    exit 1
+  fi
+  export BLOOD_CC="$tools/llvm/bin/clang" BLOOD_WASM_LD="$tools/lld/bin/wasm-ld"
+fi
+
+mkdir -p ../public
+blood build game --emit cdylib --target wasm32-unknown-unknown -o ../public/game.wasm
+"##
+
+priv const GAME_MAP: str = r##"feature_name: game_page
+purpose: "A page that runs WebAssembly: a small game in which a heart jumps over the beats of a heart monitor, as the start of your own."
+
+entry_points:
+  - features/game/resource.blood
+  - features/game/pages.blood
+  - game/game.blood
+  - game/browser.blood
+  - public/game.js
+  - public/game.css
+  - bin/build-game
+
+apps:
+  - <<app>>
+
+user_flow:
+  primary: "Menu → the page at PATH in features/game/pages.blood → public/game.js loads /game.wasm → each frame: game/browser.blood moves the game on and gives back triangles. A press of a key or the pointer goes there too → WebGL2 draws them"
+  error: "No public/game.wasm, no WebGL2 or a crash in the game → a notice on the page says what to do"
+
+related_features:
+  - <<app>> (registers the page in app.blood)
+
+notes: "The page answers with a whole document (.Other), so it has no header or menu, and public/game.css is its only stylesheet. game/ is a package of its own, so blood check and blood test run there too. bin/build-game compiles it to public/game.wasm, which is in Git because an app is deployed from there."
+"##
+
+/// For README.md, with the empty line after it.
+priv const GAME_README: str = r##"## The game
+
+`game/` is the game, in Blood. `bin/build-game` compiles it to WebAssembly, and `public/game.js` shows it on the page `/game`.
+The game fills that page, without the header and the menu of the other pages. `public/game.css` is its stylesheet.
+
+```bash
+bin/build-game
+git add public/game.wasm
+youngblood serve
+```
+
+Build it again after each change in `game/`. Commit `public/game.wasm` too: a deployed app has only the files that are in Git.
+The build needs Clang with WebAssembly and `wasm-ld`. On a Mac, run `brew install llvm lld`. On Debian and Ubuntu, run
+`sudo apt install clang lld`.
+
+To change the address of the page, change `PATH` in `features/game/pages.blood`.
+
+"##
+
+/// For the list in AGENTS.md.
+priv const GAME_AGENTS: str = r##"
+- `game/` is a package of its own, so run `blood check` and `blood test` there too after you change it. Then run
+  `bin/build-game`, and commit `public/game.wasm`. The page is in `features/game/`."##

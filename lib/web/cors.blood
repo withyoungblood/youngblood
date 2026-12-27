@@ -1,0 +1,87 @@
+/// Lets the pages of other websites use the JSON API, when the app's owner has listed them in `Site.api_origins`.
+///
+/// A browser hides an answer from another website's page unless the answer names that website. Before a request with JSON or a
+/// token, it asks with a request of its own, the preflight. Other sites sign in with a token. The session cookie never
+/// works for them, so nothing here may send `Access-Control-Allow-Credentials`.
+namespace youngblood.web
+
+/// The request headers that the API reads.
+priv const API_REQUEST_HEADERS: str = "Authorization, Content-Type"
+/// The headers of its answers that a page can only read when they are named.
+priv const API_ANSWER_HEADERS: str = "Retry-After, Content-Disposition"
+priv const PREFLIGHT_SECONDS: str = "600"
+
+/// The origins in a setting such as `https://game.example,http://localhost:5173`. Returns `.None` if one of them isn't what a
+/// browser would send, or uses `http://` for another computer.
+pub fn api_origins_from(setting: str) -> Option<Vec<str>> {
+    if setting.trim().is_empty() { return .Some([]) }
+    let origins: Vec<str> = []
+    for part in setting.split(",") {
+        let origin = part.trim()
+        if !is_api_origin(origin) { return .None }
+        origins.push(origin)
+    }
+    .Some(origins)
+}
+
+priv fn is_api_origin(origin: str) -> bool {
+    let .Ok(parts) = (try std.text.split_once(origin, "://")) else { return false }
+    let address = parts.after
+    if !is_host(address) { return false }
+    let words = address.split(":")
+    if words.len() > 2 { return false }
+    if words.len() == 2 {
+        let port = std.num.parse_u64(words[1]) ?? 0
+        let default_port: u64 = if parts.before == "https" { 443 } else { 80 }
+        // Browsers leave out the default port, and never start one with a zero.
+        if port == 0 || port > 65_535 || port == default_port || "$port" != words[1] { return false }
+    }
+    parts.before == "https" || (parts.before == "http" && words[0] is "localhost" | "127.0.0.1")
+}
+
+/// The website that an API request came from, if the owner has listed it.
+priv fn listed_origin(req: http.Request, site: Site) -> Option<str> {
+    let .Some(origin) = req.header("origin") else { return .None }
+    if is_api(req) && site.api_origins.contains(origin) { .Some(origin.clone()) } else { .None }
+}
+
+/// Adds what a browser needs to show an API answer to a page of a listed website, and answers its preflight. Errors need it
+/// too, because the page can't tell what went wrong otherwise.
+priv fn with_cors(move answer: http.Response, req: http.Request, site: Site) -> http.Response {
+    let origin = listed_origin(req, site)
+    // No endpoint takes OPTIONS, so a preflight arrives here as a 405 that says which methods the address does take.
+    if origin.is_some() && req.method() == http.Method.Options && req.header("access-control-request-method").is_some() && answer.status == 405 {
+        let methods = answer.header("Allow") ?? ""
+        answer = http.Response.empty(204)
+            .with_header("Access-Control-Allow-Methods", methods)
+            .with_header("Access-Control-Allow-Headers", API_REQUEST_HEADERS)
+            .with_header("Access-Control-Max-Age", PREFLIGHT_SECONDS)
+    }
+    for h in cors_headers(origin, req, site) { answer = (move answer).with_added_header(h.0, h.1) }
+    answer
+}
+
+/// The same for an event stream, or for the answer that refuses one.
+priv fn with_cors_on_stream(move outcome: http.Outcome, req: http.Request, site: Site) -> http.Outcome {
+    match move outcome {
+        .Reply(answer) => .Reply(with_cors(move answer, req, site)),
+        .Sse { head, config, flight } => {
+            for h in cors_headers(listed_origin(req, site), req, site) {
+                head.headers.append(h.0, h.1) ?? () // only a header that isn't valid is refused, and the settings allow no such origin
+            }
+            .Sse { head, config, flight }
+        }
+        other => other,
+    }
+}
+
+priv fn cors_headers(origin: Option<str>, req: http.Request, site: Site) -> Vec<(str, str)> {
+    if site.api_origins.is_empty() || !is_api(req) { return [] }
+    // A cache must not give one website the answer that was meant for another.
+    let headers: Vec<(str, str)> = [("Vary", "Origin")]
+    if origin is .Some(o) {
+        headers.push(("Access-Control-Allow-Origin", o.clone()))
+        headers.push(("Access-Control-Expose-Headers", API_ANSWER_HEADERS.clone()))
+    }
+    headers
+}

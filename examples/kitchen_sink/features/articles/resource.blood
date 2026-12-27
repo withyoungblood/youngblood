@@ -1,0 +1,24 @@
+/// What articles add to the app: a menu entry, pages, JSON endpoints, MCP tools and an admin table.
+namespace kitchen_sink.articles
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "articles",
+        menu: .Some(("Articles", "/articles")),
+        visitors_can_read: ANYONE_CAN_READ,
+        visitors_can_open_files: ANYONE_CAN_READ,
+        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+        // Open pages and apps hear when a person's articles change.
+        live: [youngblood.live.Watched { table: "articles", everyone: ANYONE_CAN_READ }],
+        // The admin finds the other columns by itself.
+        admin: [youngblood.admin.Table {
+            table: "articles", singular: "article", plural: "articles", title: "title",
+            fields: [
+                youngblood.admin.Field { column: "title", max_chars: MAX_CHARS },
+                youngblood.admin.Field { column: "body", input: .LongText, max_chars: MAX_LONG_CHARS },
+            ],
+        }],
+    }
+}

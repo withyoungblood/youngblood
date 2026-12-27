@@ -1,0 +1,85 @@
+/// What this app is made of. `youngblood generate` adds a line above each `youngblood:` comment.
+namespace bookshelf
+
+pub layer Bookshelf: youngblood.App needs { sql.Db } {
+    fn info() -> youngblood.AppInfo {
+        youngblood.AppInfo { id: "bookshelf", name: "Bookshelf", about: "Made with Youngblood.", has_accounts: false }
+    }
+
+    fn migrations() -> Vec<sql.Migration> { migrations() }
+
+    fn resources(mut parts: youngblood.api.Components) -> Vec<youngblood.Resource> fails { mcp.Error } {
+        [
+            bookshelf.books.resource(mut parts)?,
+            bookshelf.loans.resource(mut parts)?,
+            // youngblood:resources
+        ]
+    }
+
+    fn show(resource: str, action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+        fails { youngblood.Refusal, sql.Error }
+    {
+        match resource {
+            "books" => bookshelf.books.show(action, req)?,
+            "loans" => bookshelf.loans.show(action, req)?,
+            // youngblood:show
+            _ => fail youngblood.missing("There is nothing here."),
+        }
+    }
+
+    fn answer(resource: str, action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+        fails { youngblood.Refusal, sql.Error }
+    {
+        match resource {
+            "books" => bookshelf.books.answer(action, req)?,
+            "loans" => bookshelf.loans.answer(action, req)?,
+            // youngblood:answer
+            _ => fail youngblood.missing("There is nothing here."),
+        }
+    }
+
+    fn call_tool(resource: str, call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+        fails { youngblood.Refusal, std.json.Bad, sql.Error }
+    {
+        match resource {
+            "books" => bookshelf.books.call_tool(call)?,
+            "loans" => bookshelf.loans.call_tool(call)?,
+            // youngblood:call_tool
+            _ => fail youngblood.missing("There is no such tool."),
+        }
+    }
+
+    fn jobs() -> Vec<youngblood.jobs.Job> {
+        [
+            youngblood.jobs.Job { name: "send_reminder" },
+            // youngblood:jobs
+        ]
+    }
+
+    /// Runs a job from the queue. If it fails, it is tried again later.
+    fn run_job(name: str, args: str) fails { youngblood.Refusal, std.json.Bad, sql.Error } {
+        match name {
+            "send_reminder" => bookshelf.background.send_reminder(std.json.decode<bookshelf.background.SendReminder>(args)?)?,
+            // youngblood:run_job
+            _ => fail youngblood.missing("There is no such job."),
+        }
+    }
+
+    /// Checks text that an admin typed, and returns what to store.
+    fn admin_clean(_table: str, _column: str, value: str) -> str fails { youngblood.Refusal } { value.trim() }
+}
+
+/// Never edit a migration that has run. Add another with the next number.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "youngblood_1", up: youngblood.MIGRATION_1 },
+        sql.Migration { version: 2, name: "youngblood_2", up: youngblood.MIGRATION_2 },
+        sql.Migration { version: 3, name: "youngblood_3", up: youngblood.MIGRATION_3 },
+        sql.Migration { version: 4, name: "youngblood_4", up: youngblood.MIGRATION_4 },
+        sql.Migration { version: 5, name: "youngblood_5", up: youngblood.MIGRATION_5 },
+        sql.Migration { version: 6, name: "youngblood_6", up: youngblood.MIGRATION_6 },
+        sql.Migration { version: 7, name: "create_books", up: bookshelf.books.CREATE_BOOKS },
+        sql.Migration { version: 8, name: "create_loans", up: bookshelf.loans.CREATE_LOANS },
+        // youngblood:migrations
+    ]
+}

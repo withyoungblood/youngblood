@@ -1,0 +1,29 @@
+feature_name: web
+purpose: "Serving pages: routing, form checks, who is signed in, the page frame and security headers."
+
+entry_points:
+  - lib/web/server.blood
+  - lib/web/gate.blood
+  - lib/web/cors.blood
+  - lib/web/pages.blood
+  - lib/web/deleting.blood
+  - lib/web/layout.blood
+  - lib/web/site.blood
+  - lib/web/public.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "Request → Gate refuses large uploads from strangers → Server finds the route → origin and session checks → App.show → page frame and headers"
+  static_files: "No route → WithPublicFiles looks in public/ → the file, 304, or the normal 404"
+  error: "Signed out → /sign-in, unless the page is public; form from another site → 403; Refusal → 404, 403, 409 or 422 page"
+
+related_features:
+  - app_contract (App.show returns a page's content)
+  - accounts (session cookie and account pages)
+  - admin (routes under /admin)
+  - api (routes under /api/v1)
+  - mcp (routes /mcp and /connect)
+
+notes: "GET /up answers OK to anyone, at any Host, so that a proxy can check the app. An app without accounts answers only requests whose Host is one of Site.origins and that no proxy passed on, because another website could otherwise read it through a name of its own. HTML templates leave out markup placed inside a select element, so use youngblood.web.select. Three kinds of page run a script of the framework's own: the API docs, Connect, and the resources' pages in an app with live updates. Their policy is SCRIPT_POLICY. A Page with runs_wasm runs the app's own script files and WebAssembly, with WASM_POLICY and without live.js, which would replace the element that a game draws in. WithPublicFiles serves files from public/ (the _PUBLIC setting) only where the router answers 404, so routes come first. It uses http.serve_file for paths, links, types, ranges and 304. Everyone can read the files. They get Cache-Control no-cache instead of no-store, and a script file gets WASM_POLICY if any page has runs_wasm, because a web worker follows the policy of its own file. The skill youngblood in cli/skill.blood tells agents how to build such a page. When Site.origins[0] is https, answers and event streams carry Strict-Transport-Security for a year, without includeSubDomains or preload. Answers that the http package makes itself, such as 413 for a body that is too large, carry none of the security headers."

@@ -1,0 +1,256 @@
+/// `youngblood deploy`, which puts the app on a server with Kamal.
+namespace youngblood_cli
+
+/// The oldest Kamal that brings an image to the server without a registry elsewhere.
+priv const OLDEST_KAMAL: str = "2.8.0"
+
+priv fn deploy(is_sure: bool, dry_run: bool) -> u8
+    needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { Problem }
+{
+    let app = app_name()?
+    let database = app_database()
+    add_deploy_files(app, database, dry_run)?
+    if dry_run && !(std.sys.Fs.exists(DEPLOY_FILE) ?? false) { return 0 }
+    let config = read_config()?
+    if needs_address(config, app) {
+        if dry_run { warn("warning: $DEPLOY_FILE has an example server and domain. The first deploy asks for yours.") } else {
+            config = with_address(config, app, ask_server()?, ask_domain(app)?)
+            write_config(config)?
+        }
+    }
+    require([address_finding(config, app)])?
+    let server = server_in(config) ?? ""
+    let domain = domain_in(config) ?? ""
+    if is_open_by_mistake(config, app, read_app()?) {
+        config = open_to_everyone(config, app, domain, dry_run)?
+    }
+    if needs_password(database) && !dry_run { create_password()? }
+
+    let backup: Option<Backup> = if database == .Sqlite { backup_in(config, app) } else { .None }
+    require(backup_findings(database, backup))?
+
+    let is_first = !(std.sys.Fs.exists(DEPLOYED_FILE) ?? false)
+    say(plan_text(app, server, domain, database, backup, is_first))
+    if dry_run { return 0 }
+    require(deploy_programs(true))?
+    require([git_finding(true)])?
+    if is_first && !is_sure {
+        if !can_ask() { fail problem("this is the first deploy from this computer. Add --yes to start it.") }
+        if !ask_yes("Deploy $app to $server?")? { say("Nothing is deployed."); return 0 }
+    }
+
+    let prepare = Step { doing: "Preparing $server", done: "Prepared $server", plain: "\nkamal server bootstrap", program: "kamal", args: ["server", "bootstrap"] }
+    if !prepare.run()? { fail problem("cannot prepare $server. See the reason above. Check that you can connect to it with SSH.") }
+    let build = Step { doing: "Building $app for the server. The first build takes a few minutes.", done: "Built $app", plain: "\nkamal build push", program: "kamal", args: ["build", "push"] }
+    if !build.run()? { fail problem("cannot build the app for the server. See the reason above. The version on the server did not change.") }
+    let start = Step { doing: "Starting $app on $server", done: "Started $app", plain: "\nkamal setup --skip-push", program: "kamal", args: ["setup", "--skip-push"] }
+    let gets_backup = match backup { .Some(b) => needs_restore(app, b)?, .None => false }
+    if gets_backup {
+        start.program = "env"
+        start.args = ["DEPLOY_TIMEOUT=$RESTORE_SECONDS", "kamal", "setup", "--skip-push"]
+    }
+    if !start.run()? {
+        if database == .Sqlite { start_old_version(app)? }
+        if gets_backup { fail problem("the app did not start. The output of Kamal above shows the reason. It first had to get the database from the backup. If that failed, the backup is unchanged, and you can deploy again.") }
+        fail problem("the new version did not start. The output of Kamal above shows the reason.")
+    }
+    std.sys.Fs.write(DEPLOYED_FILE, std.bytes.of_str("")) ?? ()
+    say("")
+    say_done("$app is online at https://$domain")
+    if !has_no_accounts(read_app()?) { say("\nTo create an admin, run kamal app exec --reuse \"$app create-admin you@example.com\".") }
+    0
+}
+
+/// Adds the files that an app from before `deploy` lacks. Files that are there stay as they are.
+priv fn add_deploy_files(app: str, database: Database, dry_run: bool) needs { Screen, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let files = [f.clone() for f in deploy_files(app, database) if !(std.sys.Fs.exists(f.path) ?? false)]
+    // Without the hook, the settings are the person's own, and they may have removed it.
+    if std.sys.Fs.exists(DEPLOY_FILE) ?? false { files = [f.clone() for f in files if !f.is_program] }
+    if files.is_empty() { return }
+    Changes { files }.apply(".", dry_run)?
+    say("")
+}
+
+priv fn read_config() -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(DEPLOY_FILE) ?? fail problem("cannot read $DEPLOY_FILE.")
+}
+
+priv fn write_config(text: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write(DEPLOY_FILE, std.bytes.of_str(text)) ?? fail problem("cannot write $DEPLOY_FILE.")
+}
+
+// Reading the settings. Kamal reads the whole file. This only looks for the lines that `new` writes.
+
+priv fn code_of(row: str) -> str { row.split(" #")[0].trim() }
+
+/// What follows `name` on its line, without quotes.
+pub fn value_of(config: str, name: str) -> Option<str> {
+    for row in config.split("\n") {
+        let code = code_of(row)
+        if code.starts_with(name) { return .Some("${code[name.len()..code.len()]}".trim().replace("\"", "").replace("'", "")) }
+    }
+    .None
+}
+
+pub fn domain_in(config: str) -> Option<str> { value_of(config, "host:") }
+
+/// The first item below `servers:`.
+pub fn server_in(config: str) -> Option<str> {
+    let is_inside = false
+    for row in config.split("\n") {
+        let code = code_of(row)
+        if row.starts_with("servers:") { is_inside = true; continue }
+        if is_inside && code.starts_with("- ") { return .Some("${code[2..code.len()]}".trim().replace("\"", "")) }
+        if is_inside && !row.is_empty() && !row.starts_with(" ") && !row.starts_with("#") { break }
+    }
+    .None
+}
+
+pub fn needs_address(config: str, app: str) -> bool {
+    server_in(config) == .Some(SERVER_PLACEHOLDER) || domain_in(config) == .Some(domain_placeholder(app))
+}
+
+pub fn with_address(config: str, app: str, server: str, domain: str) -> str {
+    config.replace(SERVER_PLACEHOLDER, server).replace(domain_placeholder(app), domain)
+}
+
+/// Says in the settings that an app without accounts is for everyone. Returns them unchanged if the line it goes below is gone.
+pub fn with_open_access(config: str, app: str) -> str {
+    let setting = std.text.upper(app)
+    let made: Vec<str> = []
+    for row in config.split("\n") {
+        made.push(row.clone())
+        if row.trim().starts_with("${setting}_URL:") { made.push("${row.split(setting)[0]}${setting}_ACCESS: everyone") }
+    }
+    std.text.join(made, "\n")
+}
+
+priv fn has_no_accounts(app: str) -> bool { in_code(app, "has_accounts: false") }
+
+/// Letters, digits, dots and hyphens, and colons for IPv6.
+pub fn is_host(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 58) || b == 45 || b == 46) { return false }
+    }
+    !text.is_empty() && !text.starts_with("-") && !text.starts_with(".")
+}
+
+pub fn is_domain(text: str) -> bool { is_host(text) && text.contains(".") && !text.contains(":") && !text.ends_with(".") }
+
+// Questions.
+
+priv fn can_ask() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) }
+
+/// One line that a person types.
+priv fn ask(question: str) -> str needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$question ") ?? ()
+    let typed = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut typed) ?? 0u64) > 0 {
+        if (std.bytes.to_str(typed.view_of()) ?? "").ends_with("\n") { return (std.bytes.to_str(typed.view_of()) ?? "").trim() }
+    }
+    say("")
+    fail problem("there was no answer.")
+}
+
+priv fn ask_yes(question: str) -> bool needs { std.sys.Stdio } fails { Problem } {
+    let answer = std.text.lower(ask("$question (y/N)")?)
+    answer == "y" || answer == "yes"
+}
+
+priv fn ask_server() -> str needs { std.sys.Stdio } fails { Problem } {
+    if !can_ask() { fail problem("$DEPLOY_FILE has no server and domain yet. Change $SERVER_PLACEHOLDER to the address of the server, and change the domain in 2 places.") }
+    let server = std.text.lower(ask("IP address of the server:")?)
+    if !is_host(server) { fail problem("$server is not an address. Use an IP address or a host name.") }
+    server
+}
+
+priv fn ask_domain(app: str) -> str needs { std.sys.Stdio } fails { Problem } {
+    let domain = std.text.lower(ask("Domain of the app, such as ${domain_placeholder(app)}:")?)
+    if !is_domain(domain) { fail problem("$domain is not a domain. Use a name such as ${domain_placeholder(app)}, without https://.") }
+    domain
+}
+
+priv fn open_to_everyone(config: str, app: str, domain: str, dry_run: bool) -> str needs { Screen, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let what = "$app has no accounts. Everyone who opens https://$domain can read, change and delete its data."
+    let line = "${std.text.upper(app)}_ACCESS: everyone"
+    if dry_run { warn("warning: $what"); return config.clone() }
+    if !can_ask() { fail problem("$what To add accounts, run youngblood generate authentication. To allow this, add $line below clear in $DEPLOY_FILE.") }
+    warn(what)
+    if !ask_yes("Allow this?")? { fail problem("nothing is deployed. To add accounts, run youngblood generate authentication.") }
+    let made = with_open_access(config, app)
+    if made == config { fail problem("cannot change $DEPLOY_FILE. Add $line below clear.") }
+    write_config(made)?
+    made
+}
+
+// What has to be there first.
+
+/// The password of the database that Kamal starts, unless the person uses another database.
+priv fn needs_password(database: Database) -> bool needs { std.sys.Fs } {
+    database != .Sqlite && (std.sys.Fs.read_text(".kamal/secrets") ?? "").contains("cat $PASSWORD_FILE") && !(std.sys.Fs.exists(PASSWORD_FILE) ?? false)
+}
+
+/// Makes the password on the first deploy. The database keeps the first one, so a new one on another computer would lock the app out.
+priv fn create_password() needs { Screen, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let how = "On the first deploy, run openssl rand -hex 24 > $PASSWORD_FILE. After that, copy the file from the computer that you deployed from."
+    if !can_ask() { fail problem("there is no $PASSWORD_FILE. $how") }
+    if !ask_yes("There is no $PASSWORD_FILE. Is this the first deploy of the app?")? { fail problem("copy $PASSWORD_FILE from the computer that you deployed from.") }
+    try {
+        let password = std.enc.hex_str(std.sys.Random.bytes(24)?)
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(PASSWORD_FILE), .CreateNew, 384)? // 0600
+        let written = try std.sys.Fs.write_all(file, std.bytes.of_str("$password\n"))
+        std.sys.Fs.close(move file)?
+        written?
+    } catch { _ => fail problem("cannot create $PASSWORD_FILE.") }
+    say_done("Created $PASSWORD_FILE. Git ignores it, so keep a copy in a safe place.")
+}
+
+priv fn is_mac() -> bool needs { std.sys.Process } { output_of("uname", ["-s"], "") == .Some("Darwin") }
+
+/// The Ruby of macOS is too old, and Homebrew doesn't put its own on the PATH. The youngblood command's folder is there already.
+pub fn how_to_install_kamal(is_mac: bool) -> str {
+    if !is_mac { return "gem install kamal" }
+    "brew install ruby\n\"$$(brew --prefix ruby)/bin/gem\" install kamal --bindir ~/.youngblood/bin"
+}
+
+// Deploying.
+
+pub fn plan_text(app: str, server: str, domain: str, database: Database, backup: Option<Backup>, is_first: bool) -> str {
+    let rows: Vec<str> = ["Deploy $app:", "  Server    $server", "  Address   https://$domain"]
+    rows.push(match database { .Sqlite => "  Database  SQLite, on the server", _ => "  Database  ${database.label()}, from .kamal/secrets" })
+    if backup is .Some(b) { rows.push("  Backup    ${b.place()}") }
+    if is_first {
+        rows.push("")
+        rows.push("Kamal connects to the server with SSH. If Docker is not there, Kamal installs it.")
+        rows.push("Before you start, point $domain to $server. Open ports 80 and 443.")
+    }
+    if database == .Sqlite { rows.push("\nThe app stops for a few seconds when the new version starts.") }
+    if database == .Sqlite && backup.is_none() { rows.push("The database has no backup. To add one, run youngblood backup setup.") }
+    "${std.text.join(rows, "\n")}\n"
+}
+
+/// Undoes what the hook did, if the new version didn't start. Kamal's proxy still sends people to the old one.
+priv fn start_old_version(app: str) needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let service = service_of(app)
+    let script = "if [ -z \"$$(docker ps --quiet --filter label=service=$service --filter label=role=web)\" ] && [ -s .kamal/$service-stopped ]; then docker start $$(cat .kamal/$service-stopped); fi"
+    let done = output_of("kamal", ["server", "exec", "--quiet", script], "")
+    // Not `kamal app start`: that takes the version of the newest commit, which is the one that did not start.
+    if done.is_none() { warn("warning: cannot start the old version again. To list the versions, run kamal app containers. To start the old one, run kamal rollback VERSION.") }
+}
+
+/// Whether the server has no database, or not yet all uploaded files, and the backup has them. If the backup can't be read, the deploy stops here, because the app
+/// would not start.
+priv fn needs_restore(app: str, backup: Backup) -> bool needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    // Any version of the app that is there can look into the volume. Without one, the server is new.
+    let script = "image=$$(docker images --quiet --filter label=service=${service_of(app)} | head -n 1); if [ -n \"$$image\" ] && docker run --rm --volume ${app}_data:/data \"$$image\" sh -c 'test -s /data/$app.db && test ! -e /data/$app.db-files.new'; then echo has-database; else echo no-database; fi"
+    let answer = output_of("kamal", ["server", "exec", "--quiet", script], "") ?? fail problem("cannot see if the server has a database. Nothing on the server changed. Try again.")
+    if answer.contains("has-database") { return false }
+    // The keys can also come from a password manager. Then only the server can ask the bucket.
+    if (std.sys.Fs.exists(BACKUP_KEYS_FILE) ?? false) && !has_backup(backup)? {
+        say("The server and the backup have no database yet. The app starts with an empty one.")
+        return false
+    }
+    say("The app first gets its data from the backup, which can take some minutes.")
+    true
+}

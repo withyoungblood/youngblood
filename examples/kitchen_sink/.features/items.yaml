@@ -1,0 +1,22 @@
+feature_name: items
+purpose: "Keeping each person's own items, through pages, the JSON API, MCP tools and the admin."
+
+entry_points:
+  - features/items/resource.blood
+  - features/items/pages.blood
+  - features/items/api.blood
+  - features/items/tools.blood
+  - features/items/items.blood
+  - apps/shared/items.blood
+
+apps:
+  - kitchen_sink
+
+user_flow:
+  primary: "Signed-in person → /items → add, open, edit or delete → model function checks the input and the owner → list"
+  error: "Bad input → the form again with a message, or 422; someone else's item → 404, as if it didn't exist, or 403 when ANYONE_CAN_READ"
+
+related_features:
+  - kitchen_sink (registers the resource and its migration in app.blood)
+  - categories (each item points at one; deleting it deletes the items)
+  - people (each item can point at one; deleting it clears the link)

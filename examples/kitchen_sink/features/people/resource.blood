@@ -1,0 +1,23 @@
+/// What people add to the app: a menu entry, pages, JSON endpoints, MCP tools and an admin table.
+namespace kitchen_sink.people
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "people",
+        menu: .Some(("People", "/people")),
+        visitors_can_read: ANYONE_CAN_READ,
+        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+        // Open pages and apps hear when a person's people change.
+        live: [youngblood.live.Watched { table: "people", everyone: ANYONE_CAN_READ }],
+        // The admin finds the other columns by itself.
+        admin: [youngblood.admin.Table {
+            table: "people", singular: "person", plural: "people", title: "name",
+            fields: [
+                youngblood.admin.Field { column: "name", max_chars: MAX_CHARS },
+                youngblood.admin.Field { column: "email", max_chars: MAX_CHARS },
+            ],
+        }],
+    }
+}

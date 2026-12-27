@@ -1,0 +1,38 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace kitchen_sink.categories
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_categories", "List categories", .Reads, "Lists the categories that the user can read.", "", [])?,
+        youngblood.mcp.describe("create_category", "Create a category", .Adds,
+            "Saves a new category. Check list_categories first.",
+            r#""name":{"type":"string"}"#, ["name"])?,
+        youngblood.mcp.describe("update_category", "Update a category", .Replaces,
+            "Changes one of the user's categories. Leave a field out to keep its current value.",
+            r#""id":{"type":"integer","description":"An id from list_categories"},"changes":{"type":"object","properties":{"name":{"type":"string"},"updated_at":{"type":"integer","description":"What list_categories said. The change is refused if the category has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CategoryChanges { id: i64, changes: CategoryUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_categories" => youngblood.mcp.answer(category_list(list_categories(viewer)?)),
+        "create_category" => {
+            let args = call.decode<NewCategory>()?
+            let input = CategoryInput { name: args.name }
+            youngblood.mcp.answer(category_json(create_category(viewer, input)?))
+        }
+        "update_category" => {
+            let args = call.decode<CategoryChanges>()?
+            let old = get_category(viewer, args.id)?
+            youngblood.mcp.answer(category_json(update_category(viewer, old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

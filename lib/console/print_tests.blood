@@ -1,0 +1,116 @@
+namespace youngblood.console
+
+priv fn book_rows(titles: Vec<str>, more: bool) -> Answer {
+    .Rows {
+        columns: ["id", "title", "is_read"],
+        rows: [[Cell.Number(i.to_i64() + 1), Cell.Text(titles[i].clone()), Cell.Flag(i == 0)] for i in 0..titles.len()],
+        more,
+    }
+}
+
+priv fn one_cell(name: str, cell: Cell) -> Answer { .Record { columns: [name.clone()], cells: [cell.clone()] } }
+
+test "console print: rows are an aligned table, also with wide characters" {
+    assert as_text(book_rows(["Emma", "吾輩は猫"], false), 80) == "id  title     is_read\n──  ────────  ───────\n1   Emma      true\n2   吾輩は猫  false\n\n2 records"
+}
+
+test "console print: the last line says how many records there are" {
+    assert as_text(book_rows([], false), 80) == "No records."
+    assert as_text(book_rows(["Emma"], false), 80).ends_with("\n1 record")
+    assert as_text(book_rows([std.text.repeat("a", 3) for _ in 0..50], true), 80)
+        .ends_with("\n50 records. There are more. To see them, add a larger limit or an offset.")
+}
+
+test "console print: the last line counts tables and columns by their own name" {
+    for noun in ["table", "column"] {
+        let one: Vec<Vec<Cell>> = [[.Text("books")]]
+        let two: Vec<Vec<Cell>> = [[.Text("books")], [.Text("loans")]]
+        let single = Answer.Rows { columns: ["name"], rows: one, more: false, noun: noun.clone() }
+        assert as_text(single, 80).ends_with("\n1 $noun")
+        assert as_text(.Rows { columns: ["name"], rows: two, more: false, noun: noun.clone() }, 80).ends_with("\n2 ${noun}s")
+        assert as_json(single) == r#"[{"name":"books"}]"#
+    }
+}
+
+test "console print: a wide table cuts its widest text, between characters" {
+    let shown = as_text(book_rows([std.text.repeat("猫", 40)], false), 30)
+    for line in shown.lines() { assert std.text.str_width(line) <= 30 }
+    assert shown.contains("1   ${std.text.repeat("猫", 8)}…  true")
+    let two = Answer.Rows { columns: ["a", "b"], rows: [[.Text(std.text.repeat("x", 90)), .Text("short enough")]], more: false }
+    assert as_text(two, 40).contains("${std.text.repeat("x", 25)}…  short enough\n")
+}
+
+test "console print: a table that can't fit becomes blocks" {
+    assert as_text(book_rows(["A very long title", "Emma"], false), 16)
+        == "id: 1\ntitle: A very l…\nis_read: true\n\nid: 2\ntitle: Emma\nis_read: false\n\n2 records"
+    for width in 1..40u64 {
+        assert as_text(book_rows(["A very long title"], false), width).ends_with("1 record")
+    }
+}
+
+test "console print: without a width nothing is cut and a record stays on one line" {
+    let long = std.text.repeat("word ", 100)
+    let shown = as_text(book_rows(["$long\r\nand\tmore"], false), 0)
+    assert shown.contains("$long and more  true")
+    assert shown.lines().len() == 5
+}
+
+test "console print: a record shows every value in full" {
+    let record = Answer.Record {
+        columns: ["id", "notes", "author", "added_at", "cover", "rating", "empty"],
+        cells: [.Number(3), .Text("One\r\n\n\tTwo\n"), .Null, .Time(1_798_326_730), .Binary { bytes: 12 }, .Real(4.5), .Text("")],
+    }
+    assert as_text(record, 10) == "id        3\nnotes     One\n\n          \tTwo\nauthor    null\nadded_at  2026-12-26 23:12:10\ncover     12 bytes\nrating    4.5\nempty"
+}
+
+test "console print: stored text can't control the terminal" {
+    for code in [0u32, 7, 8, 11, 27, 127, 0x85, 0x9b, 0x202e, 0x2066] {
+        let bad = std.text.from_scalar(code)
+        let name = "na${bad}me"
+        let text = Cell.Text("a${bad}[31mb")
+        for shown in [
+            as_text(one_cell(name, text), 0),
+            as_text(.Rows { columns: [name.clone()], rows: [[text.clone()]], more: false }, 0),
+            as_text(.Rows { columns: [name.clone()], rows: [[text.clone()]], more: false }, 8),
+            as_text(.Said("a${bad}[31mb"), 0),
+        ] {
+            assert !shown.contains(bad)
+            assert shown.contains("a�")
+        }
+    }
+    assert as_text(one_cell("a\nb", .Text("real\rfake")), 0) == "a b  real\n     fake"
+}
+
+test "console print: extreme times are plain numbers" {
+    assert as_text(one_cell("at", .Time(std.i64.MAX)), 0) == "at  9223372036854775807"
+    assert as_text(one_cell("at", .Time(std.i64.MIN)), 0) == "at  -9223372036854775808"
+    assert as_text(one_cell("at", .Time(-1)), 0) == "at  1969-12-31 23:59:59"
+}
+
+test "console print: other answers are one short text" {
+    assert as_text(.Number(-7), 80) == "-7"
+    assert as_text(.Changed { count: 1 }, 80) == "1 record changed"
+    assert as_text(.Changed { count: 2 }, 80) == "2 records changed"
+    assert as_text(.Said("Two\nlines\n"), 80) == "Two\nlines"
+}
+
+test "console print: JSON has every kind of value" {
+    let row: Vec<Cell> = [.Null, .Flag(true), .Number(std.i64.MIN), .Real(0.5), .Real(std.f64.NAN), .Text("a\"\n\u{1b}"), .Time(5), .Binary { bytes: 12 }]
+    let columns: Vec<str> = ["n", "f", "i", "r", "x", "t", "at", "b"]
+    let object = r#"{"n":null,"f":true,"i":-9223372036854775808,"r":0.5,"x":null,"t":"a\"\n\u001b","at":5,"b":{"bytes":12}}"#
+    assert as_json(.Record { columns: columns.clone(), cells: row.clone() }) == object
+    assert as_json(.Rows { columns, rows: [row.clone(), row], more: true }) == "[$object,$object]"
+    assert as_json(book_rows([], false)) == "[]"
+    assert as_json(.Number(3)) == "3"
+    assert as_json(.Changed { count: 2 }) == r#"{"changed":2}"#
+    assert as_json(.Said("Bye")) == r#"{"message":"Bye"}"#
+}
+
+test "console print: columns with the same name get their own key in JSON" {
+    let record = Answer.Record { columns: ["a", "a", "a_2", "a", "a_2"], cells: [.Number(1), .Number(2), .Number(3), .Number(4), .Number(5)] }
+    assert as_json(record) == r#"{"a":1,"a_3":2,"a_2":3,"a_4":4,"a_2_2":5}"#
+}
+
+test "console print: JSON escapes characters that could change a terminal" {
+    assert as_json(.Said("a\u{9b}b\u{202e}c")) == r#"{"message":"a\u009bb\u202ec"}"#
+}

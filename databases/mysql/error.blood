@@ -1,0 +1,38 @@
+/// What can go wrong with a connection, and what the server's numbers mean to an app.
+namespace youngblood.mysql
+
+/// Why a command failed. After a `broken` one nobody knows what the server sends next, so its connection has to go.
+@derive(Copy, Eq, Show)
+priv struct Failure { error: sql.Error, code: u16 = 0, broken: bool = true }
+
+/// The server, or someone in between, doesn't follow the protocol.
+priv fn garbled() -> Failure { Failure { error: .Internal } }
+
+/// The connection is gone, or was never there.
+priv fn lost() -> Failure { Failure { error: .Connection } }
+
+priv fn server_failure(code: u16) -> Failure {
+    let error = error_of(code)
+    // The server closes the connection itself after these.
+    // 1317 also comes last from a connection that somebody ends (`KILL`).
+    let broken = error is .Connection || code == 1153 || code == 1317
+    Failure { error, code, broken }
+}
+
+/// The numbers are at https://dev.mysql.com/doc/mysql-errors/8.0/en/server-error-reference.html
+priv fn error_of(code: u16) -> sql.Error {
+    match code {
+        1022 | 1062 | 1169 | 1586 => .UniqueViolation,
+        1216 | 1217 | 1451 | 1452 => .ForeignKeyViolation,
+        1048 | 1138 | 1263 | 1264 | 1265 | 1292 | 1364 | 1366 | 1406 | 3140 | 3819 | 4025 => .Constraint,
+        1064 | 1065 | 1149 => .Syntax { at: 0 },
+        1049 | 1051 | 1054 | 1091 | 1109 | 1146 | 1176 | 1305 => .NotFound,
+        1040 | 1203 | 1205 | 1213 | 1226 | 1615 | 3572 => .Busy,
+        1317 | 3024 => .Timeout,
+        1042 | 1043 | 1044 | 1045 | 1053 | 1077 | 1079 | 1129 | 1130 | 1251 | 1698 | 1820 | 1862 | 1927 | 3118 | 3159 | 3169 | 4031 => .Connection,
+        1568 | 1792 => .Transaction,
+        // The statement has something that the server can't do, or not with these values.
+        1050 | 1052 | 1060 | 1061 | 1093 | 1110 | 1111 | 1136 | 1142 | 1143 | 1153 | 1210 | 1227 | 1235 | 1390 | 3065 => .Usage,
+        _ => .Internal,
+    }
+}

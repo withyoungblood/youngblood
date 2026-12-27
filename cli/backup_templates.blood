@@ -1,0 +1,92 @@
+/// What `youngblood backup setup` adds to the files for a deploy.
+namespace youngblood_cli
+
+priv const LITESTREAM_VERSION: str = "0.5.21"
+/// From checksums.txt of that release.
+priv const LITESTREAM_SHA256_AMD64: str = "c6bf22d41d4d33a1b7bdcab72babba74f412d20b3404ac4079dd32902c914cb6"
+priv const LITESTREAM_SHA256_ARM64: str = "9633042e7586712b44412c8e4326175cb27ffd23f44696a2cea82100685be066"
+
+pub fn has_litestream(dockerfile: str) -> bool { dockerfile.contains("ARG LITESTREAM_VERSION=") }
+
+/// The Dockerfile with Litestream, which then starts the app. `.None` if someone changed the lines that this goes next to.
+pub fn with_litestream(dockerfile: str, app: str) -> Option<str> {
+    if has_litestream(dockerfile) { return .Some(dockerfile.clone()) }
+    let folder = "WORKDIR /app\n"
+    let program = "COPY --from=build /out/$app /usr/local/bin/\n"
+    let start = "CMD [\"$app\"]"
+    for part in [folder.clone(), program.clone(), start.clone()] { if dockerfile.split(part).len() != 2 { return .None } }
+    let values: Vec<(str, str)> = [
+        ("app", app.clone()), ("APP", std.text.upper(app)), ("version", LITESTREAM_VERSION.clone()),
+        ("amd64", LITESTREAM_SHA256_AMD64.clone()), ("arm64", LITESTREAM_SHA256_ARM64.clone()),
+    ]
+    .Some(dockerfile
+        .replace(folder, "${fill(GET_LITESTREAM, values)}$folder")
+        .replace(program, "$program${fill(COPY_LITESTREAM, values)}")
+        .replace(start, fill(START_WITH_LITESTREAM, values)))
+}
+
+/// A Dockerfile from an older version of this tool, with the Litestream version that this one was tested with.
+pub fn with_litestream_version(dockerfile: str) -> str {
+    let made: Vec<str> = []
+    for row in dockerfile.split("\n") {
+        made.push(
+            if row.starts_with("ARG LITESTREAM_VERSION=") { "ARG LITESTREAM_VERSION=$LITESTREAM_VERSION" } else
+            if row.starts_with("ARG LITESTREAM_SHA256_AMD64=") { "ARG LITESTREAM_SHA256_AMD64=$LITESTREAM_SHA256_AMD64" } else
+            if row.starts_with("ARG LITESTREAM_SHA256_ARM64=") { "ARG LITESTREAM_SHA256_ARM64=$LITESTREAM_SHA256_ARM64" } else { row.clone() }
+        )
+    }
+    std.text.join(made, "\n")
+}
+
+priv const GET_LITESTREAM: str = r#"# Litestream copies the database to the backup.
+ARG LITESTREAM_VERSION=<<version>>
+ARG LITESTREAM_SHA256_AMD64=<<amd64>>
+ARG LITESTREAM_SHA256_ARM64=<<arm64>>
+RUN case "$TARGETARCH" in \
+      amd64) cpu=x86_64; sum=$LITESTREAM_SHA256_AMD64 ;; \
+      arm64) cpu=arm64; sum=$LITESTREAM_SHA256_ARM64 ;; \
+    esac; \
+    curl -fsSL --retry 3 "https://github.com/benbjohnson/litestream/releases/download/v$LITESTREAM_VERSION/litestream-$LITESTREAM_VERSION-linux-$cpu.tar.gz" -o /tmp/litestream.tar.gz && \
+    echo "$sum  /tmp/litestream.tar.gz" | sha256sum -c - && \
+    mkdir -p /out && tar -xzf /tmp/litestream.tar.gz -C /out litestream
+
+"#
+
+// The quotes around END keep Docker from filling in the variables. Litestream does that when it starts.
+priv const COPY_LITESTREAM: str = r#"COPY --from=build /out/litestream /usr/local/bin/
+COPY <<"END" /etc/litestream.yml
+# The bucket is in config/deploy.yml, and its keys come from .kamal/secrets.
+snapshot:
+  interval: 24h
+  # How far back a restore can go: 30 days.
+  retention: 720h
+# Less than the 30 seconds that a container has to stop.
+shutdown-sync-timeout: 20s
+socket:
+  enabled: true
+  path: /tmp/litestream.sock
+dbs:
+  - path: /data/<<app>>.db
+    replica:
+      type: s3
+      bucket: "${<<APP>>_BACKUP_BUCKET}"
+      path: "${<<APP>>_BACKUP_PATH}/database"
+      region: "${<<APP>>_BACKUP_REGION}"
+      endpoint: "${<<APP>>_BACKUP_ENDPOINT}"
+END
+"#
+
+priv const START_WITH_LITESTREAM: str = r#"# If there is no database, Litestream first gets it from the backup. If that fails, the app does not start.
+CMD ["litestream", "replicate", "-restore-if-db-not-exists", "-exec", "<<app>>"]"#
+
+priv const BACKUP_SECRETS: str = r#"
+# youngblood backup setup creates this file. Keep a copy of it in a safe place.
+LITESTREAM_ACCESS_KEY_ID=$(sed -n 1p .kamal/backup_keys)
+LITESTREAM_SECRET_ACCESS_KEY=$(sed -n 2p .kamal/backup_keys)
+"#
+
+/// A server without a database gets it before the app answers. `deploy` sets the variable for that.
+priv const RESTORE_TIMEOUT: str = r#"
+# The seconds that a new version has to answer. youngblood deploy allows more when the database has to come from the backup.
+deploy_timeout: <%= ENV.fetch("DEPLOY_TIMEOUT", 30) %>
+"#

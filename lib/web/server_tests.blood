@@ -1,0 +1,452 @@
+/// Requests through the whole app, from routing to the database, without a socket.
+namespace youngblood.web
+
+priv const SITE: str = "http://localhost"
+priv const JOIN: str = "name=Eve&email=eve%40example.com&password=correct+horse+battery"
+priv const WRONG: str = "email=ada%40example.com&password=nope"
+priv const RIGHT: str = "email=ada%40example.com&password=correct+horse+battery"
+
+priv fn get(path: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    http.Call.execute(http.ClientRequest.get("$SITE$path").with_header("Cookie", cookie)?)?
+}
+
+priv fn post_from(origin: str, path: str, cookie: str, body: str) -> http.ClientResponse
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    http.Call.execute(
+        http.ClientRequest.post("$SITE$path").with_text_body(body)
+            .with_header("Origin", origin)?
+            .with_header("Cookie", cookie)?,
+    )?
+}
+
+priv fn post(path: str, cookie: str, body: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    post_from(SITE, path, cookie, body)?
+}
+
+priv fn cookie_of(answer: http.ClientResponse) -> str fails { std.NotFound } {
+    std.text.split_once(answer.header("set-cookie") ?? "", ";")?.before
+}
+
+/// Creates an account and returns its `Cookie` header.
+priv fn join(name: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.NotFound } {
+    cookie_of(post("/sign-up", "none=0", "name=$name&email=$name%40example.com&password=correct+horse+battery")?)?
+}
+
+/// Creates an admin and returns its `Cookie` header.
+priv fn admin_cookie(email: str) -> str
+    needs { http.Call, youngblood.admin.AdminSite, sql.Db, std.sys.Random }
+    fails { http.ClientError, http.InvalidHeader, youngblood.admin.Invalid, youngblood.admin.Unavailable, sql.Error, std.NotFound }
+{
+    let password = youngblood.admin.create_admin(email)?
+    cookie_of(post("/admin/sign-in", "none=0", "email=$email&password=$password")?)?
+}
+
+priv fn text(answer: http.ClientResponse) -> str { std.bytes.to_str(answer.body) ?? "" }
+
+/// Posts a form that arrived through a proxy, with one `X-Forwarded-For` header for each of `forwarded`.
+priv fn post_through(forwarded: [str], path: str, body: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let request = http.ClientRequest.post("$SITE$path").with_text_body(body).with_header("Origin", SITE)?
+    for f in forwarded { request = request.with_added_header("X-Forwarded-For", f)? }
+    http.Call.execute(request)?
+}
+
+/// Whether the server asked for the body, and the status of its answer. The request announces its body and
+/// waits for `100 Continue` before sending it.
+priv fn send_large(method: http.Method, path: str, headers: [(str, str)]) -> (bool, u16) needs { http.App, http.HeadGate } {
+    let request = http.TestReq.new(method, path).body_text(std.text.repeat("x", 100_000)).expect_continue()
+    for h in headers { request = (move request).header(h.0, h.1) }
+    let answer = http.call_gated(request, http.Config {})
+    (answer.saw_continue, answer.status)
+}
+
+test "signed-out visitors see what the app is, and are sent to sign in for the rest" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            assert text(get("/", "none=0")?).contains("Short notes.")
+            for path in ["/notes", "/connect", "/api/v1/docs"] {
+                assert get(path, "notes_session=made-up")?.header("location") == .Some("/sign-in")
+            }
+            assert get("/sign-in", "none=0")?.status == 200
+            assert get("/nowhere", "none=0")?.status == 404
+        }
+    }
+}
+
+test "signing up, signing out and signing in" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let cookie = join("ada")?
+            assert cookie.starts_with("notes_session=") // apps on other ports have cookies of their own
+            assert text(get("/", cookie)?).contains("Sign out")
+            let left = post("/sign-out", cookie, "")?
+            assert (left.header("set-cookie") ?? "").contains("Max-Age=0")
+            assert get("/notes", cookie)?.status == 303
+
+            let wrong = post("/sign-in", "none=0", WRONG)?
+            assert wrong.status == 401
+            assert wrong.header("set-cookie") == .None
+            assert text(wrong).contains("ada@example.com")
+            assert post("/sign-in", "none=0", RIGHT)?.status == 303
+        }
+    }
+}
+
+test "closing sign-up leaves accounts to the admin" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false, open_sign_up: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            assert !text(get("/", "none=0")?).contains("/sign-up")
+            assert get("/sign-up", "none=0")?.status == 403
+            assert post("/sign-up", "none=0", JOIN)?.status == 403
+            assert sql"SELECT count(*) FROM users".scalar<i64>()? == 0
+            let root = admin_cookie("root@example.com")?
+            assert post("/admin/users/new", root, "name=Ada&$RIGHT&is_active=1")?.status == 303
+            assert post("/sign-in", "none=0", RIGHT)?.header("location") == .Some("/")
+        }
+    }
+}
+
+test "the session cookie is hidden from scripts, and limited to HTTPS when asked" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()] }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let cookie = post("/sign-up", "none=0", JOIN)?.header("set-cookie") ?? ""
+            for part in ["HttpOnly", "SameSite=Lax", "Secure"] { assert cookie.contains(part) }
+        }
+    }
+}
+
+test "signing in as someone else ends the old session" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let _ = join("grace")?
+            let grace = cookie_of(post("/sign-in", ada, "email=grace%40example.com&password=correct+horse+battery")?)?
+            assert text(get("/", grace)?).contains("grace")
+            assert get("/notes", ada)?.status == 303
+        }
+    }
+}
+
+test "the public address must be a plain https origin" {
+    let .Some(local) = Site.from_setting("", 12080) else { fail std.NotFound {} }
+    assert !local.secure_cookies
+    assert local.origins.contains("http://localhost:12080")
+    let .Some(default_port) = Site.from_setting("", 80) else { fail std.NotFound {} }
+    assert default_port.origins.contains("http://localhost")
+    let .Some(public) = Site.from_setting("https://books.example:8443", 12080) else { fail std.NotFound {} }
+    assert public.secure_cookies
+    assert public.origins == ["https://books.example:8443"]
+    for bad in ["1", "https://", "http://books.example", "https://books.example/", "https://Books.example", "https://:", "https://books.example:443"] {
+        assert Site.from_setting(bad, 12080).is_none()
+    }
+}
+
+test "forms from other sites are refused" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let cookie = join("ada")?
+            for origin in ["http://evil.example", "null", "http://localhost.evil.example"] {
+                assert post_from(origin, "/notes", cookie, "title=Engine")?.status == 403
+            }
+            let missing = http.Call.execute(http.ClientRequest.post("$SITE/notes").with_text_body("title=Engine").with_header("Cookie", cookie)?)?
+            assert missing.status == 403
+            assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "a resource's pages are framed, private and escaped, and its refusals are shown" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let grace = join("grace")?
+            assert post("/notes", ada, "title=%3Cscript%3E")?.header("location") == .Some("/notes")
+            let list = text(get("/notes", ada)?)
+            assert list.contains("&lt;script&gt;")
+            assert !list.contains("<script>")
+            assert list.contains("<a href=\"/notes\">Notes</a>")
+            assert get("/notes/1", ada)?.status == 200
+            let hidden = get("/notes/1", grace)?
+            assert hidden.status == 404
+            assert text(hidden) == text(get("/notes/99", grace)?)
+            assert get("/notes/x", ada)?.status == 404
+            assert post("/notes", ada, "title=+")?.status == 422
+        }
+    }
+}
+
+test "every answer carries the security headers" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            for path in ["/", "/sign-in", "/admin/sign-in", "/nowhere", "/api/v1/me"] {
+                let answer = get(path, "none=0")?
+                assert (answer.header("content-security-policy") ?? "script-src").contains("default-src 'none'")
+                assert !(answer.header("content-security-policy") ?? "script-src").contains("script-src")
+                assert answer.header("x-content-type-options") == .Some("nosniff")
+                assert answer.header("cache-control") == .Some("no-store")
+            }
+        }
+    }
+}
+
+test "browsers are told to use only HTTPS when the app has a public address" {
+    for (origin, expected) in [("https://notes.example", "max-age=31536000"), (youngblood.TEST_SITE, "none")] {
+        provide {
+            std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, http.SseHub.Memory(http.SseHubConfig {}),
+            sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp, youngblood.live.Streams.Memory(0),
+        } {
+            let plan = youngblood.Plan.load()?
+            let site = youngblood.web.Site { origins: [origin.clone()] }
+            let cost = youngblood.accounts.HashCost.for_tests()
+            provide {
+                youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+                youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+                Server(site.clone(), plan.clone()), Gate(site.clone(), plan.clone()),
+                http.Exchange.FromAppGated, WithStreams(site.clone(), plan.clone()),
+            } {
+                let server = http.TestServer.new()?
+                let session = youngblood.accounts.Auth.sign_up("ada@example.com", "Ada", "correct horse battery")?.value
+                // A page, an API answer, a refused form, and an event stream.
+                for (request, status) in [
+                    (http.TestReq.get("/sign-in"), 200u16), (http.TestReq.get("/api/v1/me"), 401u16), (http.TestReq.new(.Post, "/sign-in"), 403u16),
+                    (http.TestReq.get("/api/v1/changes").header("Cookie", "notes_session=$session"), 200u16),
+                ] {
+                    let answer = server.call(request)
+                    assert answer.status == status
+                    assert (answer.header("strict-transport-security") ?? "none") == expected
+                }
+            }
+        }
+    }
+}
+
+test "the app and the API share one limit on signing in" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let _ = join("ada")?
+            let api = http.ClientRequest.post("$SITE/api/v1/sessions").with_json_body("{\"email\":\"ada@example.com\",\"password\":\"nope\"}")
+            // Without a proxy the header is ignored, so changing it doesn't help.
+            for i in 0..5 { assert post_through(["192.0.2.$i"], "/sign-in", WRONG)?.status == 401 }
+            for _ in 0..5 { assert http.Call.execute(api)?.status == 401 }
+            let page = post_through(["192.0.2.9"], "/sign-in", RIGHT)?
+            assert page.status == 429
+            assert page.header("retry-after").is_some()
+            assert http.Call.execute(api)?.status == 429
+
+            // An admin can see the lock, and end it.
+            let root = admin_cookie("root@example.com")?
+            assert text(get("/admin/sign_in_failures", root)?).contains("ada@example.com")
+            assert post("/admin/sign_in_failures/1/delete", root, "")?.status == 303
+            assert post("/sign-in", "none=0", RIGHT)?.status == 303
+        }
+    }
+}
+
+test "behind a proxy, only the address that the proxy added counts" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false, behind_proxy: true }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let _ = join("ada")?
+            for i in 0..10 { assert post_through(["203.0.113.$i, 192.0.2.1"], "/sign-in", WRONG)?.status == 401 }
+            assert post_through(["192.0.2.2", "192.0.2.1"], "/sign-in", RIGHT)?.status == 429
+            assert post_through(["192.0.2.1", "192.0.2.2"], "/sign-in", RIGHT)?.status == 303
+        }
+    }
+}
+
+test "behind a proxy, one address can't create accounts or ask for resets without end" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false, behind_proxy: true }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            for _ in 0..youngblood.limits.REQUESTS_PER_CLIENT {
+                youngblood.limits.count_request(.SignUp, "192.0.2.1")?
+                youngblood.limits.count_request(.PasswordReset, "192.0.2.1")?
+            }
+            let form = post_through(["192.0.2.2, 192.0.2.1"], "/sign-up", JOIN)?
+            assert form.status == 429 && form.header("retry-after").is_some()
+            assert text(form).contains("Too many requests") && text(form).contains("eve@example.com")
+            assert post_through(["192.0.2.2"], "/sign-up", JOIN)?.status == 303
+
+            let forgot = post_through(["192.0.2.2, 192.0.2.1"], "/forgot-password", "email=eve%40example.com")?
+            assert forgot.status == 429 && forgot.header("retry-after").is_some()
+            assert text(forgot).contains("Too many requests")
+            assert post_through(["192.0.2.2"], "/forgot-password", "email=eve%40example.com")?.status == 200
+
+            let api = http.ClientRequest.post("$SITE/api/v1/users").with_json_body("{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery\"}")
+            let refused = http.Call.execute(api.clone().with_header("X-Forwarded-For", "192.0.2.2, 192.0.2.1")?)?
+            assert refused.status == 429 && refused.header("retry-after").is_some()
+            assert http.Call.execute(api.with_header("X-Forwarded-For", "192.0.2.2")?)?.status == 201
+        }
+    }
+}
+
+test "a large body is read only from someone who may send it" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let origin = ("Origin", SITE.clone())
+            let foreign = ("Origin", "http://evil.example")
+            let ada = ("Cookie", join("ada")?)
+            let root = ("Cookie", admin_cookie("root@example.com")?)
+            let token = ("Authorization", "Bearer ${youngblood.accounts.create_access_token("notes", 1, "Script")?.value}")
+            let stale = ("Authorization", "Bearer made-up")
+            assert send_large(.Post, "/notes", [origin.clone()]) == (false, 303)
+            assert send_large(.Post, "/notes", [foreign.clone(), ada.clone()]) == (false, 403)
+            assert send_large(.Post, "/notes", [origin.clone(), ada.clone()]) == (true, 422)
+            for path in ["/sign-in", "/sign-up", "/admin/sign-in", "/api/v1/sessions"] {
+                assert send_large(.Post, path, [origin.clone()]) == (false, 413)
+            }
+            assert send_large(.Post, "/admin/notes/1", [origin.clone(), ada.clone()]) == (false, 303)
+            assert send_large(.Post, "/admin/notes/1", [origin.clone(), root.clone()]).0
+            assert send_large(.Post, "/api/v1/notes", []) == (false, 401)
+            assert send_large(.Post, "/api/v1/notes", [stale.clone(), ada.clone(), origin.clone()]) == (false, 401)
+            assert send_large(.Post, "/api/v1/notes", [token.clone()]) == (true, 422)
+            assert send_large(.Post, "/mcp", [stale.clone()]) == (false, 401)
+            assert send_large(.Post, "/mcp", [token.clone(), foreign.clone()]) == (false, 403)
+            assert send_large(.Post, "/mcp", [token.clone()]).0
+        }
+    }
+}
+
+test "times and numbers survive a form, and an absurd time doesn't stop the app" {
+    assert time_value(.Some(1_769_850_000)) == "2026-01-31T09:00"
+    assert time_value(.Some(1_769_850_040)) == "2026-01-31T09:00:40"
+    assert time_value(.None) == ""
+    assert time_input("due_at", .Some(1_769_850_040), true).into_str().contains("step=\"1\"")
+    assert !time_input("due_at", .Some(1_769_850_000), true).into_str().contains("step")
+    assert format_when(1_769_850_000) == "2026-01-31 09:00 UTC"
+    assert format_when(std.i64.MAX) == "${std.i64.MAX}"
+    // An edit form that came up empty would remove the time when it is saved.
+    let cases: Vec<(str, i64)> = [
+        ("0001-01-01T00:00", -62_135_596_800), ("1066-10-14T09:00", -28_502_722_800), ("1799-12-31T23:59:59", -5_364_662_401), ("1970-01-01T00:00", 0),
+        ("2200-02-28T12:00", 7_263_172_800), ("2400-02-29T00:00", 13_574_563_200), ("9999-12-31T23:59", 253_402_300_740),
+    ]
+    for c in cases {
+        assert parse_civil(c.0) == .Some(c.1) && time_value(.Some(c.1)) == c.0
+    }
+    for wrong in ["", "soon", "0000-01-01T00:00", "10000-01-01T00:00", "-001-01-01T00:00", "2100-02-29T00:00", "2026-01-31 09"] { assert parse_civil(wrong).is_none() }
+}
+
+test "a choice keeps the current value and escapes labels" {
+    let made = select("book_id", [("1", "<b>"), ("2", "Two")], "2", true).into_str()
+    assert made.contains("&lt;b&gt;")
+    assert made.contains("<option value=\"2\" selected>Two</option>")
+}

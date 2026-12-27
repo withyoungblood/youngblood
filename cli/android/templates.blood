@@ -1,0 +1,351 @@
+/// The files of apps/android. `files` fills in `<<app>>` and the like.
+namespace youngblood_cli.android
+
+priv const PACKAGE_BLOOD: str = r##"/// The Android app. Gradle builds it from this folder, with the library that this package makes.
+Package {
+    name: "<<app>>.android"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "<<app>>.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep {
+            name: "youngblood.android"
+            source: <<android_source>>
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["JNI_OnLoad", "youngblood_open", "youngblood_close", "youngblood_event", "youngblood_screens", "youngblood_carry_out"
+            "youngblood_listen", "youngblood_forget"]
+        common: Link { libs: ["log", "m", "dl"] }
+    }
+}
+"##
+
+priv const MAIN_BLOOD: str = r##"/// The functions that Android calls. Youngblood's `youngblood.android` does the work, and apps/shared says what is in
+/// the app. Jetpack Compose shows it, with code that also comes from Youngblood.
+namespace <<app>>.android
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 {
+    let _ = reserved
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.load(vm) }
+}
+
+@export("youngblood_open")
+pub fn open() -> u64 {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.screens_open(<<app>>.client.app()) }
+}
+
+@export("youngblood_close")
+pub fn close(handle: u64) -> bool { youngblood.android.screens_close(handle) }
+
+@export("youngblood_event")
+pub fn event(handle: u64, kind: u32, data: [u8]) {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.screens_event(handle, kind, data) }
+}
+
+@export("youngblood_screens")
+pub fn screens(handle: u64, mut out: [u8]) -> u64 { youngblood.android.screens_read(handle, mut out) }
+
+@export("youngblood_carry_out")
+pub fn carry_out(job: u64) -> u64 {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.carry_out(job) }
+}
+
+@export("youngblood_listen")
+pub fn listen(token: [u8]) -> u64 {
+    provide { std.sys.Host, youngblood.android.AndroidScreens } { youngblood.android.listen(token) }
+}
+
+@export("youngblood_forget")
+pub fn forget(answer: u64) { youngblood.android.forget(answer) }
+"##
+
+priv const BUILD_BLOOD: str = r##"#!/bin/bash
+# Builds the Blood code for Gradle, which runs this before it compiles app/.
+#
+# Leaves jni/arm64-v8a/libapp.so in the given folder, and the Kotlin and Java code of Youngblood and native_screens in java/.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org"; exit 1; }
+[ $# = 1 ] || { echo "usage: build-blood OUTPUT-FOLDER" >&2; exit 2; }
+android="$(cd "$(dirname "$0")" && pwd)"
+out="$1"
+cd "$android/.."
+
+blood pkg fetch
+# Blood keeps each package in a folder named after its hash in package.lock.
+package() {
+    local hash
+    hash="$(awk -v name="name: \"$1\"" 'index($0, name) { found = 1 } found && /hash:/ { gsub(/.*blake3:|".*/, ""); print; exit }' package.lock)"
+    for cache in "$HOME/Library/Caches/blood/v1/pkgs" "$HOME/.cache/blood/v1/pkgs"; do
+        [ -z "$hash" ] || [ ! -d "$cache/$hash" ] || { echo "$cache/$hash"; return; }
+    done
+    echo "error: Can't find the package $1." >&2
+    exit 1
+}
+shell="$(package youngblood.android)"
+screens="$(package native_screens)"
+
+# The package also has code for older apps, where Blood draws the screens. Some of its classes have the same names.
+classes="$out/java/youngblood/android"
+rm -rf "$out/java" # or a class that an update removed would stay
+mkdir -p "$classes" "$out/java/nativescreens" "$out/jni/arm64-v8a"
+cp "$shell"/compose/youngblood/android/* "$shell"/java/youngblood/android/{Vault,Web}.java "$classes/"
+cp "$screens"/android/nativescreens/* "$out/java/nativescreens/"
+chmod -R u+w "$out"
+
+blood build <<app>>.android --emit cdylib --release --target android-arm64 -o "$out/jni/arm64-v8a/libapp.so"
+"##
+
+priv const RUN: str = r##"#!/bin/bash
+# Builds the app, and starts it in the emulator or on the phone that is connected. The server has to be running.
+#
+# Passes its arguments to Gradle, such as -Pserver=https://<<app>>.example
+set -euo pipefail
+cd "$(dirname "$0")"
+adb="${ANDROID_HOME:?"must be the folder of the Android SDK, such as ~/Library/Android/sdk"}/platform-tools/adb"
+"$adb" get-state > /dev/null || { echo "error: start one emulator, or connect one phone with USB debugging" >&2; exit 1; }
+port="${<<APP>>_PORT:-12080}"
+"$adb" reverse "tcp:$port" "tcp:$port" > /dev/null # so that localhost on the phone is this computer
+./gradlew --console=plain -q installDebug "-Pserver=http://localhost:$port" "$@"
+# The applicationId can change. The activity stays in the namespace of app/build.gradle.kts.
+id="$(sed -n 's/.*"applicationId": *"\([^"]*\)".*/\1/p' app/build/outputs/apk/debug/output-metadata.json || true)"
+"$adb" shell am start -n "${id:-com.example.<<java_name>>}/com.example.<<java_name>>.MainActivity" > /dev/null
+echo "Started <<label>>."
+"##
+
+priv const GRADLEW: str = r##"#!/bin/bash
+# Runs the version of Gradle that gradle/wrapper/gradle-wrapper.properties names, and downloads it the first time.
+#
+# Gradle's own script does the same with a program that isn't text. `./gradlew wrapper` replaces this file with that one.
+set -euo pipefail
+cd "$(dirname "$0")"
+setting() { sed -n "s/^$1=//p" gradle/wrapper/gradle-wrapper.properties | sed 's/\\:/:/g'; }
+url="$(setting distributionUrl)"
+sum="$(setting distributionSha256Sum)"
+name="$(basename "$url" -bin.zip)"
+home="${GRADLE_USER_HOME:-$HOME/.gradle}/youngblood/$sum"
+if [ ! -x "$home/$name/bin/gradle" ]; then
+    mkdir -p "$home"
+    work="$(mktemp -d "$home/new.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    echo "Downloading $url"
+    curl -fsSL --retry 3 "$url" -o "$work/gradle.zip"
+    found="$( (sha256sum "$work/gradle.zip" 2> /dev/null || shasum -a 256 "$work/gradle.zip") | cut -d ' ' -f 1)"
+    [ "$found" = "$sum" ] || { echo "error: the download of Gradle has the wrong checksum" >&2; exit 1; }
+    unzip -q "$work/gradle.zip" -d "$work"
+    [ -d "$home/$name" ] || mv "$work/$name" "$home/$name"
+    rm -rf "$work"
+    trap - EXIT
+fi
+exec "$home/$name/bin/gradle" "$@"
+"##
+
+priv const GITIGNORE: str = r##".gradle/
+.idea/
+.kotlin/
+build/
+local.properties
+*.iml
+*.keystore
+*.jks
+"##
+
+priv const SETTINGS_GRADLE_KTS: str = r##"pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "<<label>>"
+include(":app")
+"##
+
+priv const BUILD_GRADLE_KTS: str = r##"plugins {
+    id("com.android.application") version "9.5.3" apply false
+    // The version of Kotlin that the line above brings. Raise the two together.
+    id("org.jetbrains.kotlin.plugin.compose") version "2.2.10" apply false
+}
+"##
+
+priv const GRADLE_PROPERTIES: str = r##"org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+android.useAndroidX=true
+"##
+
+priv const GRADLE_WRAPPER_PROPERTIES: str = r##"distributionBase=GRADLE_USER_HOME
+distributionSha256Sum=bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01
+distributionPath=wrapper/dists
+distributionUrl=https\://services.gradle.org/distributions/gradle-9.6.0-bin.zip
+networkTimeout=10000
+validateDistributionUrl=true
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+"##
+
+priv const APP_BUILD_GRADLE_KTS: str = r##"plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Another server than the one on this computer: ./gradlew assembleRelease -Pserver=https://<<app>>.example
+val server = providers.gradleProperty("server").getOrElse("http://localhost:12080")
+val blood = layout.buildDirectory.dir("blood")
+
+android {
+    namespace = "com.example.<<java_name>>"
+    // Jetpack Compose needs this version to compile. targetSdk says which one the app is made for.
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
+    ndkVersion = "27.3.13750724"
+
+    defaultConfig {
+        // Google Play doesn't take com.example, and the name can't change after the first release.
+        applicationId = "com.example.<<java_name>>"
+        minSdk = 28
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1.0"
+        manifestPlaceholders["server"] = server
+        // Blood <<blood>> builds for no other kind of Android phone.
+        ndk { abiFilters += "arm64-v8a" }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+    }
+    buildFeatures {
+        compose = true
+    }
+    // build-blood leaves the library here, and Youngblood's Kotlin and Java code side by side.
+    sourceSets["main"].jniLibs.directories += blood.get().dir("jni").asFile.path
+    sourceSets["main"].kotlin.directories += blood.get().dir("java").asFile.path
+    sourceSets["main"].java.directories += blood.get().dir("java").asFile.path
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.13.1")
+}
+
+val buildBlood by tasks.registering(Exec::class) {
+    description = "Builds the Blood code. Blood itself knows what changed since the last time."
+    commandLine(file("../build-blood").path, blood.get().asFile.path)
+    environment("ANDROID_NDK_HOME", androidComponents.sdkComponents.ndkDirectory.get().asFile.path)
+}
+
+tasks.named("preBuild") { dependsOn(buildBlood) }
+
+// Only a debug build may use the server on this computer, which has no encryption.
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    val address = server
+    // Or Gradle would skip the check after one build that passed it.
+    inputs.property("server", address)
+    doFirst { check(address.startsWith("https://")) { "A release build needs -Pserver=https://... with the address of your server" } }
+}
+"##
+
+priv const ANDROIDMANIFEST_XML: str = r##"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- The key of the saved session never leaves the phone, so a backup of the session would be of no use. -->
+    <application
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@drawable/icon"
+        android:label="<<label>>"
+        android:networkSecurityConfig="@xml/network"
+        android:theme="@style/App">
+        <meta-data android:name="youngblood.server" android:value="${server}" />
+        <!-- The page stays as it is when the phone turns or a keyboard is connected. -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|locale|layoutDirection"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"##
+
+priv const MAINACTIVITY_KT: str = r##"package com.example.<<kotlin_name>>
+
+import nativescreens.NativeView
+import youngblood.android.ScreensActivity
+
+/** The whole app. Its screens are described in Blood. */
+class MainActivity : ScreensActivity() {
+    /** The app's own Jetpack Compose views, by the names that `views` in apps/shared uses. README.md has an example. */
+    override val views = mapOf<String, NativeView>(
+        // "stars" to { Stars(it.number("rating") ?: 0) },
+    )
+}
+"##
+
+priv const STYLES_XML: str = r##"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Behind the page while it loads, in the page's own color. values-night has the one for a dark phone. -->
+    <color name="background">#fffbfb</color>
+    <style name="App" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+    </style>
+</resources>
+"##
+
+priv const NIGHT_STYLES_XML: str = r##"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#0d0d0f</color>
+    <style name="App" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+    </style>
+</resources>
+"##
+
+priv const ICON_XML: str = r##"<?xml version="1.0" encoding="utf-8"?>
+<!-- A placeholder. Android Studio can make your own: right-click res, then New, Image Asset. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#0d0d0f" android:pathData="M0,0h108v108h-108z" />
+    <path android:fillColor="#ffffff" android:pathData="M54,30C54,30 38,50 38,61A16,16 0 0 0 70,61C70,50 54,30 54,30Z" />
+</vector>
+"##
+
+priv const NETWORK_XML: str = r##"<?xml version="1.0" encoding="utf-8"?>
+<!-- Every connection is encrypted. A debug build has its own version of this file. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>
+"##
+
+priv const DEBUG_NETWORK_XML: str = r##"<?xml version="1.0" encoding="utf-8"?>
+<!-- Every connection is encrypted, except to an app server on the phone itself or behind `adb reverse`. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>
+"##

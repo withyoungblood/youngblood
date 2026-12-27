@@ -1,0 +1,433 @@
+/// The files of a scaffolded resource. `scaffold` fills in `<<one>>` and the like.
+namespace youngblood_cli
+
+priv const MODEL_BLOOD: str = r##"/// The model. <<model_promise>>
+namespace <<app>>.<<many>>
+
+<<table_note>>pub const CREATE_<<MANY>>: str = """
+CREATE TABLE <<many>> (
+    id <<sql_id>>,
+    <<table_columns>>
+    created_at <<sql_integer>> NOT NULL DEFAULT (<<sql_now>>),
+    updated_at <<sql_integer>> NOT NULL DEFAULT (<<sql_now>>)<<foreign_keys>>
+)<<indexes>>
+"""
+
+<<who_can_read>><<model_limits>>@derive(sql.Row)
+<<model_fields>>
+
+/// What a person can fill in.
+<<input_fields>>
+
+pub fn list_<<many>>(viewer: youngblood.User) -> Vec<<<Kind>>> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, <<columns>> FROM <<many>><<where_readable>> ORDER BY <<order>>".query_as<<<Kind>>>()?
+}
+
+pub fn get_<<one>>(viewer: youngblood.User, id: i64) -> <<Kind>>
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, <<columns>> FROM <<many>> WHERE id = $id<<and_readable>>".query_opt<<<Kind>>>()?)?
+}
+
+pub fn create_<<one>>(viewer: youngblood.User, input: <<Kind>>Input) -> <<Kind>>
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let <<one>> = <<check_call>>
+<<insert>>}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the <<one_words>> has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_<<one>>(viewer: youngblood.User, id: i64, seen: Option<i64>, input: <<Kind>>Input) -> <<Kind>>
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+<<require_owner>>    let <<one>> = <<check_call>>
+    // It grows with every change, even within a second.
+<<save>>    if saved.is_none() {
+        let _ = get_<<one>>(viewer, id)?
+        fail youngblood.outdated("This <<one_words>> was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_<<one>>(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+<<require_owner>>    let deleted = sql"DELETE FROM <<many>> WHERE id = $id<<and_writable>>".exec()?
+    if deleted == 0 { fail youngblood.missing("That <<one_words>> doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+<<check>>
+
+<<ownership>>/// <<found_note>>
+priv fn found(move maybe: Option<<<Kind>>>) -> <<Kind>> fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(<<one>>) => <<one>>,
+        .None => fail youngblood.missing("That <<one_words>> doesn't exist."),
+    }
+}
+"##
+
+priv const TESTS_BLOOD: str = r##"namespace <<app>>.<<many>>
+
+test "only the person who added <<a_one>> can change it" {
+    <<test_start>>std.sys.Clock.Test<<test_memory>> } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        let <<one>> = create_<<one>>(ada, <<test_input>>)?
+<<test_trim>>        assert list_<<many>>(grace)?.is_empty() != ANYONE_CAN_READ
+
+        let refused = try { delete_<<one>>(grace, <<one>>.id)?; false } catch {
+            youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
+            _ => ?,
+        }
+        assert refused
+        assert list_<<many>>(ada)?.len() == 1
+    }<<test_end>>
+}
+"##
+
+/// The record is stored without the ones it points at, because this test can't know what those need.
+priv const TESTS_WITH_REFERENCES_BLOOD: str = r##"namespace <<app>>.<<many>>
+
+test "only the person who added <<a_one>> can change it" {
+    <<test_start>>std.sys.Clock.Test<<test_memory>> } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        // Stored directly, so that this test doesn't depend on what the records it points at need.
+<<test_insert>>        assert list_<<many>>(grace)?.is_empty() != ANYONE_CAN_READ
+
+        let refused = try { delete_<<one>>(grace, 1)?; false } catch {
+            youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
+            _ => ?,
+        }
+        assert refused
+        assert list_<<many>>(ada)?.len() == 1
+    }<<test_end>>
+}
+"##
+
+/// For records that everyone can change.
+priv const SHARED_TESTS_BLOOD: str = r##"namespace <<app>>.<<many>>
+
+test "<<a_one>> can be added, changed and deleted" {
+    <<test_start>>std.sys.Clock.Test<<test_memory>> } {
+        let <<one>> = create_<<one>>(<<test_input>>)?
+<<test_trim>>        let saved = update_<<one>>(<<one>>.id, .Some(<<one>>.updated_at), <<test_input>>)?
+        assert saved.updated_at > <<one>>.updated_at
+
+        // Based on the copy from before that change.
+        let refused = try { let _ = update_<<one>>(<<one>>.id, .Some(<<one>>.updated_at), <<test_input>>)?; false } catch {
+            youngblood.Refusal { reason, .. } => reason == .Outdated,
+            _ => ?,
+        }
+        assert refused
+        delete_<<one>>(<<one>>.id)?
+        assert list_<<many>>()?.is_empty()
+    }<<test_end>>
+}
+"##
+
+/// The record is stored without the ones it points at, because this test can't know what those need.
+priv const SHARED_TESTS_WITH_REFERENCES_BLOOD: str = r##"namespace <<app>>.<<many>>
+
+test "<<a_one>> can be read and deleted" {
+    <<test_start>>std.sys.Clock.Test<<test_memory>> } {
+        // Stored directly, so that this test doesn't depend on what the records it points at need.
+<<test_insert>>        assert list_<<many>>()?.len() == 1
+        delete_<<one>>(1)?
+        assert list_<<many>>()?.is_empty()
+    }<<test_end>>
+}
+"##
+
+priv const RESOURCE_BLOOD: str = r##"/// What <<many_words>> add to the app: a menu entry, pages, JSON endpoints, MCP tools and an admin table.
+namespace <<app>>.<<many>>
+
+pub fn resource(mut parts: youngblood.api.Components) -> youngblood.Resource fails { mcp.Error } {
+    youngblood.Resource {
+        name: "<<many>>",
+        menu: .Some(("<<Many_words>>", "/<<many>>")),
+<<visitors>>        pages: pages(),
+        endpoints: endpoints(mut parts),
+        tools: tools()?,
+        // Open pages and apps hear when <<whose>><<many_words>> change.
+        live: [youngblood.live.Watched { table: "<<many>>", everyone: <<everyone>> }],
+        // The admin finds the other columns by itself.
+        admin: [youngblood.admin.Table {
+            table: "<<many>>", singular: "<<one_words>>", plural: "<<many_words>>"<<admin_title>>,
+            fields: <<admin_fields>>,
+        }],
+    }
+}
+"##
+
+priv const PAGES_BLOOD: str = r##"/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace <<app>>.<<many>>
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/<<many>>" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/<<many>>"<<takes_files>> },
+        youngblood.web.Page { action: "show", method: .Get, path: "/<<many>>/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/<<many>>/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/<<many>>/{id}"<<takes_files>> },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/<<many>>/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked <<is_checked>>where a form came from.
+pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, <<list_viewer>>list_<<many>>(viewer)?, <<empty_input>>, ""<<choices_arg>>),
+        "create" => {
+            let input = read_form(req)<<read_mark>>
+            try {
+                let _ = create_<<one>>(viewer, input)?
+                .Redirect { path: "/<<many>>" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, <<list_viewer>>list_<<many>>(viewer)?, input, message<<choices_arg>>),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let <<one>> = get_<<one>>(viewer, youngblood.web.path_id(req)?)?
+            show_page(<<one>><<can_change>><<choices_arg>>)
+        }
+        "edit" => {
+            let <<one>> = get_<<one>>(viewer, youngblood.web.path_id(req)?)?
+<<require_owner_of>>            let input = <<from_row>>
+            edit_page(<<edit_viewer>>200, <<one>>.id, .Some(<<one>>.updated_at), input, ""<<choices_arg>>)?
+        }
+        "update" => {
+            let id = get_<<one>>(viewer, youngblood.web.path_id(req)?)?.id
+<<require_owner_to_update>>            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)<<read_mark>>
+            try {
+                let _ = update_<<one>>(viewer, id, seen, input)?
+                .Redirect { path: "/<<many>>" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(<<edit_viewer>>422, id, seen, input, message<<choices_arg>>)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_<<one>>(viewer, youngblood.web.path_id(req)?)?
+            .Redirect { path: "/<<many>>" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> <<Kind>>Input<<read_fails>> {
+    <<read_form>>
+}
+
+<<choices>>priv fn list_page(status: u16, <<list_viewer_param>><<many>>: Vec<<<Kind>>>, input: <<Kind>>Input, message: str<<choices_param>>) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/<<many>>/${<<row>>.id}"><<list_title>></a><<list_details>></li>
+        """ for <<row>> in <<many>>])
+<<before_list>>    .Page { status, title: "<<Many_words>>", content: html"""
+        <h1><<Many_words>></h1>
+        <ul class="rows" data-live>$rows</ul>
+<<add_part>>
+        """ }
+}
+
+priv fn show_page(<<row>>: <<Kind>><<can_change_param>><<choices_param>>) -> youngblood.web.Answer {
+<<before_show>>    .Page { status: 200, title: "<<One_words>>", content: html"""
+        <h1 data-live><<list_title>></h1><<record>>
+        <<edit_part>>
+        """ }
+}
+
+priv fn edit_page(<<edit_viewer_param>>status: u16, id: i64, seen: Option<i64>, input: <<Kind>>Input, message: str<<choices_param>>) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(<<delete_viewer>>, "<<many>>", id, "/<<many>>/$id/delete")?
+    .Page { status, title: "Edit <<one_words>>", content: html"""
+        <h1>Edit <<one_words>></h1>
+        ${form("/<<many>>/$id", seen, input, message<<choices_pass>>)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: <<Kind>>Input, message: str<<choices_param>>) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path"<<form_type>>>
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <<form_fields>>
+            <button>Save</button>
+        </form>
+        """
+}
+"##
+
+priv const API_BLOOD: str = r##"/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace <<app>>.<<many>>
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct <<Kind>>Json {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the <<one_words>> since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+<<json_fields>>}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct <<Kind>>List { pub <<many>>: Vec<<<Kind>>Json> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct New<<Kind>> {
+<<new_fields>>}
+
+/// Leave a field out to keep its current value.<<update_note>>
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct <<Kind>>Update {
+<<update_fields>>    /// What it was when you read the <<one_words>>. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/<<many>>", summary: "List <<many_words>>",
+            answer: youngblood.api.shape<<<Kind>>List>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/<<many>>", summary: "Create <<a_one>>",
+            body: youngblood.api.shape<New<<Kind>>>(mut parts),
+            status: 201, answer: youngblood.api.shape<<<Kind>>Json>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/<<many>>/{id}", summary: "Get <<a_one>>",
+            answer: youngblood.api.shape<<<Kind>>Json>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/<<many>>/{id}", summary: "Update <<a_one>>",
+            body: youngblood.api.shape<<<Kind>>Update>(mut parts),
+            answer: youngblood.api.shape<<<Kind>>Json>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/<<many>>/{id}", summary: "Delete <<a_one>>",
+            detail: "Records that need this <<one_words>> are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, <<one>>_list(list_<<many>>(viewer)?)),
+        "create" => {
+            let sent = youngblood.api.body<New<<Kind>>>(req)?
+            let input = <<sent_input>>
+            http.Response.json(201, <<one>>_json(create_<<one>>(viewer, input)?))
+        }
+        "get" => http.Response.json(200, <<one>>_json(get_<<one>>(viewer, youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<<<Kind>>Update>(req)?
+            let old = get_<<one>>(viewer, youngblood.web.path_id(req)?)?
+            http.Response.json(200, <<one>>_json(update_<<one>>(viewer, old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_<<one>>(viewer, youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what <<a_one>> already has for the fields that were left out.
+priv fn merged(move old: <<Kind>>, move sent: <<Kind>>Update) -> <<Kind>>Input {
+    <<merged_input>>
+}
+
+priv fn <<one>>_list(<<many>>: Vec<<<Kind>>>) -> <<Kind>>List {
+    <<Kind>>List { <<many>>: [<<one>>_json(<<row>>) for <<row>> in <<many>>] }
+}
+
+priv fn <<one>>_json(<<row>>: <<Kind>>) -> <<Kind>>Json {
+    <<json_values>>
+}
+"##
+
+priv const TOOLS_BLOOD: str = r###"/// The MCP tools, which let an assistant use the same model functions.
+namespace <<app>>.<<many>>
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_<<many>>", "List <<many_words>>", .Reads, "<<list_about>>", "", [])?,
+        youngblood.mcp.describe("create_<<one>>", "Create <<a_one>>", .Adds,
+            "Saves a new <<one_words>>. Check list_<<many>> first.",
+            r#"<<tool_properties>>"#, [<<tool_required>>])?,
+        youngblood.mcp.describe("update_<<one>>", "Update <<a_one>>", .Replaces,
+            "<<update_about>> Leave a field out to keep its current value.<<update_note>>",
+            r#""id":{"type":"integer","description":"An id from list_<<many>>"},"changes":{"type":"object","properties":{<<change_properties>>,"updated_at":{"type":"integer","description":"What list_<<many>> said. The change is refused if the <<one_words>> has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct <<Kind>>Changes { id: i64, changes: <<Kind>>Update }
+
+pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_<<many>>" => youngblood.mcp.answer(<<one>>_list(list_<<many>>(viewer)?)),
+        "create_<<one>>" => {
+            let args = call.decode<New<<Kind>>>()?
+            let input = <<args_input>>
+            youngblood.mcp.answer(<<one>>_json(create_<<one>>(viewer, input)?))
+        }
+        "update_<<one>>" => {
+            let args = call.decode<<<Kind>>Changes>()?
+            let old = get_<<one>>(viewer, args.id)?
+            youngblood.mcp.answer(<<one>>_json(update_<<one>>(viewer, old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}
+"###
+
+priv const RESOURCE_MAP: str = r##"feature_name: <<many>>
+purpose: "<<map_purpose>>, through pages, the JSON API, MCP tools and the admin."
+
+entry_points:
+  - features/<<many>>/resource.blood
+  - features/<<many>>/pages.blood
+  - features/<<many>>/api.blood
+  - features/<<many>>/tools.blood
+  - features/<<many>>/<<many>>.blood
+<<map_apps>>
+apps:
+  - <<app>>
+
+user_flow:
+  primary: "<<map_who>> → /<<many>> → add, open, edit or delete → model function checks the input<<map_owner>> → list"
+  error: "Bad input → the form again with a message, or 422; <<map_hidden>>"
+
+related_features:
+  - <<app>> (registers the resource and its migration in app.blood)
+<<map_related>>"##

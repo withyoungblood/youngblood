@@ -1,0 +1,414 @@
+/// Writes a resource: the parts of the templates that depend on its fields.
+namespace youngblood_cli
+
+/// Lines up to this long stay on one line.
+priv const WIDE: u64 = 110
+
+pub fn scaffold(app: str, names: Names, fields: Vec<Field>, has_owner: bool, version: i64, has_maps: bool, has_apps: bool, database: Database) -> Changes {
+    let values = template_values(app, names, fields, has_owner, database)
+    let folder = "$FEATURES/${names.many}"
+    let has_links = fields.any({ f => f.is_link() })
+    let files: Vec<NewFile> = [
+        file_from("$folder/${names.many}.blood", MODEL_BLOOD, values),
+        file_from("$folder/${names.many}_tests.blood", tests_template(has_owner, has_links), values),
+        file_from("$folder/resource.blood", RESOURCE_BLOOD, values),
+        file_from("$folder/pages.blood", PAGES_BLOOD, values),
+        file_from("$folder/api.blood", API_BLOOD, values),
+        file_from("$folder/tools.blood", TOOLS_BLOOD, values),
+    ]
+    if has_maps { files.push(NewFile { path: ".features/${names.many}.yaml", text: fill(RESOURCE_MAP, values).replace("<<map_apps>>", if has_apps { "  - $APPS/shared/${names.many}.blood\n" } else { "" }) }) }
+    if !has_owner { files = [NewFile { path: f.path.clone(), text: without_viewer(f.text) } for f in files] }
+    let here = "$app.${names.many}"
+    let lines: Vec<NewLine> = [
+        NewLine { marker: "resources", text: "$here.resource(mut parts)?," },
+        NewLine { marker: "show", text: "\"${names.many}\" => $here.show(action, req, viewer)?," },
+        NewLine { marker: "answer", text: "\"${names.many}\" => $here.answer(action, req, viewer)?," },
+        NewLine { marker: "call_tool", text: "\"${names.many}\" => $here.call_tool(call, viewer)?," },
+        NewLine { marker: "migrations", text: "sql.Migration { version: $version, name: \"create_${names.many}\", up: $here.CREATE_${std.text.upper(names.many)} }," },
+    ]
+    if !has_owner { lines = [NewLine { marker: l.marker.clone(), text: without_viewer(l.text) } for l in lines] }
+    if has_apps {
+        let shown = app_resource(app, names, fields)
+        for file in shown.files { files.push(file.clone()) }
+        for line in shown.lines { lines.push(line.clone()) }
+    }
+    Changes { files, lines }
+}
+
+priv fn tests_template(has_owner: bool, has_links: bool) -> str {
+    match (has_owner, has_links) {
+        (true, false) => TESTS_BLOOD,
+        (true, true) => TESTS_WITH_REFERENCES_BLOOD,
+        (false, false) => SHARED_TESTS_BLOOD,
+        (false, true) => SHARED_TESTS_WITH_REFERENCES_BLOOD,
+    }
+}
+
+priv fn references(fields: Vec<Field>) -> Vec<Field> { [f.clone() for f in fields if f.kind is .Reference { .. }] }
+
+priv fn template_values(app: str, names: Names, fields: Vec<Field>, has_owner: bool, database: Database) -> Vec<(str, str)> {
+    let title = title_of(fields)
+    let row = "${names.one[0..1]}"
+    let columns = std.text.join([f.column.clone() for f in fields], ", ")
+    let one = names.one
+    let has_numbers = fields.any({ f => f.is_number() })
+    let refs = references(fields)
+    let has_references = !refs.is_empty()
+    let has_links = fields.any({ f => f.is_link() })
+    let has_files = fields.any({ f => f.kind == .File })
+    let input = "${names.kind}Input"
+    let required_text = [f.clone() for f in fields if f.is_text() && !f.is_optional]
+    let table_lines: Vec<str> = if has_owner { ["owner_id ${integer_type(database)} NOT NULL${references_table(database, "users", "CASCADE")},"] } else { [] }
+    let index_lines: Vec<str> = if has_owner { ["CREATE INDEX ${names.many}_by_owner ON ${names.many}(owner_id)"] } else { [] }
+    for f in fields { table_lines.push(table_column(database, f)) }
+    for f in fields { if f.is_link() { index_lines.push("CREATE INDEX ${index_name(database, "${names.many}_by_${f.name}", index_lines.len())} ON ${names.many}(${f.column})") } }
+    let test_input = list_of("$input {", ["${f.column}: \"  ${example_of(f)} \"" for f in required_text], ["${f.column}: .Some(1)" for f in fields if f.is_number() && !f.is_optional], "}", 8)
+    let links: Vec<(str, str, str)> = if has_owner { [("owner_id", "users", "CASCADE")] } else { [] }
+    for f in fields { if f.is_link() { links.push((f.column.clone(), linked_table(f), on_delete(f))) } }
+    let values = model_values(database)
+    for v in owner_values(has_owner) { values.push(v.clone()) }
+    for v in test_values_of(database, "$app.migrations()") { values.push(v.clone()) }
+    values.push(("table_note", table_note(database, fields)))
+    values.push(("test_insert", test_insert(database, names.many, [f.column.clone() for f in fields if f.is_link()], has_owner)))
+    let rest: Vec<(str, str)> = [
+        // These hold placeholders of their own, so they come first.
+        ("model_limits", model_limits(fields)),
+        ("check", check_code(app, names, fields)),
+        ("choices", choices_code(app, names, refs)),
+        ("form_fields", lines_of([form_field(f) for f in fields], 12)),
+        ("app", app.clone()), ("one", one.clone()), ("many", names.many.clone()), ("Kind", names.kind.clone()),
+        ("MANY", std.text.upper(names.many)), ("row", row.clone()),
+        ("one_words", words_of(one)), ("many_words", words_of(names.many)), ("Many_words", label_of(names.many)),
+        ("a_one", with_article(one)), ("A_one", label_of(with_article(one))), ("One_words", label_of(one)),
+        ("columns", columns.clone()),
+        ("table_columns", lines_of(table_lines, 4)),
+        ("foreign_keys", foreign_key_lines(database, links)),
+        ("indexes", "${table_options(database)}${concat([";\n$line" for line in index_lines])}"),
+        ("model_fields", list_of("pub struct ${names.kind} {", ["pub id: i64", "pub updated_at: i64"], ["pub ${f.column}: ${model_type(f)}" for f in fields], "}", 0)),
+        ("input_fields", list_of("pub struct $input {", [], [input_field(f) for f in fields], "}", 0)),
+        ("order", match title { .Some(f) => f.column.clone(), .None => "id DESC" }),
+        ("insert_columns", if has_owner { "owner_id, $columns" } else { columns.clone() }),
+        ("insert_values", "${if has_owner { "$${viewer.id}, " } else { "" }}${std.text.join(["$${$one.${f.column}}" for f in fields], ", ")}"),
+        ("update_values", std.text.join(["${f.column} = $${$one.${f.column}}" for f in fields], ", ")),
+        ("check_call", if has_links { "check(viewer, input)?" } else { "check(input)?" }),
+        ("admin_title", match title { .Some(f) => ", title: \"${f.column}\"", .None => "" }),
+        ("admin_fields", admin_fields(fields)),
+        ("empty_input", struct_of(input, ["${f.column}: \"\"" for f in required_text], 12)),
+        ("from_row", struct_of(input, ["${f.column}: ${stored_value(f, "$one.${f.column}")}" for f in fields], 12)),
+        ("read_form", struct_of(input, ["${f.column}: ${read_field(f)}" for f in fields], 4)),
+        ("read_fails", if has_numbers { " fails { youngblood.Refusal }" } else { "" }),
+        ("read_mark", if has_numbers { "?" } else { "" }),
+        ("list_title", match title { .Some(f) => "$${$row.${f.column}}", .None => "${label_of(one)} $${$row.id}" }),
+        ("list_details", list_details(fields, title, row)),
+        ("record", record(fields, title, row)),
+        ("files_note", if has_files { " The same goes for the files in ${words_of(names.many)}. A file that is in none stays private\n/// to the person who uploaded it." } else { "" }),
+        ("open_files", if has_files { "        visitors_can_open_files: ANYONE_CAN_READ,\n" } else { "" }),
+        ("takes_files", if has_files { ", takes_files: true" } else { "" }),
+        ("form_type", if has_files { " enctype=\"multipart/form-data\"" } else { "" }),
+        ("choices_arg", if has_references { ", choices(viewer)?" } else { "" }),
+        ("choices_param", if has_references { ", choices: Choices" } else { "" }),
+        ("choices_pass", if has_references { ", choices" } else { "" }),
+        ("json_fields", concat([json_field(f, false) for f in fields])),
+        ("new_fields", concat([new_json_field(f) for f in fields])),
+        ("update_fields", concat([json_field(f, true) for f in fields])),
+        ("update_note", if fields.any({ f => can_be_emptied(f) }) { " Null empties an optional number, time, file or reference." } else { "" }),
+        ("sent_input", struct_of(input, ["${f.column}: ${stored_value(f, "sent.${f.column}")}" for f in fields], 12)),
+        ("args_input", struct_of(input, ["${f.column}: ${stored_value(f, "args.${f.column}")}" for f in fields], 12)),
+        ("merged_input", struct_of(input, ["${f.column}: ${merged_value(f)}" for f in fields], 4)),
+        ("json_values", list_of("${names.kind}Json {", ["id: $row.id", "updated_at: $row.updated_at"], ["${f.column}: $row.${f.column}${if f.is_text() { ".clone()" } else { "" }}" for f in fields], "}", 4)),
+        ("tool_properties", std.text.join([tool_property(f) for f in fields], ",")),
+        ("change_properties", std.text.join([change_property(f) for f in fields], ",")),
+        ("tool_required", std.text.join(["\"${f.column}\"" for f in fields if !f.is_optional && f.kind != .Flag], ", ")),
+        ("test_input", test_input),
+        ("test_trim", match required_text.get_cloned(0) { .Some(f) => "        assert $one.${f.column} == \"${example_of(f)}\"\n", .None => "" }),
+        ("test_values", std.text.join([test_value(f) for f in fields], ", ")),
+        ("map_related", concat(["  - ${target_of(f).many} (each ${words_of(one)} ${if f.is_optional { "can point" } else { "points" }} at one; deleting it ${if f.is_optional { "clears the link" } else { "deletes the ${words_of(names.many)}" }})\n" for f in refs])),
+    ]
+    for r in rest { values.push(r.clone()) }
+    values
+}
+
+priv fn concat(parts: Vec<str>) -> str { std.text.join(parts, "") }
+
+/// One item per line, with the indentation between them.
+priv fn lines_of(items: Vec<str>, indent: u64) -> str { std.text.join(items, "\n${" ".repeat(indent)}") }
+
+/// `opening a, b closing` on one line if it fits, and one item per line otherwise.
+priv fn list_of(opening: str, first: Vec<str>, rest: Vec<str>, closing: str, indent: u64) -> str {
+    let items = first.clone()
+    for r in rest { items.push(r.clone()) }
+    if items.is_empty() { return "$opening$closing" }
+    let short = "$opening ${std.text.join(items, ", ")} $closing"
+    if short.len() + indent <= WIDE { return short }
+    let space = " ".repeat(indent)
+    "$opening\n${concat(["$space    $item,\n" for item in items])}$space$closing"
+}
+
+priv fn struct_of(name: str, items: Vec<str>, indent: u64) -> str { list_of("$name {", [], items, "}", indent) }
+
+priv fn has_owner(f: Field) -> bool { !(f.kind is .Reference { has_owner: false, .. }) }
+
+priv fn target_of(f: Field) -> Names {
+    match f.kind { .Reference { target, .. } => target.clone(), _ => Names { one: "", many: "", kind: "" } }
+}
+
+// The table and the model.
+
+priv fn linked_table(f: Field) -> str { if f.kind == .File { "files" } else { target_of(f).many } }
+
+/// Empty if the record that it points at can't be deleted. A required file can't be on its own, but it goes when its owner does.
+priv fn on_delete(f: Field) -> str {
+    if f.is_optional { "SET NULL" } else if f.kind == .File { "" } else { "CASCADE" }
+}
+
+priv fn table_column(database: Database, f: Field) -> str {
+    let required = if f.is_optional { "" } else { " NOT NULL" }
+    match f.kind {
+        .Text | .LongText => {
+            let is_long = f.kind == .LongText
+            "${f.column} ${text_type(database, is_long)} NOT NULL${if f.is_optional { " DEFAULT ${empty_text(database, is_long)}" } else { "" }},"
+        }
+        .Number | .Time => "${f.column} ${integer_type(database)}$required,",
+        .Flag => "${f.column} ${integer_type(database)} NOT NULL DEFAULT 0 CHECK (${f.column} IN (0, 1)),",
+        .File | .Reference { .. } => "${f.column} ${integer_type(database)}$required${references_table(database, linked_table(f), on_delete(f))},",
+    }
+}
+
+priv fn model_type(f: Field) -> str {
+    if f.is_text() { return "str" }
+    if f.kind == .Flag { return "bool" }
+    if f.is_optional { "Option<i64>" } else { "i64" }
+}
+
+priv fn input_field(f: Field) -> str {
+    if f.is_number() { return "pub ${f.column}: Option<i64> = .None" }
+    if f.kind == .Flag { return "pub ${f.column}: bool = false" }
+    if f.is_optional { "pub ${f.column}: str = \"\"" } else { "pub ${f.column}: str" }
+}
+
+priv fn model_limits(fields: Vec<Field>) -> str {
+    let made = ""
+    if fields.any({ f => f.kind == .Text }) { made.push("pub const MAX_CHARS: u64 = 200\n") }
+    if fields.any({ f => f.kind == .LongText }) { made.push("pub const MAX_LONG_CHARS: u64 = 50_000\n") }
+    if made.is_empty() { "" } else { "$made\n" }
+}
+
+/// `check`, which every create and update goes through.
+priv fn check_code(app: str, names: Names, fields: Vec<Field>) -> str {
+    let one = names.one
+    let body: Vec<str> = []
+    let has_links = fields.any({ f => f.is_link() })
+    body.push("let $one = ${struct_of("${names.kind}Input", ["${f.column}: input.${f.column}${if f.is_text() { ".trim()" } else { "" }}" for f in fields], 4)}")
+    for f in fields {
+        let label = f.label()
+        if f.is_text() && !f.is_optional { body.push("if $one.${f.column}.is_empty() { fail youngblood.invalid(\"Enter ${with_article(f.name)}.\") }") }
+        if f.is_number() && !f.is_optional {
+            let message = match f.kind {
+                .Time => "Enter a date and time for $label.",
+                .File | .Reference { .. } => "Choose ${with_article(f.name)}.",
+                _ => "Enter a number for $label.",
+            }
+            body.push("if $one.${f.column}.is_none() { fail youngblood.invalid(\"$message\") }")
+        }
+    }
+    let short = ["std.text.char_count($one.${f.column}) > MAX_CHARS" for f in fields if f.kind == .Text]
+    if !short.is_empty() { body.push(length_check(short, "MAX_CHARS")) }
+    let long = ["std.text.char_count($one.${f.column}) > MAX_LONG_CHARS" for f in fields if f.kind == .LongText]
+    if !long.is_empty() { body.push(length_check(long, "MAX_LONG_CHARS")) }
+    for f in fields { if f.kind == .File { body.push("if $one.${f.column} is .Some(id) { youngblood.files.check(viewer, id)? }") } }
+    for f in references(fields) {
+        let target = target_of(f)
+        let note = if has_owner(f) { "Someone else's ${words_of(target.one)} gets the same answer as one that doesn't exist." } else { "The ${words_of(target.one)} may be gone by now." }
+        let get = if has_owner(f) { "get_${target.one}(viewer, id)" } else { "get_${target.one}(id)" }
+        let refusal = if has_owner(f) { "Choose one of your ${words_of(target.many)}." } else { "Choose ${with_article(f.name)} that exists." }
+        body.push("""
+            if $one.${f.column} is .Some(id) {
+                    // $note
+                    let _ = try { $app.${target.many}.$get? } catch {
+                        youngblood.Refusal { .. } => fail youngblood.invalid("$refusal"),
+                        _ => ?,
+                    }
+                }
+            """)
+    }
+    let head = if has_links {
+        "priv fn check(viewer: youngblood.User, input: ${names.kind}Input) -> ${names.kind}Input\n    needs { sql.Db }\n    fails { youngblood.Refusal, sql.Error }\n{"
+    } else {
+        "priv fn check(input: ${names.kind}Input) -> ${names.kind}Input fails { youngblood.Refusal } {"
+    }
+    "$head\n    ${lines_of(body, 4)}\n    $one\n}"
+}
+
+priv fn length_check(tests: Vec<str>, limit: str) -> str {
+    let what = if limit == "MAX_CHARS" { "Each field" } else { "A long text" }
+    let body = "fail youngblood.invalid(\"$what can have up to $$$limit characters.\")"
+    let short = std.text.join(tests, " || ")
+    if short.len() <= WIDE { return "if $short {\n        $body\n    }" }
+    "let is_too_long = ${std.text.join(tests, "\n        || ")}\n    if is_too_long { $body }"
+}
+
+priv fn admin_fields(fields: Vec<Field>) -> str {
+    let made: Vec<str> = []
+    for f in fields {
+        match f.kind {
+            .Text => made.push("                youngblood.admin.Field { column: \"${f.column}\", max_chars: MAX_CHARS },\n"),
+            .LongText => made.push("                youngblood.admin.Field { column: \"${f.column}\", input: .LongText, max_chars: MAX_LONG_CHARS },\n"),
+            _ => (),
+        }
+    }
+    if made.is_empty() { "[]" } else { "[\n${concat(made)}            ]" }
+}
+
+// The pages.
+
+priv fn read_field(f: Field) -> str {
+    match f.kind {
+        .Text | .LongText => "youngblood.web.field(req, \"${f.column}\")",
+        .Flag => "youngblood.web.flag_field(req, \"${f.column}\")",
+        .Time => "youngblood.web.time_field(req, \"${f.column}\", \"${f.label()}\")?",
+        .File => "youngblood.web.file_field(req, \"${f.column}\", \"${f.label()}\")?",
+        .Number | .Reference { .. } => "youngblood.web.number_field(req, \"${f.column}\", \"${f.label()}\")?",
+    }
+}
+
+/// `source` as the model's input takes it, which keeps every number optional so that a form can leave it out.
+priv fn stored_value(f: Field, source: str) -> str {
+    if f.is_number() && !f.is_optional { ".Some($source)" } else { source.clone() }
+}
+
+priv fn form_field(f: Field) -> str {
+    let c = f.column
+    let required = if f.is_optional { "" } else { " required" }
+    let label = f.label()
+    match f.kind {
+        .Text => "<label>$label<input name=\"$c\" value=\"$${input.$c}\" maxlength=\"$$MAX_CHARS\"$required></label>",
+        .LongText => "<label>$label$${youngblood.web.long_text(\"$c\", input.$c, MAX_LONG_CHARS, ${!f.is_optional})}</label>",
+        .Number => "<label>$label<input type=\"number\" name=\"$c\" value=\"$${youngblood.web.number_value(input.$c)}\"$required></label>",
+        .Time => "<label>$label (UTC)$${youngblood.web.time_input(\"$c\", input.$c, ${!f.is_optional})}</label>",
+        .Flag => "<label>$label$${youngblood.web.select(\"$c\", youngblood.web.yes_or_no(), if input.$c { \"1\" } else { \"0\" }, true)}</label>",
+        .File => "$${youngblood.web.file_input(\"$label\", \"$c\", input.$c, ${!f.is_optional})}",
+        .Reference { .. } => "<label>$label$${youngblood.web.select(\"$c\", choices.${f.name}, youngblood.web.number_value(input.$c), ${!f.is_optional})}</label>",
+    }
+}
+
+/// What the page of one record shows below its title.
+priv fn record(fields: Vec<Field>, title: Option<Field>, row: str) -> str {
+    let named = match title { .Some(f) => f.column.clone(), .None => "" }
+    let shown = ["            <dt>${f.label()}</dt><dd>${if f.kind == .Flag { "$${if $row.${f.column} { \"Yes\" } else { \"No\" }}" } else { shown_value(f, row) }}</dd>\n" for f in fields if f.column != named]
+    if shown.is_empty() { "" } else { "\n        <dl class=\"record\" data-live>\n${concat(shown)}        </dl>" }
+}
+
+/// What the list shows beside the title: the first two fields that are short. The rest are on the record's own page.
+priv fn list_details(fields: Vec<Field>, title: Option<Field>, row: str) -> str {
+    let named = match title { .Some(f) => f.column.clone(), .None => "" }
+    let shown = ["<span class=\"muted\">${shown_value(f, row)}</span>" for f in fields if f.kind != .LongText && f.column != named]
+    shown.truncate(2)
+    concat(shown)
+}
+
+priv fn shown_value(f: Field, row: str) -> str {
+    let value = "$row.${f.column}"
+    match f.kind {
+        .Text | .LongText => "$${$value}",
+        .Number if f.is_optional => "$${youngblood.web.number_value($value)}",
+        .Number => "$${$value}",
+        .Flag => "$${if $value { \"${f.label()}\" } else { \"\" }}",
+        .Time if f.is_optional => "$${if $value is .Some(at) { youngblood.web.format_when(at) } else { \"\" }}",
+        .Time => "$${youngblood.web.format_when($value)}",
+        .File => "$${youngblood.web.file_link(\"${f.label()}\", ${stored_value(f, value)})}",
+        .Reference { .. } if f.is_optional => "$${youngblood.web.label_of(choices.${f.name}, youngblood.web.number_value($value))}",
+        .Reference { .. } => "$${youngblood.web.label_of(choices.${f.name}, \"$$${"{"}$value}\")}",
+    }
+}
+
+/// What the form offers for each reference.
+priv fn choices_code(app: str, names: Names, refs: Vec<Field>) -> str {
+    if refs.is_empty() { return "" }
+    let made = "/// What ${with_article(names.one)} can point at.\n"
+    made.push(struct_of("priv struct Choices", ["${f.name}: Vec<(str, str)>" for f in refs], 0))
+    made.push("\n\npriv fn choices(viewer: youngblood.User) -> Choices needs { sql.Db } fails { sql.Error } {\n")
+    for f in refs {
+        let target = target_of(f)
+        let row = "${target.one[0..1]}"
+        let title = match f.kind { .Reference { title, .. } if !title.is_empty() => "$row.$title.clone()", _ => "\"${label_of(target.one)} $${$row.id}\"" }
+        let empty = if f.is_optional { "None" } else { "Choose ${with_article(f.name)}" }
+        made.push("    let ${f.name}_choices: Vec<(str, str)> = [(\"\", \"$empty\")]\n")
+        made.push("    for $row in $app.${target.many}.list_${target.many}(${if has_owner(f) { "viewer" } else { "" }})? { ${f.name}_choices.push((\"$${$row.id}\", $title)) }\n")
+    }
+    made.push("    ${struct_of("Choices", ["${f.name}: ${f.name}_choices" for f in refs], 4)}\n}\n\n")
+    made
+}
+
+// The API and the tools.
+
+priv fn schema_note(f: Field, is_new: bool) -> str {
+    let made = match f.kind { .Time => "    /// Unix seconds.\n", .File => "    /// The id of one of your files, from uploading it to /files.\n", .Reference { target, .. } => "    /// The id of ${with_article(target.one)}.\n", _ => "" }
+    let limits = if !is_new || !f.is_text() { "" } else {
+        "${if f.is_optional { "" } else { "min_length: 1, " }}max_length: ${if f.kind == .Text { "200" } else { "50000" }}, "
+    }
+    if f.kind != .Flag { made.push("    @youngblood.api.Schema(${limits}example: \"${example_of(f)}\")\n") }
+    made
+}
+
+priv fn json_field(f: Field, is_update: bool) -> str {
+    if is_update && can_be_emptied(f) { return "${schema_note(f, true)}    pub ${f.column}: youngblood.api.Change<i64> = .Keep,\n" }
+    let kind = if is_update { "Option<${model_type(f)}>" } else { model_type(f) }
+    "${schema_note(f, is_update)}    pub ${f.column}: $kind,\n"
+}
+
+priv fn new_json_field(f: Field) -> str {
+    let default = if f.is_text() && f.is_optional { " = \"\"" } else if f.kind == .Flag { " = false" } else if f.is_optional { " = .None" } else { "" }
+    "${schema_note(f, true)}    pub ${f.column}: ${model_type(f)}$default,\n"
+}
+
+/// Whether the record can be without a value. An optional text is an empty string instead.
+priv fn can_be_emptied(f: Field) -> bool { f.is_number() && f.is_optional }
+
+/// A field that was sent, or else what the record already has.
+priv fn merged_value(f: Field) -> str {
+    let c = f.column
+    if can_be_emptied(f) { return "sent.$c.applied_to(old.$c)" }
+    stored_value(f, "sent.$c ?? old.$c")
+}
+
+priv fn tool_property(f: Field) -> str {
+    match f.kind {
+        .Text | .LongText => "\"${f.column}\":{\"type\":\"string\"}",
+        .Number => "\"${f.column}\":{\"type\":\"integer\"}",
+        .Flag => "\"${f.column}\":{\"type\":\"boolean\"}",
+        .Time => "\"${f.column}\":{\"type\":\"integer\",\"description\":\"Unix seconds\"}",
+        .File => "\"${f.column}\":{\"type\":\"integer\",\"description\":\"The id of a file that was uploaded to /api/v1/files\"}",
+        .Reference { target, .. } => "\"${f.column}\":{\"type\":\"integer\",\"description\":\"An id from list_${target.many}\"}",
+    }
+}
+
+/// The same in an update, where null empties a field that can be without a value.
+priv fn change_property(f: Field) -> str {
+    let made = tool_property(f)
+    if can_be_emptied(f) { made.replace("\"type\":\"integer\"", "\"type\":[\"integer\",\"null\"]") } else { made }
+}
+
+/// A likely value, for the docs and the test.
+priv fn example_of(f: Field) -> str {
+    match f.kind {
+        .Number => "12",
+        .Time => "1767225600",
+        .Flag => "false",
+        .File | .Reference { .. } => "1",
+        .Text | .LongText => match f.name {
+            "title" => "Middlemarch",
+            "author" => "George Eliot",
+            "name" => "Ada Lovelace",
+            _ => "Some ${words_of(f.name)}",
+        },
+    }
+}
+
+/// The same as SQL.
+priv fn test_value(f: Field) -> str {
+    match f.kind {
+        .Text | .LongText => "'${example_of(f)}'",
+        .Flag => "0",
+        _ => if f.is_optional { "NULL" } else { "1" },
+    }
+}

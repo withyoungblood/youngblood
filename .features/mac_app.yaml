@@ -1,0 +1,24 @@
+feature_name: mac_app
+purpose: "The window of a generated Mac app: resources, records and the open record in three columns, with shortcuts for all of it."
+
+entry_points:
+  - clients/desktop/start.blood
+  - clients/desktop/window.blood
+  - clients/desktop/layout.blood
+  - clients/desktop/shortcuts.blood
+  - clients/desktop/live.blood
+  - cli/desktop/desktop.blood
+
+apps:
+  - clients
+  - cli
+
+user_flow:
+  primary: "Open the app → sign in, or resume the session in the Keychain → choose a record with the arrow keys → Command-E → Command-S"
+  error: "Close the window while a form has changes → it asks first and stays open"
+
+related_features:
+  - native_clients (the state, the screens and the requests, shared with the phones)
+  - live_updates (one connection for each session tells which records to load again)
+
+notes: "The window stays on the main thread, as macOS requires. Three tasks run carry_out and send the answers back over a channel, and a fourth listens for changes for as long as the session lasts. Other tasks can't wake the window, so it looks once a second. Only an app's main may provide the window, the Keychain and the system, so start lists them as needs. Everything is drawn inside root, a stack, because the calendar has to cover it. macOS draws the window's buttons over the page, so inside() leaves room at the top. Blood's own menu bar has no New or Save yet, so those are shortcuts only."

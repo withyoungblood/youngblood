@@ -1,0 +1,132 @@
+namespace youngblood_cli
+
+priv fn refusal_of(words: Vec<str>) -> str {
+    try {
+        let _ = parse(words)?
+        ""
+    } catch { Problem { message } => message }
+}
+
+test "commands and their short forms" {
+    assert parse([])? == .Help { path: "", is_asked: true }
+    assert parse(["new", "shop"])? == .New { name: "shop", library: "", database: .Sqlite, wasm: false, dry_run: false }
+    assert parse(["new", "maze", "--wasm", "-d", "mysql", "--dry-run"])? == .New { name: "maze", library: "", database: .Mysql, wasm: true, dry_run: true }
+    assert parse(["update", "--dry-run"])? == .Update { library: "", dry_run: true }
+    assert parse(["serve"])? == .Serve && parse(["s"])? == .Serve
+    assert parse(["doctor"])? == .Doctor
+    assert parse(["whiteboard"])? == .Whiteboard
+    assert parse(["whiteboard", "stop"])? == .StopWhiteboard
+    assert overview().contains("whiteboard [stop]")
+    let long = parse(["generate", "scaffold", "book", "title:text", "--dry-run"])?
+    assert long == parse(["--dry-run", "g", "scaffold", "book", "title:text"])?
+    assert long == .Scaffold { name: "book", fields: ["title:text"], plural: "", dry_run: true }
+    assert parse(["g", "scaffold", "person", "name:text", "--plural", "people"])? == .Scaffold { name: "person", fields: ["name:text"], plural: "people", dry_run: false }
+}
+
+test "server is an unlisted name for serve" {
+    assert parse(["server"])? == .Serve
+    let asked: Vec<Vec<str>> = [["server", "--help"], ["server", "-h"], ["help", "server"]]
+    for words in asked { assert parse(words)? == .Help { path: "serve", is_asked: true } }
+    assert !overview().contains("youngblood server") && !overview().contains("  server,")
+    for typed in ["serer", "servr", "zebra"] {
+        let message = refusal_of([typed.clone()])
+        assert !message.contains("  server") && !message.contains("Did you mean server")
+    }
+}
+
+test "authentication takes no name" {
+    assert parse(["g", "authentication", "--dry-run"])? == .Authentication { dry_run: true }
+    assert !refusal_of(["g", "authentication", "users"]).is_empty()
+}
+
+test "a job has a name and nothing else" {
+    assert parse(["g", "job", "send_reminder"])? == .Job { name: "send_reminder", dry_run: false }
+    assert !refusal_of(["g", "job", "a", "b"]).is_empty()
+    for name in ["match", "option", "Send"] {
+        assert try { check_job_name(name)?; false } catch { Problem { .. } => true }
+    }
+}
+
+test "a mistyped command is refused" {
+    let cases: Vec<Vec<str>> = [
+        ["sever"], ["new", "a", "b"], ["g", "model", "x"], ["g", "scaffold", "book"], ["serve", "now"], ["update", "0.2.0"], ["whiteboard", "now"], ["--dry-run"],
+        ["new", "a", "--force"], ["serve", "--dry-run"], ["g", "scaffold", "a", "b:text", "--team"], ["new", "a", "--plural", "b"], ["g", "scaffold", "a", "--plural"],
+        ["serve", "--json"], ["new", "a", "--sandbox"],
+        ["g", "scaffold", "a", "b:text", "--plural", "--dry-run"],
+    ]
+    for words in cases { assert !refusal_of(words).is_empty() }
+}
+
+test "the console takes one expression, and gives it to the app unchanged" {
+    assert parse(["c"])? == .Console { expression: .None, sandbox: false, json: false }
+    let expression = "books.where(author: \"George Eliot\")"
+    assert parse(["console", expression.clone(), "--json"])? == .Console { expression: .Some(expression.clone()), sandbox: false, json: true }
+    assert console_words(.None, true, false) == ["console", "--sandbox"]
+    assert console_words(.Some(expression.clone()), true, true) == ["console", "--sandbox", "--json", expression]
+}
+
+test "an expression without quotes around it is refused with a hint" {
+    assert refusal_of(["console", "SELECT", "id", "FROM", "books"]).contains("quotes")
+}
+
+test "a command that needs more words explains itself" {
+    // A list of generators is an answer. A missing name is a mistake, so that a script notices it.
+    assert parse(["generate"])? == .Help { path: "generate", is_asked: true }
+    assert parse(["g"])? == parse(["generate"])?
+    for path in ["new", "create-admin", "generate scaffold", "generate migration", "generate job"] {
+        assert parse(path.split(" "))? == .Help { path: path.clone(), is_asked: false }
+    }
+}
+
+test "every command has help and an example that works" {
+    for t in topics() {
+        let words = t.path.split(" ")
+        words.push("--help")
+        assert parse(words)? == .Help { path: t.path.clone(), is_asked: true }
+        words[words.len() - 1] = "-h"
+        words.push("--no-such-option")
+        assert parse(words)? == .Help { path: t.path.clone(), is_asked: true }
+        let asked: Vec<str> = ["help"]
+        for word in t.path.split(" ") { asked.push(word.clone()) }
+        assert parse(asked)? == .Help { path: t.path.clone(), is_asked: true }
+        assert !t.examples.is_empty()
+        for example in t.examples {
+            let typed = example.split(" ")
+            assert typed[0] == "youngblood"
+            assert !(parse(typed.slice(1, typed.len()))? is .Help { .. })
+        }
+        for name in t.flags { assert flags().any({ f => f.name == name }) }
+    }
+}
+
+test "help fits in 80 columns" {
+    let texts: Vec<str> = [overview()]
+    for t in topics() { texts.push(help_for(t)) }
+    for text in texts { for line in text.lines() { assert line.len() <= 80 } }
+}
+
+test "a typing mistake gets the closest match and the choices" {
+    assert refusal_of(["serev"]).contains("Did you mean serve?")
+    assert refusal_of(["gen", "job"]).contains("Did you mean generate?")
+    assert refusal_of(["scaffold", "book"]).contains("Did you mean generate scaffold?")
+    assert refusal_of(["g", "scafold", "book"]).contains("Did you mean scaffold?")
+    assert refusal_of(["g", "jbo", "book"]).contains("Did you mean job?")
+    assert refusal_of(["new", "shop", "--dryrun"]).contains("Did you mean --dry-run?")
+    let unlike = refusal_of(["zebra"])
+    assert !unlike.contains("Did you mean")
+    for t in topics_in("") { assert unlike.contains("  ${t.path}") }
+}
+
+test "a wrong field type gets the closest match and the choices" {
+    let cases: Vec<(str, str)> = [("txt", "text"), ("numbr", "number"), ("string", "text"), ("boolean", "flag"), ("date", "time")]
+    for (typed, meant) in cases {
+        let message = try { let _ = parse_fields(["title:$typed"], [])?; "" } catch { Problem { message } => message }
+        assert message.contains("Did you mean $meant?")
+        for t in field_types() { assert message.contains("  ${t.name} ") }
+    }
+}
+
+test "every field type in the help can be used" {
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "" }]
+    for t in field_types() { assert parse_fields(["book:${t.name}"], known)?.len() == 1 }
+}

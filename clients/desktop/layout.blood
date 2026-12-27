@@ -1,0 +1,67 @@
+/// Where everything is in the window: the resources at the left, then the records, then the one that is open.
+namespace youngblood.desktop
+
+priv const SIDE: f32 = 190.0
+priv const LIST: f32 = 280.0
+
+/// macOS draws its close, minimize and zoom buttons over the top of the window. Elsewhere there is a title bar.
+priv fn title_bar() -> f32 { if std.os.macos() { 28.0 } else { 0.0 } }
+
+/// The parts of `youngblood.client` go inside `main` in `root`, where it looks for them.
+///
+/// `root` is a stack so that the calendar can cover everything, so `main` leaves room for the resources itself.
+pub fn draw(s: youngblood.client.State, mut v: ui.View<youngblood.client.Msg>) {
+    let bg = v.style(ui.Style { bg: youngblood.client.ink(youngblood.client.BG) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        if !s.is_inside() {
+            v.row("main", ui.Box { h: .Fill }) { mut v => youngblood.client.draw_sign_in(s, mut v, ui.Insets.all(20.0)) }
+            return
+        }
+        shortcuts(s, mut v)
+        v.row("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v => draw_side(s, mut v) }
+        v.row("main", ui.Box { h: .Fill, pad: ui.Insets { left: SIDE, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("records", ui.Box { w: .Fixed { pt: LIST }, h: .Fill }) { mut v => youngblood.client.draw_list(s, mut v, inside(12.0)) }
+            edge(mut v, "edge")
+            if s.form is .Some(_) {
+                youngblood.client.draw_form(s, mut v, inside(32.0))
+            } else {
+                youngblood.client.draw_details(s, mut v, inside(32.0), "")
+            }
+        }
+        if s.picking is .Some(p) { youngblood.client.draw_picker(p.picker, p.label, p.is_optional, mut v) }
+    }
+}
+
+/// The selected record in the list, if it is there.
+fn selected_row(s: youngblood.client.State) -> Option<ui.Id> {
+    let selected = s.selected ?? return .None
+    for i in 0..s.records.len() {
+        if s.records[i].id == selected { return .Some(youngblood.client.home().child("records").child("list").index(i)) }
+    }
+    .None
+}
+
+priv fn inside(side: f32) -> ui.Insets { ui.Insets { left: side, top: 20.0 + title_bar(), right: side, bottom: 20.0 } }
+
+priv fn edge(mut v: ui.View<youngblood.client.Msg>, key: str) {
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: youngblood.client.ink(youngblood.client.LINE) }) })
+}
+
+priv fn draw_side(s: youngblood.client.State, mut v: ui.View<youngblood.client.Msg>) {
+    let style = v.style(ui.Style { bg: youngblood.client.ink(youngblood.client.SURFACE) })
+    v.col("inside", ui.Box { h: .Fill, gap: 4.0, pad: inside(12.0), style }) { mut v =>
+        words(mut v, "app", s.app.name, 16.0, youngblood.client.TEXT)
+        youngblood.client.gap(mut v, "gap", 12.0)
+        v.scroll("resources", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in s.places() {
+                youngblood.client.side_link(mut v, "resource-$i", s.app.resources[i].label, i == s.resource, .OpenResource(i))
+            }
+        }
+        youngblood.client.draw_person(s, mut v)
+    }
+    edge(mut v, "edge")
+}
+
+priv fn words(mut v: ui.View<youngblood.client.Msg>, key: str, text: str, size: f32, rgb: u32) {
+    v.text(key, text, v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_MEDIUM), color: youngblood.client.ink(rgb) }))
+}

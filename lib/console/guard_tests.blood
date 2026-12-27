@@ -1,0 +1,170 @@
+/// What may run in SQL, and that no hidden column comes out.
+namespace youngblood.console
+
+priv fn guarded() -> Vec<Guarded> {
+    [
+        Guarded { table: "access_tokens", hidden: ["token_hash"] },
+        Guarded { table: "password_resets", hidden: ["token_hash"] },
+        Guarded { table: "credentials", hidden: ["password_hash"] },
+        Guarded { table: "files", hidden: ["storage_key"] },
+    ]
+}
+
+/// Why `text` is refused, or "" when it may run.
+priv fn refused(text: str) -> str {
+    try { let _ = check_sql(text, guarded())?; "" } catch { Problem { message } => message.clone() }
+}
+
+priv fn assert_allowed(text: str) {
+    assert "$text -> ${refused(text)}" == "$text -> "
+}
+
+/// The statement is in the comparison, so that a failure shows which one got through.
+priv fn assert_refused(text: str, why: str) {
+    let message = refused(text)
+    assert (if message.contains(why) { "" } else { "$text -> $message" }) == ""
+}
+
+test "ordinary statements run, and say whether they write" {
+    for text in [
+        "SELECT * FROM users", "select id from users;", "SELECT 1 ; -- done", "SELECT 1; /* ; */", "VALUES (1), (2)",
+        "EXPLAIN SELECT 1", "EXPLAIN QUERY PLAN SELECT * FROM users",
+        "WITH a AS (SELECT 1), b(x) AS (SELECT 2) SELECT * FROM a, b", "WITH a AS (SELECT 1) SELECT replace('a', 'b', 'c')",
+        "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+    ] {
+        assert_allowed(text)
+        assert check_sql(text, guarded())? == .Reads
+    }
+    for text in [
+        "INSERT INTO books (title) VALUES ('Emma')", "UPDATE books SET title = 'Emma' WHERE id = 1 RETURNING *", "DELETE FROM books",
+        "REPLACE INTO books (id) VALUES (1)", "WITH a AS (SELECT 1) DELETE FROM books", "with a as (select 1) insert into books select * from a",
+        "WITH values AS (SELECT 1) DELETE FROM books", "WITH \"select\"(x) AS (SELECT 1) UPDATE books SET id = 2",
+        "/* SELECT */ DELETE FROM books",
+    ] {
+        assert_allowed(text)
+        assert check_sql(text, guarded())? == .Writes
+    }
+}
+
+test "only one complete statement of a kind that is safe runs" {
+    for text in ["SELECT 1; DELETE FROM books", "SELECT 1;;", "; SELECT 1", "SELECT 1; COMMIT"] { assert_refused(text, "one statement") }
+    for text in ["", "  -- nothing", ";"] { assert_refused(text, "type a statement") }
+    for text in ["BEGIN", "commit", "END", "ROLLBACK", "SAVEPOINT a", "RELEASE a", "/**/ Commit;", "EXPLAIN COMMIT"] { assert_refused(text, "transactions") }
+    for text in ["CREATE TABLE a (b)", "ALTER TABLE a RENAME TO b", "DROP TABLE books"] { assert_refused(text, "youngblood generate migration NAME") }
+    for text in ["PRAGMA table_info(books)", "SELECT * FROM pragma_table_info('books')"] { assert_refused(text, "books.columns") }
+    for text in ["ATTACH 'a.db' AS a", "DETACH a", "VACUUM INTO 'a.db'", "ANALYZE", "REINDEX", "hello", "(SELECT 1)", "é", "1", "\"SELECT\" 1", "EXPLAIN EXPLAIN SELECT 1"] {
+        assert_refused(text, "only SELECT")
+    }
+    for text in ["WITH", "WITH a", "WITH a AS (SELECT 1)", "WITH a AS (SELECT 1", "WITH ) SELECT 1"] { assert_refused(text, "WITH needs") }
+    assert_refused("EXPLAIN", "EXPLAIN needs")
+    assert_refused("WITH a AS (SELECT 1) DROP TABLE books", "migration")
+}
+
+test "quotes and comments can't hide anything, and unclosed ones are refused" {
+    for text in ["SELECT 'a", "SELECT 'a''", "SELECT \"a", "SELECT `a", "SELECT [a", "SELECT x'41", "SELECT '", "SELECT x'"] { assert_refused(text, "never closed") }
+    for text in ["SELECT 1 /* a", "SELECT 1 /*/", "SELECT 1 /*"] { assert_refused(text, "must end") }
+    for text in ["SELECT 'it''s; fine'", "SELECT 'é' || \"é\"", "SELECT x'3b' -- ; é", "SELECT ';', \";\", `;`, [;]", "SELECT 1e5, .5, 0x1F, 1_000"] { assert_allowed(text) }
+    assert_refused("SELECT '--' ; DELETE FROM books", "one statement")
+    assert_refused("SELECT '/*' ; DELETE FROM books --*/", "one statement")
+    assert_refused("SELECT [a''] ; DELETE FROM books --']", "one statement")
+    assert_refused("SELECT 1 -- a\n; DELETE FROM books", "one statement")
+    assert_refused("SELECT pass/**/word, \"PASSWORD\" FROM vault", "looks like a secret")
+}
+
+test "a column that looks like a secret can't be named in any way" {
+    for text in [
+        "SELECT password_hash FROM vault", "SELECT v.Password_Hash FROM vault v", "SELECT \"password_hash\" FROM vault", "SELECT [api_secret] FROM vault",
+        "SELECT `token` FROM vault", "SELECT v.'token' FROM vault v", "SELECT 1password FROM vault", "SELECT id FROM vault WHERE token LIKE 'a%'",
+        "SELECT id FROM vault ORDER BY token", "SELECT id FROM vault WHERE 'a' IS DISTINCT FROM token", "SELECT id FROM vault WHERE 'a' = token",
+        "UPDATE vault SET token = 'a'", "UPDATE vault SET id = 1, 'token' = 'a'", "UPDATE vault SET id = 1 IN (2), ('token') = ('a')",
+        "INSERT INTO vault ('token') VALUES ('a')", "DELETE FROM vault RETURNING token", "SELECT 1 FROM vault JOIN other USING ('token')",
+        "SELECT id FROM vault WHERE id IN (SELECT 1 FROM a JOIN b USING (id, 'token'))", "WITH token AS (SELECT 1) SELECT token FROM vault, token",
+        "SELECT id FROM vault WHERE id = 'vault'.'token'",
+    ] { assert_refused(text, "never shown") }
+    for text in [
+        "SELECT id FROM books WHERE title = 'password'", "SELECT id FROM books WHERE title LIKE '%secret%' OR title IN ('token', 'hash')",
+        "INSERT INTO books (id, title) VALUES (1, 'password'), (2, 'The Secret Garden')", "UPDATE books SET title = 'The Secret Garden'",
+        "SELECT hashtags.name FROM hashtags", "SELECT id FROM books JOIN hashtags ON hashtags.id = books.id", "DELETE FROM hashtags",
+    ] { assert_allowed(text) }
+    assert_refused("SELECT 'password'", "after an operator")
+}
+
+test "hidden columns of a guarded table can't be reached" {
+    for text in [
+        "SELECT storage_key FROM files", "SELECT f.[Storage_Key] FROM FILES f", "SELECT f.'storage_key' FROM 'files' f", "SELECT id FROM files ORDER BY storage_key",
+        "WITH a(b) AS (SELECT storage_key FROM files) SELECT b FROM a", "SELECT title FROM books UNION SELECT storage_key FROM files",
+        "INSERT INTO books (title) SELECT storage_key FROM files", "UPDATE files SET storage_key = 'a'", "INSERT INTO files (id, storage_key) VALUES (1, 'a')",
+        "DELETE FROM files RETURNING storage_key", "SELECT id FROM files WHERE storage_key LIKE 'a%'",
+        "INSERT INTO files (id) VALUES (1) ON CONFLICT (storage_key) DO NOTHING",
+    ] { assert_refused(text, "files.storage_key is never shown") }
+    for text in [
+        "SELECT * FROM access_tokens", "SELECT a.* FROM access_tokens a", "SELECT a.b FROM (SELECT * FROM \"access_tokens\") a", "SELECT * FROM books, main.access_tokens",
+        "WITH a(b, c, d, e, f, g) AS (SELECT * FROM access_tokens) SELECT e FROM a", "INSERT INTO books SELECT * FROM access_tokens",
+        "DELETE FROM access_tokens RETURNING *", "SELECT id FROM access_tokens WHERE EXISTS (SELECT * FROM books)", "SELECT max(*) FROM access_tokens",
+        "SELECT * FROM books JOIN ('access_tokens')", "SELECT * FROM books, ('access_tokens')",
+    ] { assert_refused(text, "access_tokens has hidden columns. Name the columns that you want, instead of *.") }
+    assert_refused("SELECT 'a' IN credentials", "instead of IN name")
+    assert_refused("SELECT ('a', 1) NOT IN main.\"credentials\"", "instead of IN name")
+    assert_refused("SELECT id FROM files NATURAL JOIN guesses", "NATURAL JOIN")
+    assert_refused("SELECT id FROM files WHERE files MATCH 'storage_key: a*'", "MATCH")
+    for text in [
+        "INSERT INTO files VALUES (1, 2, 'a')", "INSERT INTO main.files SELECT 1, 2, 'a'", "INSERT INTO files AS f VALUES (1)", "REPLACE INTO 'files' VALUES (1)",
+        "INSERT OR REPLACE INTO files (SELECT 1)", "INSERT INTO files WITH a AS (SELECT 1) SELECT 1 FROM a", "INSERT INTO files",
+    ] { assert_refused(text, "Name the columns that you want to fill") }
+    for text in [
+        "SELECT count(*) FROM access_tokens", "SELECT COUNT ( * ) FROM credentials", "SELECT a.id, name FROM access_tokens AS a WHERE a.user_id IN (1, 2)",
+        "SELECT user_id FROM password_resets", "DELETE FROM password_resets", "UPDATE files SET name = 'storage_key' WHERE id = 1",
+        "INSERT INTO access_tokens AS a (user_id, name) VALUES (1, 'token_hash')", "INSERT INTO books SELECT id, name FROM files", "SELECT * FROM books WHERE title = 'files'",
+        "SELECT * FROM books WHERE title IN ('files')",
+    ] { assert_allowed(text) }
+}
+
+test "SQLite's own tables can only be read, and nothing reaches outside the database" {
+    assert_refused("DELETE FROM sqlite_master", "belongs to SQLite")
+    assert_refused("UPDATE \"sqlite_schema\" SET sql = ''", "belongs to SQLite")
+    assert_refused("SELECT sample FROM sqlite_stat4", "cannot be read here")
+    for call in ["load_extension('a')", "readfile ('a')", "\"writefile\"('a', 'b')", "edit('a')"] { assert_refused("SELECT $call", "outside the database") }
+}
+
+test "what may run works in the database, and it would have shown what is refused" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()),
+    } {
+        let _ = sql"INSERT INTO users (email, name) VALUES ('ada@example.com', 'Ada')".exec()?
+        let _ = sql"INSERT INTO access_tokens (user_id, name, token_hash) VALUES (1, 'Script', 'abc')".exec()?
+        let leaks = [
+            "SELECT \"token_hash\" FROM access_tokens", "SELECT a.[TOKEN_HASH] FROM access_tokens a", "SELECT main.access_tokens.token_hash FROM main.access_tokens",
+            "WITH a(b, c, d, e, f, g) AS (SELECT * FROM access_tokens) SELECT e FROM a",
+        ]
+        for text in leaks {
+            assert sql.unsafe_raw(text).scalar<str>()? == "abc"
+            assert refused(text) != ""
+        }
+        let harmless = "SELECT /* ; */ name FROM access_tokens WHERE name <> 'token' AND name NOT IN ('hash', 'it''s'); -- done"
+        assert_allowed(harmless)
+        assert sql.unsafe_raw(harmless).scalar<str>()? == "Script"
+        let write = "WITH values AS (SELECT 1) DELETE FROM access_tokens"
+        assert check_sql(write, guarded())? == .Writes
+    }
+}
+
+test "console guard: a statement can't end the sandbox or change admins" {
+    for text in ["INSERT OR ROLLBACK INTO books(id) VALUES(1)", "WITH a AS (SELECT 1) UPDATE or rollback books SET id = 1"] { assert_refused(text, "sandbox") }
+    for text in ["DELETE FROM admin_users", "UPDATE \"admin_users\" SET is_active = 0"] { assert_refused(text, "/admin") }
+    assert check_sql("INSERT OR IGNORE INTO books(id) VALUES(1)", [])? == .Writes
+    assert check_sql("SELECT email FROM admin_users", [])? == .Reads
+}
+
+test "on a server, a statement can't reach a hidden column in the ways that SQLite doesn't have" {
+    let hidden = guarded()[0].table
+    for text in [
+        "SELECT x FROM $hidden x", "SELECT 1--(SELECT 1 FROM t)", "SELECT /*! 1 */ 2", "SELECT 1 # x", "SELECT E'\\'' FROM t",
+        "SELECT * FROM pg_stats", "SELECT query_to_xml('SELECT 1', true, true, '')", "SELECT table_name FROM information_schema.tables",
+        "WITH gone AS (DELETE FROM books RETURNING id) SELECT id FROM gone", "SELECT id INTO copies FROM books", "SELECT load_file('/etc/hosts')",
+    ] { assert "$text ${is_refused_on_server(text)}" == "$text true" }
+    assert check_server_sql("SELECT title FROM books WHERE title LIKE 'A%'", guarded())? == .Reads
+    assert check_server_sql("UPDATE books SET title = 'B' WHERE id = 1", guarded())? == .Writes
+}
+
+priv fn is_refused_on_server(text: str) -> bool { try { let _ = check_server_sql(text, guarded())?; false } catch { Problem { .. } => true } }

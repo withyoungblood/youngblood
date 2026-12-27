@@ -1,0 +1,99 @@
+/// What UIKit shows over the page, because Blood has nothing like it: a text view with several lines, and a date
+/// picker. `host/BloodOver.m` reads what `write` writes, and answers with the events below.
+namespace youngblood.ios
+
+/// The whole text of the text view, after each change.
+pub const EV_TEXT: u32 = 4097
+/// The person is done with the text view.
+pub const EV_TEXT_ENDED: u32 = 4098
+/// The chosen time in Unix seconds, with its halves in `a` and `b`. `mods` is 0 for no time.
+pub const EV_PICKED: u32 = 4099
+pub const EV_PICKER_CLOSED: u32 = 4100
+
+pub enum Over {
+    Nothing,
+    Text(TextOver),
+    /// `label` is the title of the sheet.
+    Date { label: str, seconds: Option<i64>, may_be_empty: bool },
+    /// What `Screens.json` describes, over the whole page.
+    Screens { json: str },
+}
+
+pub struct TextOver {
+    pub field: ui.Id,
+    pub label: str,
+    pub value: str,
+    /// Where the text is, in points, and the part of that which isn't scrolled out of sight.
+    pub text: ui.Rect,
+    pub clip: ui.Rect,
+    pub ink: ui.Color,
+    /// Covers the text that Blood draws in the same place.
+    pub paper: ui.Color,
+    pub size: f32,
+}
+
+/// The text view for the field that has the focus, if it is a `View.platform_field` with several lines. `label` is
+/// what VoiceOver calls it. `ink` and `paper` are for a field whose style has no colors.
+pub fn text_over<Msg>(w: ui.Scene<Msg>, label: str, value: str, ink: ui.Color, paper: ui.Color) -> Over {
+    let id = w.focused()
+    let .Some(field) = ui.engine.current_field(w, id) else { return .Nothing }
+    if !(field.kind is .MultiLine) || field.read_only { return .Nothing }
+    let at = field.node.to_u64()
+    let shown = w.slab.shown
+    if at >= shown.presented.len() { return .Nothing }
+    let style = shown.style[at]
+    let text = ui.engine.editor_text_rect(shown.presented[at], style.pad)
+    .Text(TextOver {
+        field: id, label: label.clone(), value: value.clone(), text, clip: ui.engine.clip_to(shown.clip[at], text),
+        ink: style.color ?? ink, paper: style.bg ?? paper, size: style.font.effective_pt(),
+    })
+}
+
+/// The bytes before the label, as `OverHead` in `host/BloodOver.m`.
+const HEAD: u64 = 96
+
+/// Writes `over` for UIKit, and returns how many bytes that takes. Writes nothing if `out` is too short.
+pub fn Over.write(over: Over, mut out: [u8]) -> u64 {
+    let (label, value) = match over {
+        .Nothing => return 0,
+        .Text(t) => (t.label.clone(), t.value.clone()),
+        .Date { label, .. } => (label.clone(), ""),
+        .Screens { json, .. } => ("", json.clone()),
+    }
+    let size = HEAD + label.len() + value.len()
+    if out.len() < size { return size }
+    for i in 0..HEAD { out[i] = 0 }
+    match over {
+        .Nothing => (),
+        .Text(t) => {
+            std.bytes.store_u32_le_slice(mut out, 0, 1)
+            std.bytes.store_u64_le_slice(mut out, 8, t.field.bits)
+            let floats = [
+                t.text.x, t.text.y, t.text.w, t.text.h, t.clip.x, t.clip.y, t.clip.w, t.clip.h,
+                t.ink.r, t.ink.g, t.ink.b, t.ink.a, t.paper.r, t.paper.g, t.paper.b, t.paper.a, t.size,
+            ]
+            for i in 0..floats.len() { std.bytes.store_u32_le_slice(mut out, 24 + 4 * i, std.f32.to_bits(floats[i])) }
+        }
+        .Date { seconds, may_be_empty, .. } => {
+            let flags: u32 = (if seconds is .Some(_) { 1 } else { 0 }) | (if may_be_empty { 2 } else { 0 })
+            std.bytes.store_u32_le_slice(mut out, 0, 2)
+            std.bytes.store_u32_le_slice(mut out, 4, flags)
+            std.bytes.store_u64_le_slice(mut out, 16, (seconds ?? 0).to_u64())
+        }
+        .Screens { .. } => std.bytes.store_u32_le_slice(mut out, 0, 3),
+    }
+    std.bytes.store_u32_le_slice(mut out, 92, label.len().to_u32())
+    for i in 0..label.len() { out[HEAD + i] = label.byte(i) }
+    for i in 0..value.len() { out[HEAD + label.len() + i] = value.byte(i) }
+    size
+}
+
+/// The time in an `EV_PICKED`.
+pub fn picked(ev: ui.engine.HostEvent) -> Option<i64> {
+    if ev.mods == 0 { .None } else { .Some(join(ev.a, ev.b).to_i64()) }
+}
+
+/// UIKit sends 64 bits as two halves.
+pub fn join(low: i32, high: i32) -> u64 {
+    (low.to_i64() & 0xFFFF_FFFF).to_u64() | ((high.to_i64() & 0xFFFF_FFFF).to_u64() << 32)
+}

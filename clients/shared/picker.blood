@@ -1,0 +1,191 @@
+/// A calendar and a time, for windows whose system has no date picker to call. All of it is in UTC, like the web pages.
+namespace youngblood.client
+
+priv const DAY: i64 = 86_400
+priv const WIDTH: f32 = 300.0
+/// The same years that the pages can show.
+priv const FIRST_DAY: i64 = -98_615
+priv const LAST_DAY: i64 = 84_005
+
+pub struct Picker {
+    /// Days since 1970-01-01.
+    pub day: i64,
+    /// Such as `09:30`, as typed.
+    pub time: ui.TextField,
+    /// The second that the value had, which the time doesn't show.
+    priv second: i64,
+    /// Why the time can't be used, or empty.
+    pub problem: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum Move { Days(i64), Months(i64) }
+
+pub enum PickerMsg { Day(i64), Go(Move), TimeChanged(ui.FieldChange), Set }
+
+/// Starts at `value`, or at `now` rounded down to the minute.
+pub fn Picker.new(value: Option<i64>, now: i64) -> Picker {
+    let at = value ?? now
+    let day = (at - over(at, DAY)) / DAY
+    let rest = over(at, DAY)
+    let time = ui.TextField {}
+    time.set("${two(rest / 3600)}:${two(rest / 60 % 60)}")
+    Picker { day: std.num.clamp(day, FIRST_DAY, LAST_DAY), time, second: if value is .Some(_) { rest % 60 } else { 0 } }
+}
+
+/// Returns the chosen time once it is set, and `.None` until then.
+pub fn Picker.apply(mut p: Picker, move msg: PickerMsg) -> Option<i64> {
+    match move msg {
+        .Day(day) => p.go_to(day),
+        .Go(.Days(n)) => { let day = p.day + n; p.go_to(day) }
+        .Go(.Months(n)) => { let day = months_later(p.day, n); p.go_to(day) }
+        .TimeChanged(change) => {
+            let _ = p.time.apply_change(change)
+            p.problem = ""
+        }
+        .Set => {
+            if seconds_of(p.time.value) is .Some(s) { return .Some(p.day * DAY + s + p.second) }
+            p.problem = "Enter the time as hours and minutes, such as 09:30."
+        }
+    }
+    .None
+}
+
+priv fn Picker.go_to(mut p: Picker, day: i64) { p.day = std.num.clamp(day, FIRST_DAY, LAST_DAY) }
+
+/// `9:30` or `09:30` in seconds, on a 24-hour clock.
+fn seconds_of(time: str) -> Option<i64> {
+    let parts = time.trim().split(":")
+    if parts.len() != 2 || parts[1].len() != 2 || parts[0].is_empty() || parts[0].len() > 2 { return .None }
+    for part in parts { for i in 0..part.len() { if part.byte(i) < 48 || part.byte(i) > 57 { return .None } } }
+    let hour = std.num.parse_i64(parts[0]) ?? return .None
+    let minute = std.num.parse_i64(parts[1]) ?? return .None
+    if hour > 23 || minute > 59 { return .None }
+    .Some(hour * 3600 + minute * 60)
+}
+
+/// The same day of another month, or that month's last day if it is shorter.
+fn months_later(day: i64, n: i64) -> i64 {
+    let from = std.time.civil_from_days(day)
+    let first = first_of_month(day)
+    // The middle of a month can't skip one, however long the months are.
+    let to = first
+    for _ in 0..(if n > 0 { n } else { -n }) { to = first_of_month(if n > 0 { to + 31 } else { to - 1 }) }
+    let there = std.time.civil_from_days(to)
+    to + std.num.min(from.day.to_i64(), std.time.days_in_month(there.year, there.month).to_i64()) - 1
+}
+
+priv fn first_of_month(day: i64) -> i64 { day - std.time.civil_from_days(day).day.to_i64() + 1 }
+
+/// How many days the month's first day is after a Monday.
+fn blanks_before(first: i64) -> i64 { over(first + 3, 7) } // 1970-01-01 was a Thursday
+
+/// What is left after dividing by `by`, which is never negative.
+priv fn over(n: i64, by: i64) -> i64 { (n % by + by) % by }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn when(day: i64, format: str) -> str {
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: day * DAY * 1_000_000_000 }, 0), format)
+}
+
+pub fn picker_time_field() -> ui.Id { ui.key("root").child("picker").child("center").child("panel").child("time") }
+
+/// Covers the window, so that nothing behind it can be changed. It has to be the last part of `root`, and `root` has to be
+/// a stack. `label` is the field's name.
+pub fn draw_picker(p: Picker, label: str, is_optional: bool, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.56)) })
+    v.stack("picker", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel = v.style(ui.Style { bg: ink(SURFACE), border: ink(LINE), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(20.0) })
+            v.col("panel", ui.Box { w: .Fixed { pt: WIDTH }, gap: 12.0, style: panel }) { mut v =>
+                v.describe_dialog()
+                keys(mut v)
+                words(mut v, "label", "$label (UTC)", 13.0, MUTED)
+                draw_month(p, mut v)
+                let time = v.style(ui.Style {
+                    pad: ui.Insets.xy(12.0, 9.0), radius: 8.0, focus_for: v.scope_id().child("time"), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                    bg: ink(BG), color: ink(TEXT), caret_ink: ink(TEXT), border_w: 1.0, border: ink(LINE)
+                })
+                v.text_field("time", "Time", p.time, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: time }) { move change => .Picker(.TimeChanged(change)) }
+                if !p.problem.is_empty() { words(mut v, "problem", p.problem, 13.0, TEXT) }
+                v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                    if is_optional { choice(mut v, "clear", "Clear", false, .Picked(.None)) }
+                    v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+                    choice(mut v, "cancel", "Cancel", false, .ClosePicker)
+                    choice(mut v, "set", "Set", true, .Picker(.Set))
+                }
+            }
+        }
+    }
+}
+
+priv fn keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Escape, none, .ClosePicker)
+    v.key(.Enter, none, .Picker(.Set))
+    v.key(.Left, none, .Picker(.Go(.Days(-1))))
+    v.key(.Right, none, .Picker(.Go(.Days(1))))
+    v.key(.Up, none, .Picker(.Go(.Days(-7))))
+    v.key(.Down, none, .Picker(.Go(.Days(7))))
+    v.key(.PageUp, none, .Picker(.Go(.Months(-1))))
+    v.key(.PageDown, none, .Picker(.Go(.Months(1))))
+}
+
+priv fn draw_month(p: Picker, mut v: ui.View<Msg>) {
+    let first = first_of_month(p.day)
+    let date = std.time.civil_from_days(first)
+    let days = std.time.days_in_month(date.year, date.month).to_i64()
+    v.row("month", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.col("name", ui.Box {}) { mut v => words(mut v, "words", when(first, "%B %Y"), 15.0, TEXT) }
+        choice(mut v, "before", "‹", false, .Picker(.Go(.Months(-1))))
+        choice(mut v, "after", "›", false, .Picker(.Go(.Months(1))))
+    }
+    v.row("weekdays", ui.Box {}) { mut v =>
+        for name in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+            v.col(name, ui.Box { align: .Center }) { mut v => words(mut v, "name", name, 11.0, MUTED) }
+        }
+    }
+    // Always six weeks, so that the buttons below stay where they are.
+    let start = first - blanks_before(first)
+    v.col("weeks", ui.Box { gap: 2.0 }) { mut v =>
+        for week in 0..6 {
+            v.row("$week", ui.Box { gap: 2.0, h: .Fixed { pt: 30.0 } }) { mut v =>
+                for column in 0..7 {
+                    let day = start + (week * 7 + column).to_i64()
+                    if day < first || day >= first + days {
+                        v.spacer("$column", .Fill, .Fill)
+                    } else {
+                        day_button(mut v, "$column", day, day == p.day)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn day_button(mut v: ui.View<Msg>, key: str, day: i64, is_chosen: bool) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: ink(TEXT), radius: 6.0, pad: ui.Insets.xy(2.0, 6.0)
+        bg: if is_chosen { ink(BUTTON) } else { .Some(ui.Color.clear()) }
+        hover_bg: ink(if is_chosen { BUTTON_HOVER } else { LINE }), pressed_bg: ink(if is_chosen { BUTTON_HOVER } else { LINE })
+        focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, "${std.time.civil_from_days(day).day.to_i64()}", .Fill, .Fill, style, .Picker(.Day(day)))
+    v.describe(if is_chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, is_main: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: ink(if is_main { TEXT } else { MUTED }), radius: 8.0
+        bg: if is_main { ink(BUTTON) } else { .Some(ui.Color.clear()) }
+        border_w: 1.0, border: ink(if is_main { BUTTON } else { LINE })
+        hover_bg: ink(if is_main { BUTTON_HOVER } else { LINE }), pressed_bg: ink(if is_main { BUTTON_HOVER } else { LINE })
+        pad: ui.Insets.xy(12.0, 7.0), focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, style, move msg)
+}
+
+priv fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, rgb: u32) {
+    v.text(key, text, v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: ink(rgb) }))
+}

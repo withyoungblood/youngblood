@@ -1,0 +1,47 @@
+/// Applies an app's migrations.
+namespace youngblood.db
+
+@derive(sql.Row)
+priv struct Applied { version: i64, checksum: str }
+
+/// Applies the migrations that this database doesn't have yet, and returns how many those were.
+pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Mysql { migrate_mysql(migrations)? } else { sql.migrate(migrations)? }
+}
+
+/// How many of the app's migrations this database doesn't have yet.
+pub fn pending(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let applied = applied_migrations()?
+    [m.version for m in migrations if !applied.any({ a => a.version == m.version })].len()
+}
+
+priv fn applied_migrations() -> Vec<Applied> needs { sql.Db } fails { sql.Error } {
+    // A new database has no list of them.
+    if !tables()?.contains("schema_migrations") { return [] }
+    sql"SELECT version, checksum FROM schema_migrations".query_as<Applied>()?
+}
+
+/// Blood's own `sql.migrate` leaves MySQL out, because MySQL can't undo a change to a table. So when a migration with several
+/// statements fails there, the ones before the mistake stay.
+priv fn migrate_mysql(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs".exec()?
+    let applied = applied_migrations()?
+    let newest: i64 = 0
+    for a in applied { newest = std.num.max(newest, a.version) }
+    let count: u64 = 0
+    let last: i64 = 0
+    for m in migrations {
+        if m.version <= last || m.up.trim().is_empty() { fail sql.Error.Usage }
+        last = m.version
+        let checksum = sql.Migration.checksum(m.up)
+        if applied.find_index({ a => a.version == m.version }) is .Some(at) {
+            if applied[at].checksum != checksum { fail sql.Error.MigrationMismatch { version: m.version } }
+            continue
+        }
+        if m.version < newest { fail sql.Error.Usage }
+        sql.Db.exec_script(m.up)?
+        let _ = sql"INSERT INTO schema_migrations(version, name, checksum) VALUES(${m.version}, ${m.name}, $checksum)".exec()?
+        count += 1
+    }
+    count
+}

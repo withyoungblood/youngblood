@@ -1,0 +1,89 @@
+namespace youngblood_cli
+
+priv fn example_backup() -> Backup { Backup { bucket: "shop-backup", region_name: "eu-north-1", endpoint: "", path: "book_shop" } }
+
+test "the backup goes into the settings and is found there" {
+    let config = file_of(.Sqlite, DEPLOY_FILE)
+    assert backup_in(config, "book_shop") is .None
+    let made = with_backup(config, "book_shop", example_backup()) ?? ""
+    assert backup_in(made, "book_shop") == .Some(example_backup())
+    assert made.contains("  secret:\n    - LITESTREAM_ACCESS_KEY_ID\n    - LITESTREAM_SECRET_ACCESS_KEY\n  #   - BOOK_SHOP_SMTP_PASSWORD\n")
+    // Another bucket takes the place of the first one.
+    let other = Backup { bucket: "other", region_name: "auto", endpoint: "https://s3.example", path: "shop" }
+    let again = with_backup(made, "book_shop", other) ?? ""
+    assert backup_in(again, "book_shop") == .Some(other) && !again.contains("shop-backup")
+    assert again.split("- LITESTREAM_ACCESS_KEY_ID").len() == 2 && again.split("\ndeploy_timeout:").len() == 2
+    // Someone who sends email has the list of secrets already.
+    let mail = config.replace("  # secret:\n  #   - BOOK", "  secret:\n    - BOOK")
+    let both = with_backup(mail, "book_shop", example_backup()) ?? ""
+    assert both.split("  secret:").len() == 2 && both.contains("    - LITESTREAM_SECRET_ACCESS_KEY\n    - BOOK_SHOP_SMTP_PASSWORD\n")
+    assert with_backup("env:\n", "book_shop", example_backup()) is .None
+}
+
+test "Litestream starts the app, and a Dockerfile that someone changed is left alone" {
+    let plain = file_of(.Sqlite, "Dockerfile")
+    let made = with_litestream(plain, "book_shop") ?? ""
+    assert has_litestream(made) && !has_litestream(plain) && !made.contains("<<app>>")
+    assert made.contains("CMD [\"litestream\", \"replicate\", \"-restore-if-db-not-exists\", \"-exec\", \"book_shop\"]\n") && !made.contains("CMD [\"book_shop\"]")
+    assert with_litestream(made, "book_shop") == .Some(made.clone())
+    assert with_litestream(plain.replace("CMD [", "ENTRYPOINT ["), "book_shop") is .None
+    let old = made.replace("VERSION=$LITESTREAM_VERSION", "VERSION=0.5.0").replace(LITESTREAM_SHA256_ARM64, "abc")
+    assert old != made && with_litestream_version(old) == made && with_litestream_version(plain) == plain
+}
+
+test "what a person types for the backup can't break the settings" {
+    for wrong in ["", "a b", "x\"y", "$$HOME", "a;b", "a`b`", "-x"] { assert !is_bucket(wrong) && !is_region(wrong) && !is_folder(wrong) && !is_key(wrong) }
+    assert is_bucket("shop-backup.eu") && is_region("eu-north-1") && is_folder("book_shop") && is_key("wJalrXUtnFEMI/K7MDENG+bPx=")
+    assert is_endpoint("") && is_endpoint("https://abc.r2.cloudflarestorage.com") && is_endpoint("http://192.0.2.5:9000")
+    for wrong in ["s3.example", "https://", "https://s3.example/bucket", "ftp://s3.example"] { assert !is_endpoint(wrong) }
+}
+
+test "an answer from the bucket says what to correct" {
+    assert bucket_problem(example_backup(), "404", "<Error><Code>NoSuchBucket</Code></Error>").contains("no bucket shop-backup")
+    assert bucket_problem(example_backup(), "403", "<Error><Code>AccessDenied</Code></Error>").contains("read, write and delete")
+    assert bucket_problem(example_backup(), "502", "").contains("status 502")
+}
+
+test "deploy says where the backup is, or that there is none" {
+    let shown = plan_text("shop", "192.0.2.5", "shop.example", .Sqlite, .Some(example_backup()), false)
+    assert shown.contains("  Backup    shop-backup/book_shop\n") && !shown.contains("no backup")
+    assert plan_text("shop", "192.0.2.5", "shop.example", .Sqlite, .None, false).contains("youngblood backup setup")
+    assert !plan_text("shop", "192.0.2.5", "shop.example", .Postgres, .None, false).contains("backup")
+}
+
+test "rclone copies the uploaded files, also after an earlier setup" {
+    let litestream = with_litestream(file_of(.Sqlite, "Dockerfile"), "book_shop") ?? ""
+    let made = with_rclone(litestream, "book_shop") ?? ""
+    assert has_rclone(made) && !has_rclone(litestream) && !made.contains("<<app>>") && !made.contains("<<APP>>")
+    assert made.contains("\"-exec\", \"with-files book_shop\"]\n") && made.contains("files=$${BOOK_SHOP_FILES:-$$BOOK_SHOP_DB-files}\n")
+    assert with_rclone(made, "book_shop") == .Some(made.clone()) && with_litestream(made, "book_shop") == .Some(made.clone())
+    assert with_rclone(litestream.replace("-exec", "-run"), "book_shop") is .None
+    let old = made.replace("RCLONE_VERSION=$RCLONE_VERSION", "RCLONE_VERSION=1.0.0").replace(RCLONE_SHA256_AMD64, "abc")
+    assert old != made && with_rclone_version(old) == made && with_rclone_version(litestream) == litestream
+}
+
+test "a time to restore is in UTC, and only a real one gets to the server" {
+    assert restore_time("2026-12-27 14:30") == .Some("2026-12-27T14:30:00Z") && restore_time("2026-12-27T14:30:05Z") == .Some("2026-12-27T14:30:05Z")
+    for wrong in ["", "yesterday", "2026-13-27 14:30", "2026-12-27", "2026-12-27 14:30; ls", "2026-12-27T14:30:00+01:00"] { assert restore_time(wrong) is .None }
+    assert shown_time("2026-12-27T14:30:00Z") == "2026-12-27 14:30:00 UTC"
+}
+
+test "the plan of a restore is read from what the server prints" {
+    let copies = "current 2026-12-27T15:00:00Z\noldest\n[\n  { \"timestamp\": \"2026-12-20T10:00:00Z\" },\n  { \"timestamp\": \"2026-12-19T10:00:00Z\" }\n]\nfound"
+    let plan = plan_from("$copies\n{ \"files\": [ { \"timestamp\": \"2026-12-27T14:29:00Z\" }, { \"timestamp\": \"2026-12-27T14:00:00Z\" } ] }")
+    assert plan == RestorePlan { current: .Some("2026-12-27T15:00:00Z"), oldest: .Some("2026-12-19T10:00:00Z"), found: .Some("2026-12-27T14:29:00Z") }
+    assert plan_from(copies).found is .None
+    assert plan_from("App Host: 192.0.2.5\noldest\n[]\nfound") == RestorePlan { current: .None, oldest: .None, found: .None }
+    // Kamal puts these in single quotes.
+    for script in [plan_script("shop", "2026-12-27T14:30:00Z"), restore_script("shop", "")] { assert !script.contains("'") && !script.contains("APP") }
+}
+
+test "doctor says if the last change is in the backup" {
+    let copies = "[\n  { \"timestamp\": \"2026-12-27T10:00:00Z\" },\n  { \"timestamp\": \"2026-12-27T14:00:00Z\" }\n]"
+    let fine = copies_answer("nothing-waits\n$copies")
+    assert fine.health == .Good && fine.text.contains("2026-12-27 14:00:00 UTC")
+    let late = copies_answer("changes-wait\n$copies")
+    assert late.health == .Broken && late.text.contains("2026-12-27 14:00:00 UTC")
+    for answer in ["", "no-litestream", "nothing-waits\nno-bucket", "nothing-waits\n[]"] { assert copies_answer(answer).health == .Broken }
+    assert !COPIES.contains("'")
+}

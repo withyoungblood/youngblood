@@ -1,0 +1,33 @@
+/// Keeps the session in the app's private storage, encrypted with a key that never leaves Android's key store.
+/// `Vault.java` does the work.
+namespace youngblood.android
+
+/// The longest secret that can be read back, in bytes.
+priv const SECRET_BYTES: u64 = 16_384
+
+pub extern service Vault {
+    /// Copies the secret to `out` and returns its length. Returns 0 if there is none, and -1 if it can't be read.
+    fn get(name: [u8], mut out: [u8]) -> i64 = "youngblood_vault_get"
+    fn set(name: [u8], secret: [u8]) -> bool = "youngblood_vault_set"
+    /// Returns whether no secret with this name is left.
+    fn delete(name: [u8]) -> bool = "youngblood_vault_delete"
+}
+
+pub layer KeyStore: ui.desktop.CredentialHost needs { Vault } {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        let secret = std.Vec.filled<u8>(SECRET_BYTES, 0)
+        let length = Vault.get(std.bytes.of_str("$service_name $account"), mut secret)
+        if length == 0 { fail ui.desktop.CredentialError.NotFound }
+        if length < 0 { fail ui.desktop.CredentialError.AccessDenied }
+        secret.truncate(length.to_u64())
+        secret
+    }
+
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+        if secret.len() > SECRET_BYTES || !Vault.set(std.bytes.of_str("$service_name $account"), secret) { fail ui.desktop.CredentialError.AccessDenied }
+    }
+
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } {
+        if !Vault.delete(std.bytes.of_str("$service_name $account")) { fail ui.desktop.CredentialError.AccessDenied }
+    }
+}

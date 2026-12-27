@@ -1,0 +1,144 @@
+/// The JSON endpoints. Youngblood serves them under /api/v1, and builds the OpenAPI document from the same list.
+namespace kitchen_sink.photos
+
+/// What the API publishes. It is kept apart from the model, so that a new column isn't published by accident.
+@derive(std.Json, youngblood.api.Schema)
+pub struct PhotoJson {
+    pub id: i64,
+    /// Grows with every change. Send it with an update to have that refused if someone changed the photo since.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: i64,
+    @youngblood.api.Schema(example: "Middlemarch")
+    pub title: str,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub image_id: i64,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub document_id: Option<i64>,
+    /// The id of an item.
+    @youngblood.api.Schema(example: "1")
+    pub item_id: Option<i64>,
+}
+
+@derive(std.Json, youngblood.api.Schema)
+pub struct PhotoList { pub photos: Vec<PhotoJson> }
+
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct NewPhoto {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: str,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub image_id: i64,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub document_id: Option<i64> = .None,
+    /// The id of an item.
+    @youngblood.api.Schema(example: "1")
+    pub item_id: Option<i64> = .None,
+}
+
+/// Leave a field out to keep its current value. Null empties an optional number, time, file or reference.
+@derive(std.Json, youngblood.api.Schema)
+@std.Json(deny_unknown_fields)
+pub struct PhotoUpdate {
+    @youngblood.api.Schema(min_length: 1, max_length: 200, example: "Middlemarch")
+    pub title: Option<str>,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub image_id: Option<i64>,
+    /// The id of one of your files, from uploading it to /files.
+    @youngblood.api.Schema(example: "1")
+    pub document_id: youngblood.api.Change<i64> = .Keep,
+    /// The id of an item.
+    @youngblood.api.Schema(example: "1")
+    pub item_id: youngblood.api.Change<i64> = .Keep,
+    /// What it was when you read the photo. If that has changed since, the answer is a 412 and nothing is saved.
+    @youngblood.api.Schema(example: "1767225600")
+    pub updated_at: Option<i64>,
+}
+
+pub fn endpoints(mut parts: youngblood.api.Components) -> Vec<youngblood.api.Endpoint> {
+    [
+        youngblood.api.Endpoint {
+            action: "list", method: .Get, path: "/photos", summary: "List photos",
+            answer: youngblood.api.shape<PhotoList>(mut parts),
+        },
+        youngblood.api.Endpoint {
+            action: "create", method: .Post, path: "/photos", summary: "Create a photo",
+            body: youngblood.api.shape<NewPhoto>(mut parts),
+            status: 201, answer: youngblood.api.shape<PhotoJson>(mut parts), refusals: [422],
+        },
+        youngblood.api.Endpoint {
+            action: "get", method: .Get, path: "/photos/{id}", summary: "Get a photo",
+            answer: youngblood.api.shape<PhotoJson>(mut parts), refusals: [404],
+        },
+        youngblood.api.Endpoint {
+            action: "update", method: .Patch, path: "/photos/{id}", summary: "Update a photo",
+            body: youngblood.api.shape<PhotoUpdate>(mut parts),
+            answer: youngblood.api.shape<PhotoJson>(mut parts), refusals: [404, 412, 422],
+        },
+        youngblood.api.Endpoint {
+            action: "delete", method: .Delete, path: "/photos/{id}", summary: "Delete a photo",
+            detail: "Records that need this photo are deleted with it.",
+            status: 204, refusals: [404],
+        },
+    ]
+}
+
+pub fn answer(action: str, req: http.Request, viewer: youngblood.User) -> http.Response
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => http.Response.json(200, photo_list(list_photos(viewer)?)),
+        "create" => {
+            let sent = youngblood.api.body<NewPhoto>(req)?
+            let input = PhotoInput {
+                title: sent.title,
+                image_id: .Some(sent.image_id),
+                document_id: sent.document_id,
+                item_id: sent.item_id,
+            }
+            http.Response.json(201, photo_json(create_photo(viewer, input)?))
+        }
+        "get" => http.Response.json(200, photo_json(get_photo(viewer, youngblood.web.path_id(req)?)?)),
+        "update" => {
+            let sent = youngblood.api.body<PhotoUpdate>(req)?
+            let old = get_photo(viewer, youngblood.web.path_id(req)?)?
+            http.Response.json(200, photo_json(update_photo(viewer, old.id, .Some(sent.updated_at ?? old.updated_at), merged(move old, move sent))?))
+        }
+        "delete" => {
+            delete_photo(viewer, youngblood.web.path_id(req)?)?
+            http.Response.no_content()
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+/// What was sent, and what a photo already has for the fields that were left out.
+priv fn merged(move old: Photo, move sent: PhotoUpdate) -> PhotoInput {
+    PhotoInput {
+        title: sent.title ?? old.title,
+        image_id: .Some(sent.image_id ?? old.image_id),
+        document_id: sent.document_id.applied_to(old.document_id),
+        item_id: sent.item_id.applied_to(old.item_id),
+    }
+}
+
+priv fn photo_list(photos: Vec<Photo>) -> PhotoList {
+    PhotoList { photos: [photo_json(p) for p in photos] }
+}
+
+priv fn photo_json(p: Photo) -> PhotoJson {
+    PhotoJson {
+        id: p.id,
+        updated_at: p.updated_at,
+        title: p.title.clone(),
+        image_id: p.image_id,
+        document_id: p.document_id,
+        item_id: p.item_id,
+    }
+}

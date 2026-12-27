@@ -1,0 +1,337 @@
+/// The part of `youngblood update` after the tool itself, in tool.blood. It moves an app to a newer library and adds that version's framework migrations.
+///
+/// Everything is worked out in a temporary folder first, so an update that fails leaves the app as it was.
+namespace youngblood_cli
+
+/// Where an app gets the library from. `pin` is `tag`, `branch` or `rev`, as in package.blood.
+@derive(Eq, Show)
+pub struct Library { pub url: str, pub pin: str, pub name: str }
+
+/// Reads `GIT-URL#NAME`. A name such as v0.1.0 is a tag, and any other is a branch.
+pub fn Library.parse(spec: str) -> Library fails { Problem } {
+    let parts = spec.split("#")
+    let is_safe = !["\"", "\\", "$$", "\n", "{", "}"].any({ c => spec.contains(c) })
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || !is_safe {
+        fail problem("--library needs a Git address and a branch or tag. Example: https://github.com/you/youngblood.git#v0.1.0")
+    }
+    let name = parts[1].clone()
+    let is_tag = name.starts_with("v") && release_of(name).is_some()
+    Library { url: parts[0].clone(), pin: if is_tag { "tag" } else { "branch" }, name }
+}
+
+/// The `source` in package.blood for a folder of the library's repository.
+pub fn Library.source(library: Library, folder: str) -> str {
+    ".Git { url: \"${library.url}\", ${library.pin}: \"${library.name}\", path: \"$folder\" }"
+}
+
+/// `v0.12.3` or `0.12.3` as numbers, or `.None` for anything else.
+pub fn release_of(name: str) -> Option<Vec<i64>> {
+    let plain = if name.starts_with("v") { "${name[1..name.len()]}" } else { name.clone() }
+    let numbers: Vec<i64> = []
+    for part in plain.split(".") { numbers.push(std.num.parse_i64(part) ?? return .None) }
+    if numbers.len() == 3 { .Some(numbers) } else { .None }
+}
+
+/// Whether both are releases, and `a` came before `b`.
+pub fn is_older(a: str, b: str) -> bool {
+    let first = release_of(a) ?? return false
+    let second = release_of(b) ?? return false
+    for i in 0..first.len() {
+        if first[i] != second[i] { return first[i] < second[i] }
+    }
+    false
+}
+
+/// The start and end of the library's `source` in package.blood.
+priv fn source_span(package: str) -> Option<(u64, u64)> {
+    let name = package.find("name: \"youngblood\"") ?? return .None
+    let rest = "${package[name..package.len()]}"
+    let start = rest.find(".Git {") ?? return .None
+    // Past the next `Dep`, it is the source of something else.
+    if "${rest[0..start]}".contains("Dep {") { return .None }
+    let length = "${rest[start..rest.len()]}".find("}") ?? return .None
+    .Some((name + start, name + start + length + 1))
+}
+
+/// The library that an app uses, from its package.blood.
+pub fn library_in(package: str) -> Library fails { Problem } {
+    let .Some((start, end)) = source_span(package) else { fail unknown_source() }
+    let source = "${package[start..end]}"
+    let .Some(url) = quoted_after(source, "url:") else { fail unknown_source() }
+    for pin in ["tag", "branch", "rev"] {
+        if quoted_after(source, "$pin:") is .Some(name) { return Library { url, pin: pin.clone(), name } }
+    }
+    fail unknown_source()
+}
+
+priv fn unknown_source() -> Problem {
+    problem("package.blood does not give the Git tag or branch of youngblood. Use this form: source: ${Library { url: "GIT-URL", pin: "branch", name: "main" }.source("lib")}")
+}
+
+/// package.blood with another library, and with the Blood version that this tool was tested with unless the app
+/// already uses a newer one.
+pub fn with_library(package: str, library: Library) -> str fails { Problem } {
+    let .Some((start, end)) = source_span(package) else { fail unknown_source() }
+    let current = library_in(package)?
+    let edited = "${package[0..start]}${library.source("lib")}${package[end..package.len()]}"
+    // The database's package comes from the same repository, and has to be the same version.
+    let folder = Database.of_app(package).folder()
+    edited = edited.replace(current.source(folder), library.source(folder))
+    match quoted_after(edited, "toolchain:") {
+        .Some(blood) if is_older(blood, BLOOD_VERSION) => edited.replace("toolchain: \"$blood\"", "toolchain: \"$BLOOD_VERSION\""),
+        _ => edited,
+    }
+}
+
+/// package.blood with access to the terminal's keys, which the console needs. Blood refuses to build an app without it. One whose list
+/// was changed by hand is left alone, and then Blood says what to add.
+pub fn with_terminal(package: str) -> str {
+    let old = "caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+    package.replace(old, old.replace(".Stdio]", ".Stdio, .Tty]"))
+}
+
+/// A file in apps/ with another library. `with_library` finds the server's, and there can be several here.
+pub fn with_clients(text: str, current: Library, next: Library) -> str {
+    let end = "\" }"
+    let edited = text.replace(current.source("clients/").replace(end, ""), next.source("clients/").replace(end, ""))
+    match quoted_after(edited, "toolchain:") {
+        .Some(blood) if is_older(blood, BLOOD_VERSION) => edited.replace("toolchain: \"$blood\"", "toolchain: \"$BLOOD_VERSION\""),
+        _ => edited,
+    }
+}
+
+/// The files in apps/ that decide which packages it gets, with the current text. None if there is no apps/.
+priv fn app_packages() -> Vec<NewFile> needs { std.sys.Fs } fails { Problem } {
+    let found: Vec<NewFile> = []
+    if !(std.sys.Fs.exists("$APPS/workspace.blood") ?? false) { return found }
+    let paths: Vec<str> = ["$APPS/workspace.blood", "$APPS/package.lock"]
+    for entry in std.sys.Fs.list(APPS) ?? fail problem("cannot read $APPS.") {
+        let path = "$APPS/${entry.name}/package.blood"
+        if std.sys.Fs.exists(path) ?? false { paths.push(path) }
+    }
+    for path in paths {
+        found.push(NewFile { path: path.clone(), text: std.sys.Fs.read_text(path) ?? fail problem("cannot read $path. If the file is missing, run blood pkg lock in $APPS.") })
+    }
+    found
+}
+
+/// The library to move to. Without `--library` that is the one released with this tool, unless the app gets its
+/// library from somewhere else, such as a fork.
+pub fn next_library(current: Library, wanted: str) -> Library fails { Problem } {
+    if !wanted.is_empty() { return Library.parse(wanted)? }
+    let released = Library.parse(LIBRARY)?
+    if current.url == released.url {
+        if is_older(released.name, current.name) {
+            fail problem("this app uses Youngblood ${current.name}, which is newer than your youngblood command. Connect to the internet and run youngblood update, or install the command again.")
+        }
+        return released
+    }
+    if current.pin != "branch" {
+        fail problem("this app gets Youngblood from ${current.url}. Give the version to use: --library ${current.url}#v1.2.3")
+    }
+    current.clone()
+}
+
+/// The numbers of the framework migrations that the library has, from its migration.blood.
+pub fn migrations_in_library(text: str) -> Vec<i64> {
+    let found: Vec<i64> = []
+    for row in text.split("\n") {
+        if !row.starts_with("pub const MIGRATION_") { continue }
+        if leading_number("${row["pub const MIGRATION_".len()..row.len()]}") is .Some(n) { found.push(n) }
+    }
+    found
+}
+
+/// The numbers of the framework migrations that app.blood lists. `package` is where the ones for its database are. Comments
+/// don't count.
+pub fn migrations_in_app(app: str, package: str) -> Vec<i64> {
+    let found: Vec<i64> = []
+    for row in app.split("\n") {
+        let parts = row.split("//")[0].split("$package.MIGRATION_")
+        for i in 1..parts.len() {
+            if leading_number(parts[i]) is .Some(n) { found.push(n) }
+        }
+    }
+    found
+}
+
+priv fn leading_number(text: str) -> Option<i64> {
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+    .Some(std.num.parse_i64(text[0..end]) ?? return .None)
+}
+
+/// A line for each framework migration that the app doesn't have yet, numbered after the app's own.
+pub fn new_migrations(app: str, library: str, package: str) -> Vec<NewLine> fails { Problem } {
+    let used = migrations_in_app(app, package)
+    let offered = migrations_in_library(library)
+    // Adding the first one again would create tables that exist, and stop the app from starting.
+    if !used.contains(1) { fail problem("$APP does not have $package.MIGRATION_1, so the framework migrations of this app are not known. Nothing changed.") }
+    for n in used {
+        if !offered.contains(n) { fail problem("the app has $package.MIGRATION_$n, but that version of Youngblood does not. Use a newer version. Nothing changed.") }
+    }
+    let version = next_version(app)
+    let lines: Vec<NewLine> = []
+    for n in offered {
+        if used.contains(n) { continue }
+        lines.push(NewLine { marker: "migrations", text: "sql.Migration { version: $version, name: \"youngblood_$n\", up: $package.MIGRATION_$n }," })
+        version += 1
+    }
+    lines
+}
+
+/// Early apps could have teams. Their code calls a part of the library that is gone, so they would no longer start.
+pub fn check_teams(app: str) fails { Problem } {
+    if in_code(app, "youngblood.teams.") {
+        fail problem("this app uses teams, but newer versions of Youngblood do not have them. To update, first delete all uses of youngblood.teams from its code. The records stay in the database. Nothing changed.")
+    }
+}
+
+/// What to add to an older app's main.blood, or nothing if it is all there. Each part has been in new apps since the
+/// framework began to need it. An app can have a mailer of its own, so this is a guess that `blood check` settles.
+pub fn main_hint(main: str, database: Database) -> str {
+    let missing = ""
+    if !in_code(main, "PoolTasks") { missing = "\n    std.tasks.PoolTasks," }
+    if !in_code(main, "youngblood.mail.") { missing = "$missing\n    youngblood.mail.FromSettings(settings.mail.clone())," }
+    if missing.is_empty() { "" } else { "Add this to main.blood, directly after ${open_layer(database)},$missing" }
+}
+
+/// Whether a line has `part` outside a comment.
+priv fn in_code(text: str, part: str) -> bool { text.split("\n").any({ row => row.split("//")[0].contains(part) }) }
+
+/// A release's name, or the start of the commit in package.lock.
+priv fn describe(library: Library, lock: str) -> str {
+    if library.pin == "tag" { return library.name.clone() }
+    let at = lock.find("name: \"youngblood\"") ?? return library.name.clone()
+    let commit = quoted_after("${lock[at..lock.len()]}", "commit:") ?? return library.name.clone()
+    short(commit)
+}
+
+/// What package.lock, the files in apps/ and the library's migration.blood would be, whether the library has the iPhone app's
+/// SwiftUI screens, and whether it has the code that shows the Android screens with Jetpack Compose.
+priv struct Fetched { lock: str, apps: Vec<NewFile>, migrations: str, has_native_screens: bool, has_compose: bool }
+
+priv fn update_app(wanted: str, dry_run: bool) -> u8
+    needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    let name = app_name()?
+    let app = read_app()?
+    check_teams(app)?
+    let package = std.sys.Fs.read_text("package.blood") ?? fail problem("cannot read package.blood.")
+    let lock = std.sys.Fs.read_text("package.lock") ?? fail problem("there is no package.lock here. Run blood pkg lock first.")
+    let hint = main_hint(std.sys.Fs.read_text("main.blood") ?? fail problem("cannot read main.blood."), Database.of_app(package))
+    let current = library_in(package)?
+    let next = next_library(current, wanted)?
+    let edited = with_terminal(with_library(package, next)?)
+    let apps = app_packages()?
+    let edited_apps = [NewFile { path: f.path.clone(), text: with_clients(f.text, current, next) } for f in apps]
+    let fetched = fetch_library(edited, lock, edited_apps, quoted_after(edited, "toolchain:") != quoted_after(package, "toolchain:"))?
+    let lines = new_migrations(app, fetched.migrations, Database.of_app(package).package())?
+    let replaced: Vec<NewFile> = []
+    if edited != package { replaced.push(NewFile { path: "package.blood", text: edited.clone() }) }
+    if fetched.lock != lock { replaced.push(NewFile { path: "package.lock", text: fetched.lock.clone() }) }
+    // The Dockerfile installs the Blood version that package.blood asks for.
+    if edited.contains("toolchain: \"$BLOOD_VERSION\"") {
+        let dockerfile = std.sys.Fs.read_text("Dockerfile") ?? ""
+        let moved = with_rclone_version(with_litestream_version(with_blood_version(dockerfile)))
+        if moved != dockerfile { replaced.push(NewFile { path: "Dockerfile", text: moved }) }
+    }
+    let android = if fetched.has_compose { android_move(name, current, next, DRAWN_ANDROID) } else { AndroidMove {} }
+    for file in android.changes.replaced { replaced.push(file.clone()) }
+    if fetched.has_compose && android_build(name, current, next, OLDER_BUILDS) is .Some(file) { replaced.push(file) }
+    for i in 0..apps.len() {
+        if fetched.apps[i].text == apps[i].text || replaced.any({ f => f.path == apps[i].path }) { continue }
+        replaced.push(fetched.apps[i].clone())
+    }
+    let skill = skill_changes()
+    for file in skill.replaced { replaced.push(file.clone()) }
+    let iphone = youngblood_cli.ios.upgrade_here(name, fetched.has_native_screens)?
+    for file in iphone.replaced { replaced.push(file.clone()) }
+    let hints: Vec<str> = []
+    for text in [iphone.hint.clone(), android_hint(android)] { if !text.is_empty() { hints.push(text.clone()) } }
+    let created = skill.files.clone()
+    for file in iphone.files { created.push(file.clone()) }
+    for file in android.changes.files { created.push(file.clone()) }
+    if replaced.is_empty() && lines.is_empty() && created.is_empty() {
+        say_current("This app is up to date (${describe(current, lock)}).")
+        for text in hints { say("\n$text") }
+        return 0
+    }
+    say("Youngblood ${describe(current, lock)} -> ${describe(next, fetched.lock)}\n")
+    let (_, unplaced) = insert_lines(app, lines)
+    Changes { files: created, replaced, lines: lines.clone() }.apply(".", dry_run)?
+    if !android.changes.replaced.is_empty() { say("\nThe Android app changes to native screens. To keep the old screens, undo the changes in ${youngblood_cli.android.FOLDER} with Git.") }
+    for text in hints { say("\n$text") }
+    if dry_run {
+        if !hint.is_empty() { say("\n$hint") }
+        return 0
+    }
+    let to_move = move_hint()?
+    if !to_move.is_empty() { say("\n$to_move") }
+    if !unplaced.is_empty() { fail problem("add the lines above to $APP before you start the app. The library is updated.") }
+    say_gap()
+    if !check_step("").run()? {
+        if !hint.is_empty() { say("\n$hint") }
+        fail problem("the app is updated, but blood check found problems. Correct them, or undo the update with Git.")
+    }
+    if !apps.is_empty() {
+        if !check_step(APPS).run()? {
+            fail problem("the app is updated, but blood check found problems in $APPS. Correct them, or undo the update with Git.")
+        }
+    }
+    say_done("Updated the app to Youngblood ${describe(next, fetched.lock)}.")
+    say(if lines.is_empty() { "\nRun youngblood serve to start the app." } else {
+        "\nCopy the database before you start the app. The new migrations cannot be undone.\nThen run youngblood serve. It runs the migrations first."
+    })
+    0
+}
+
+/// Downloads the library that `package` names, in a folder of its own.
+priv fn fetch_library(package: str, lock: str, apps: Vec<NewFile>, is_new_blood: bool) -> Fetched
+    needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    try {
+        let folder = std.r#test.TempDir.with_prefix("youngblood-update")?
+        defer folder.close() ?? ()
+        let path = folder.path()
+        std.sys.Fs.write("$path/package.blood", std.bytes.of_str(package))?
+        std.sys.Fs.write("$path/package.lock", std.bytes.of_str(lock))?
+        // Blood's own packages come from the tag of its version, so another version changes them too.
+        // The update takes one name at most, and an app with a server's database has two packages of Youngblood.
+        let database = Database.of_app(package)
+        let args: Vec<str> = if is_new_blood || database != .Sqlite { ["pkg", "update"] } else { ["pkg", "update", "youngblood"] }
+        if !run_quietly("Checking for a newer library", "blood", args, path)? {
+            fail problem("cannot download the library. See the reason above. Nothing changed.")
+        }
+        let new_apps: Vec<NewFile> = []
+        let has_compose = false
+        if !apps.is_empty() {
+            for file in apps {
+                std.sys.Fs.make_dir_all(std.path.parent("$path/${file.path}") ?? path)?
+                std.sys.Fs.write("$path/${file.path}", std.bytes.of_str(file.text))?
+            }
+            if !run_quietly("Checking the packages of the native apps", "blood", ["pkg", "update"], "$path/$APPS")? {
+                fail problem("cannot download the library for $APPS. See the reason above. Nothing changed.")
+            }
+            if output_of("blood", ["pkg", "info", "youngblood.android", "--json"], "$path/$APPS") is .Some(info) {
+                let folder = std.json.Cursor.new(std.bytes.of_str(info)).field("cache_path")?.as_str()?
+                has_compose = std.sys.Fs.exists("$folder/compose")?
+            }
+            for file in apps { new_apps.push(NewFile { path: file.path.clone(), text: std.sys.Fs.read_text("$path/${file.path}")? }) }
+        }
+        let info = output_of("blood", ["pkg", "info", database.package(), "--json"], path) ?? ""
+        let library = std.json.Cursor.new(std.bytes.of_str(info)).field("cache_path")?.as_str()?
+        let has_native_screens = false
+        if output_of("blood", ["pkg", "info", "native_screens", "--json"], "$path/$APPS") is .Some(found) {
+            let screens = std.json.Cursor.new(std.bytes.of_str(found)).field("cache_path")?.as_str()?
+            has_native_screens = (std.sys.Fs.read_text("$screens/ios/Screens.swift") ?? "").contains("NativeViews")
+        }
+        Fetched { lock: std.sys.Fs.read_text("$path/package.lock")?, apps: new_apps, migrations: std.sys.Fs.read_text("$library/migration.blood")?, has_native_screens, has_compose }
+    } catch {
+        Problem { message } => fail problem(message),
+        std.sys.IoError { path, .. } => fail problem("cannot read or write $path. Nothing changed."),
+        std.json.Bad { .. } | std.Malformed { .. } => fail problem("cannot read the files that Blood downloaded. Nothing changed."),
+    }
+}

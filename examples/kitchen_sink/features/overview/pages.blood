@@ -1,0 +1,46 @@
+namespace kitchen_sink.overview
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "show", method: .Get, path: "/overview" },
+        youngblood.web.Page { action: "add_readings", method: .Post, path: "/overview/readings" },
+        youngblood.web.Page { action: "email", method: .Post, path: "/overview/email" },
+    ]
+}
+
+pub fn show(action: str, _req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "show" => overview_page(get_overview(viewer)?),
+        "add_readings" => {
+            queue_readings(viewer)?
+            .Redirect { path: "/overview" }
+        }
+        "email" => {
+            email_upcoming(viewer)?
+            .Redirect { path: "/overview" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn overview_page(o: Overview) -> youngblood.web.Answer {
+    let categories = html.Html.concat([html"""
+        <li>${c.name}<span class="muted">${c.items}</span></li>
+        """ for c in o.categories])
+    let upcoming = html.Html.concat([html"""
+        <li><a href="/items/${u.id}/edit">${u.title}</a><span class="muted">${youngblood.web.format_when(u.starts_at)}</span></li>
+        """ for u in o.upcoming])
+    .Page { status: 200, title: "Overview", content: html"""
+        <h1>Overview</h1>
+        <p class="lead">Items: ${o.totals.items}. Featured: ${o.totals.featured}. Quantity: ${o.totals.quantity}. Readings: ${o.totals.readings}.</p>
+        <form method="post" action="/overview/readings"><button class="quiet">Add today's readings of featured items</button></form>
+        <h2>Categories</h2>
+        <ul class="rows">$categories</ul>
+        <h2>Coming up</h2>
+        <ul class="rows">$upcoming</ul>
+        <form method="post" action="/overview/email"><button class="quiet">Email me this</button></form>
+        """ }
+}

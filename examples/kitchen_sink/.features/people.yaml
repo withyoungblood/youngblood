@@ -1,0 +1,20 @@
+feature_name: people
+purpose: "Keeping each person's own people, through pages, the JSON API, MCP tools and the admin."
+
+entry_points:
+  - features/people/resource.blood
+  - features/people/pages.blood
+  - features/people/api.blood
+  - features/people/tools.blood
+  - features/people/people.blood
+  - apps/shared/people.blood
+
+apps:
+  - kitchen_sink
+
+user_flow:
+  primary: "Signed-in person → /people → add, open, edit or delete → model function checks the input and the owner → list"
+  error: "Bad input → the form again with a message, or 422; someone else's person → 404, as if it didn't exist, or 403 when ANYONE_CAN_READ"
+
+related_features:
+  - kitchen_sink (registers the resource and its migration in app.blood)

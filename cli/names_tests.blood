@@ -1,0 +1,39 @@
+namespace youngblood_cli
+
+priv fn refusal_of_name(name: str, plural: str) -> str {
+    try {
+        let _ = Names.of(name, plural)?
+        ""
+    } catch { Problem { message } => message }
+}
+
+test "each form of a name" {
+    let n = Names.of("reading_list", "")?
+    assert n == Names { one: "reading_list", many: "reading_lists", kind: "ReadingList" }
+    assert label_of(n.many) == "Reading lists"
+    for c in [("fox", "foxes"), ("city", "cities"), ("key", "keys"), ("glass", "glasses"), ("branch", "branches"), ("book", "books")] {
+        assert Names.of(c.0, "")?.many == c.1
+    }
+    assert Names.of("person", "people")?.many == "people"
+    assert with_article("invoice") == "an invoice" && with_article("loan") == "a loan"
+}
+
+test "names that wouldn't work are refused, with one that would" {
+    assert refusal_of_name("ReadingList", "").contains("reading_list")
+    assert refusal_of_name("books", "").contains("such as book.")
+    for name in ["", "2nd", "a__b", "_a", "a_", "x; DROP TABLE users", "match", "user", "option", "string", "page", "input", "sql"] {
+        assert !refusal_of_name(name, "").is_empty()
+    }
+    assert !refusal_of_name("staff", "admin").is_empty() // an address of the framework
+    assert !refusal_of_name("sheep", "sheep").is_empty()
+    assert refusal_of_name("tally", "values").contains("SQL uses the table name") && !refusal_of_name("sqlite_thing", "").is_empty()
+    assert refusal_of_name("order", "").is_empty() // its table is called orders
+}
+
+test "an app can't be called after a package" {
+    check_app_name("bookshelf")?
+    for name in ["http", "youngblood", "std", "ui", "native_screens", "../up", "Shop"] {
+        let refused = try { check_app_name(name)?; false } catch { Problem { .. } => true }
+        assert refused
+    }
+}

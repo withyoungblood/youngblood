@@ -1,0 +1,339 @@
+/// Decides whether a statement in SQL may run, before the database sees it.
+///
+/// It reads tokens rather than grammar, so when it can't tell a harmless statement from a harmful one it refuses.
+namespace youngblood.console
+
+/// A table with columns that are never shown.
+@derive(Eq, Show)
+pub struct Guarded { pub table: str, pub hidden: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub enum Effect { Reads, Writes }
+
+@derive(Copy, Eq)
+priv enum TokenKind { Word, Quoted, Text, Number, Blob, Mark }
+
+/// `text` is without quotes, and in lower case unless it is a `Text`. `is_value` is for a `Text` that SQLite
+/// can't take as a name, which it does with 'x' where only a name fits.
+priv struct SqlToken { kind: TokenKind, text: str, is_value: bool }
+
+pub fn check_sql(text: str, guarded: Vec<Guarded>) -> Effect fails { Problem } {
+    let tokens = tokenize(text)?
+    let effect = check_statement(mut tokens)?
+    mark_values(mut tokens)
+    check_names(tokens, guarded, effect)?
+    for g in guarded {
+        if uses_name(tokens, g.table) { check_guarded(tokens, g)? }
+    }
+    effect
+}
+
+/// The same for Postgres and MySQL. They read more kinds of quotes and comments than `tokenize` does, and have more ways to a
+/// whole record, such as `SELECT u FROM users u`. So this refuses what those could hide in, and every table with hidden columns.
+pub fn check_server_sql(text: str, guarded: Vec<Guarded>) -> Effect fails { Problem } {
+    for mark in ["--", "/*", "#", "\\", "$$", "[", "]"] {
+        if text.contains(mark) { fail problem("$mark cannot be in a statement here, not even in quotes. Databases read it in different ways.") }
+    }
+    let effect = check_sql(text, guarded)?
+    let tokens = tokenize(text)?
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind != .Word && t.kind != .Quoted { continue }
+        let name = std.text.ascii_lower_str(t.text)
+        for g in guarded {
+            if is_same(name, g.table) { fail problem("${g.table} has hidden columns, so SQL cannot use it. Try ${g.table} without SQL.") }
+        }
+        let is_system = name.starts_with("pg_") || is_one_of(name, ["information_schema", "performance_schema", "mysql", "sys"])
+        // These take a query or a table's name as text, or reach outside the database.
+        let reaches_out = name.contains("_to_xml") || name.starts_with("dblink") || name.starts_with("lo_") || is_one_of(name, ["load_file", "set_config", "current_setting"])
+        if is_system || reaches_out { fail problem("$name cannot be used here.") }
+        if name == "u" && is_mark(tokens, i + 1, "&") { fail problem("U& cannot be used here.") }
+        // In Postgres, WITH can hold a statement that changes records, and SELECT ... INTO makes a table.
+        if effect == .Reads && is_one_of(name, ["insert", "update", "delete", "merge", "into"]) && t.kind == .Word {
+            fail problem("a statement that starts with SELECT or WITH can only read here. Leave out $name.")
+        }
+    }
+    effect
+}
+
+/// Whether nothing can follow `text`, because it ends in a `;` that isn't in quotes or a comment.
+priv fn ends_statement(text: str) -> bool {
+    let tokens = tokenize(text) catch { Problem { .. } => return false }
+    tokens.len() > 0 && is_mark(tokens, tokens.len() - 1, ";")
+}
+
+/// Whether a statement that changes records also answers with them. The word can also be in a text, where it means nothing.
+priv fn gives_rows(text: str) -> bool {
+    let tokens = tokenize(text) catch { Problem { .. } => return false }
+    for i in 0..tokens.len() { if is_word(tokens, i, "returning") { return true } }
+    false
+}
+
+/// Checks that there is one statement, of a kind that may run.
+priv fn check_statement(mut tokens: Vec<SqlToken>) -> Effect fails { Problem } {
+    if tokens.len() > 0 && is_mark(tokens, tokens.len() - 1, ";") { tokens.truncate(tokens.len() - 1) }
+    if tokens.is_empty() { fail problem("type a statement, such as SELECT count(*) FROM users") }
+    for t in tokens {
+        if t.kind == .Mark && t.text == ";" { fail problem("run one statement at a time. Use ; only at the end.") }
+    }
+    let at: u64 = 0
+    if is_word(tokens, 0, "explain") {
+        at = if is_word(tokens, 1, "query") && is_word(tokens, 2, "plan") { 3 } else { 1 }
+        if at >= tokens.len() { fail problem("EXPLAIN needs a statement after it, such as EXPLAIN SELECT name FROM users") }
+    }
+    if is_word(tokens, at, "with") { at = after_with(tokens, at)? }
+    if is_any_word(tokens, at, ["select", "values"]) { return .Reads }
+    if is_any_word(tokens, at, ["insert", "update", "delete", "replace"]) {
+        for i in at..tokens.len() {
+            if is_word(tokens, i, "or") && is_word(tokens, i + 1, "rollback") {
+                fail problem("OR ROLLBACK cannot run here, because it stops a sandbox. Leave it out. A statement that fails changes nothing.")
+            }
+        }
+        if uses_name(tokens, "admin_users") { fail problem("admins cannot be changed here. Use youngblood create-admin, or the admin at /admin.") }
+        return .Writes
+    }
+    fail problem(refusal(tokens, at))
+}
+
+/// Where the statement after `WITH name AS (...), name AS (...)` starts.
+priv fn after_with(tokens: Vec<SqlToken>, from: u64) -> u64 fails { Problem } {
+    let depth: u64 = 0
+    for i in from..tokens.len() {
+        if is_mark(tokens, i, "(") { depth += 1 }
+        if is_mark(tokens, i, ")") {
+            if depth == 0 { break }
+            depth -= 1
+            if depth == 0 && i + 1 < tokens.len() && !is_mark(tokens, i + 1, ",") && !is_word(tokens, i + 1, "as") { return i + 1 }
+        }
+    }
+    fail problem("WITH needs a statement after it, such as WITH recent AS (SELECT id FROM users) SELECT count(*) FROM recent")
+}
+
+priv fn refusal(tokens: Vec<SqlToken>, at: u64) -> str {
+    if is_any_word(tokens, at, ["begin", "commit", "end", "rollback", "savepoint", "release"]) {
+        return "the console controls transactions. To undo all changes when you exit, start it with --sandbox."
+    }
+    if is_any_word(tokens, at, ["create", "alter", "drop"]) {
+        return "change tables in a migration. Run youngblood generate migration NAME."
+    }
+    if is_word(tokens, at, "pragma") { return "PRAGMA cannot run here. Type tables to see all tables, or books.columns for the columns of books." }
+    "only SELECT, WITH, VALUES, INSERT, UPDATE, DELETE and REPLACE can run here."
+}
+
+/// Checks each name by itself, whichever tables the statement uses.
+priv fn check_names(tokens: Vec<SqlToken>, guarded: Vec<Guarded>, effect: Effect) fails { Problem } {
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if !is_name(t) { continue }
+        let name = std.text.ascii_lower_str(t.text)
+        if name.starts_with("pragma_") { fail problem("$name cannot run here. Type books.columns for the columns of books.") }
+        if name.starts_with("sqlite_") {
+            if effect == .Writes { fail problem("a statement that changes records cannot use $name. It belongs to SQLite.") }
+            if !is_one_of(name, ["sqlite_master", "sqlite_schema", "sqlite_sequence"]) {
+                fail problem("$name cannot be read here. For the tables and indexes, use sqlite_master.")
+            }
+        }
+        if is_mark(tokens, i + 1, "(") && is_one_of(name, ["load_extension", "readfile", "writefile", "edit"]) {
+            fail problem("$name cannot run here, because it reaches outside the database.")
+        }
+        if !sounds_secret(name) || is_table(tokens, i) || is_guarded(name, guarded) { continue }
+        if t.kind == .Text {
+            fail problem("'${t.text}' can be the name of a column that is never shown. Use this text only after an operator such as = or LIKE, in IN (...) or in VALUES (...).")
+        }
+        fail problem("$name looks like a secret. Secrets are never shown or changed here. Leave it out.")
+    }
+}
+
+/// Checks a statement that names `g.table`, so that nothing in it reaches a hidden column.
+priv fn check_guarded(tokens: Vec<SqlToken>, g: Guarded) fails { Problem } {
+    for column in g.hidden {
+        if uses_name(tokens, column) { fail problem("${g.table}.$column is never shown or changed here. Leave it out.") }
+    }
+    for i in 0..tokens.len() {
+        if is_mark(tokens, i, "*") && !is_count(tokens, i) {
+            fail problem("${g.table} has hidden columns. Name the columns that you want, instead of *.")
+        }
+        // `x IN name` compares with every column of that table.
+        if is_word(tokens, i, "in") && !is_mark(tokens, i + 1, "(") {
+            fail problem("${g.table} has hidden columns. Use IN (SELECT column FROM name) instead of IN name.")
+        }
+        if is_word(tokens, i, "natural") {
+            fail problem("${g.table} has hidden columns. Use JOIN ... ON instead of NATURAL JOIN.")
+        }
+        if is_word(tokens, i, "match") {
+            fail problem("${g.table} has hidden columns, and MATCH searches them. Use LIKE on one column.")
+        }
+        if is_word(tokens, i, "into") && !lists_columns(tokens, i + 1, g.table) {
+            fail problem("${g.table} has hidden columns. Name the columns that you want to fill: INSERT INTO ${g.table} (column) VALUES (...)")
+        }
+    }
+}
+
+/// Whether an INSERT whose table is at `at` names its columns, or goes to another table than `table`.
+priv fn lists_columns(tokens: Vec<SqlToken>, at: u64, table: str) -> bool {
+    let next = if is_mark(tokens, at + 1, ".") { at + 2 } else { at }
+    if next >= tokens.len() || !is_same(tokens[next].text, table) { return true }
+    next += 1
+    if is_word(tokens, next, "as") { next += 2 }
+    if is_word(tokens, next, "default") { return true }
+    is_mark(tokens, next, "(") && !is_any_word(tokens, next + 1, ["select", "values", "with"])
+}
+
+priv fn is_count(tokens: Vec<SqlToken>, star: u64) -> bool {
+    is_word(tokens, back(star, 2), "count") && is_mark(tokens, back(star, 1), "(") && is_mark(tokens, star + 1, ")")
+}
+
+/// Whether the name at `i` can only be a table. `a IS DISTINCT FROM b` has a column after FROM.
+priv fn is_table(tokens: Vec<SqlToken>, i: u64) -> bool {
+    if is_mark(tokens, i + 1, ".") { return true }
+    if is_word(tokens, back(i, 1), "from") { return !is_word(tokens, back(i, 2), "distinct") }
+    is_any_word(tokens, back(i, 1), ["join", "into", "update"])
+}
+
+priv fn is_guarded(name: str, guarded: Vec<Guarded>) -> bool {
+    for g in guarded {
+        if is_same(name, g.table) { return true }
+    }
+    false
+}
+
+/// The same words as `looks_secret` in `lib/admin/columns.blood`.
+priv fn sounds_secret(name: str) -> bool {
+    for word in ["password", "secret", "token", "hash"] {
+        if name.contains(word) { return true }
+    }
+    false
+}
+
+/// Finds the texts that can't be names: those after an operator, and those directly in `IN (...)` or `VALUES (...), (...)`.
+priv fn mark_values(mut tokens: Vec<SqlToken>) {
+    let open: Vec<List> = []
+    let closed = List.Other
+    for i in 0..tokens.len() {
+        if is_mark(tokens, i, "(") {
+            let is_query = is_any_word(tokens, i + 1, ["select", "values", "with"])
+            let is_next_row = closed == .Rows && is_mark(tokens, back(i, 1), ",") && is_mark(tokens, back(i, 2), ")")
+            open.push(
+                if is_query { .Other }
+                else if is_next_row || is_word(tokens, back(i, 1), "values") { .Rows }
+                else if is_word(tokens, back(i, 1), "in") { .Choices }
+                else { .Other })
+        }
+        if is_mark(tokens, i, ")") { closed = open.pop() ?? List.Other }
+        if tokens[i].kind != .Text || is_mark(tokens, i + 1, ".") { continue }
+        let is_item = is_mark(tokens, back(i, 1), "(") || is_mark(tokens, back(i, 1), ",")
+        let is_in_list = open.len() > 0 && open[open.len() - 1] != .Other
+        tokens[i].is_value = follows_operator(tokens, i) || (is_item && is_in_list)
+    }
+}
+
+/// What a pair of parentheses holds.
+@derive(Copy, Eq)
+priv enum List { Rows, Choices, Other }
+
+priv fn follows_operator(tokens: Vec<SqlToken>, i: u64) -> bool {
+    for mark in ["=", "<", ">", "|"] {
+        if is_mark(tokens, back(i, 1), mark) { return true }
+    }
+    is_any_word(tokens, back(i, 1), ["like", "glob", "match", "is", "not", "and", "or", "between", "when", "then", "else"])
+}
+
+priv fn uses_name(tokens: Vec<SqlToken>, name: str) -> bool {
+    for t in tokens {
+        if is_name(t) && is_same(t.text, name) { return true }
+    }
+    false
+}
+
+priv fn is_name(t: SqlToken) -> bool {
+    t.kind == .Word || t.kind == .Quoted || (t.kind == .Text && !t.is_value)
+}
+
+/// SQLite ignores the case of ASCII letters only.
+priv fn is_same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// The place `count` before `i`, or one that no token has.
+priv fn back(i: u64, count: u64) -> u64 { if i >= count { i - count } else { std.u64.MAX - 2 } }
+
+priv fn is_word(tokens: Vec<SqlToken>, i: u64, word: str) -> bool {
+    i < tokens.len() && tokens[i].kind == .Word && tokens[i].text == word
+}
+
+priv fn is_any_word(tokens: Vec<SqlToken>, i: u64, words: Vec<str>) -> bool {
+    i < tokens.len() && tokens[i].kind == .Word && is_one_of(tokens[i].text, words)
+}
+
+priv fn is_one_of(name: str, words: Vec<str>) -> bool { words.contains(name) }
+
+priv fn is_mark(tokens: Vec<SqlToken>, i: u64, mark: str) -> bool {
+    i < tokens.len() && tokens[i].kind == .Mark && tokens[i].text == mark
+}
+
+/// Splits like Blood's SQLite does, without spaces and comments. A number is only its digits, so that what is
+/// written against it is still seen as a name.
+priv fn tokenize(text: str) -> Vec<SqlToken> fails { Problem } {
+    let tokens: Vec<SqlToken> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        let next = if at + 1 < text.len() { text.byte(at + 1) } else { 0 }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { at += 1; continue }
+        if c == '-' && next == '-' {
+            at = std.text.find_byte_in(text, at, text.len(), '\n')
+            continue
+        }
+        if c == '/' && next == '*' {
+            let .Some(end) = std.text.find_sub_in(text, at + 2, text.len(), "*/") else { fail problem("a comment that starts with /* must end with */") }
+            at = end + 2
+            continue
+        }
+        let end = at + 1
+        if (c == 'x' || c == 'X') && next == '\'' {
+            end = std.text.find_byte_in(text, at + 2, text.len(), '\'') + 1
+            if end > text.len() { fail unclosed("'") }
+            tokens.push(SqlToken { kind: .Blob, text: "", is_value: true })
+        } else if c == '\'' || c == '"' || c == '`' || c == '[' {
+            end = quoted_end(text, at)?
+            tokens.push(quoted_part(text, at, end))
+        } else if starts_word(c) {
+            while end < text.len() && (starts_word(text.byte(end)) || is_digit(text.byte(end)) || text.byte(end) == '$') { end += 1 }
+            tokens.push(SqlToken { kind: .Word, text: std.text.ascii_lower_str("${text[at..end]}"), is_value: false })
+        } else if is_digit(c) {
+            while end < text.len() && is_digit(text.byte(end)) { end += 1 }
+            tokens.push(SqlToken { kind: .Number, text: "", is_value: false })
+        } else {
+            tokens.push(SqlToken { kind: .Mark, text: "${text[at..end]}", is_value: false })
+        }
+        at = end
+    }
+    tokens
+}
+
+priv fn starts_word(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' || c > 127 }
+
+priv fn is_digit(c: u8) -> bool { std.text.is_ascii_digit(c) }
+
+/// Where the quoted text that starts at `at` ends, after its closing quote. Two quotes in a row stand for one, except in [..].
+priv fn quoted_end(text: str, at: u64) -> u64 fails { Problem } {
+    let open = text.byte(at)
+    let close: u8 = if open == '[' { ']' } else { open }
+    let i = at + 1
+    while i < text.len() {
+        i = std.text.find_byte_in(text, i, text.len(), close) + 1
+        if i > text.len() { break }
+        if open == '[' || i == text.len() || text.byte(i) != close { return i }
+        i += 1
+    }
+    fail unclosed(text[at..at + 1])
+}
+
+priv fn quoted_part(text: str, at: u64, end: u64) -> SqlToken {
+    let inside = "${text[at + 1..end - 1]}"
+    let quote = "${text[at..at + 1]}"
+    if quote == "[" { return SqlToken { kind: .Quoted, text: std.text.ascii_lower_str(inside), is_value: false } }
+    inside = inside.replace("$quote$quote", quote)
+    if quote == "'" { return SqlToken { kind: .Text, text: inside, is_value: false } }
+    SqlToken { kind: .Quoted, text: std.text.ascii_lower_str(inside), is_value: false }
+}
+
+priv fn unclosed(quote: str) -> Problem { problem("a $quote is never closed.") }

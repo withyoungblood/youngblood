@@ -1,0 +1,16 @@
+/// The iPhone app. Xcode builds it from Bookshelf.xcodeproj, which links the library that this package makes.
+Package {
+    name: "bookshelf.ios"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bookshelf.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep {
+            name: "youngblood.ios"
+            source: .Git { url: "https://github.com/youngbloodkit/youngblood.git", branch: "main", path: "clients/ios" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi { symbols: ["youngblood_open", "youngblood_close", "youngblood_event", "youngblood_over", "youngblood_carry_out", "youngblood_listen"] }
+}

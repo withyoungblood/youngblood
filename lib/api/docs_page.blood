@@ -1,0 +1,235 @@
+/// The API reference that people read, and send requests from, in the app. It is built from the same endpoints
+/// as `openapi`. `docs_script.blood` brings its forms to life, and the rest works without scripts.
+namespace youngblood.api
+
+/// `address` is where the app is reached, such as `http://localhost:12080`.
+pub fn docs_page(plan: youngblood.Plan, viewer: youngblood.User, address: str) -> html.Html {
+    let parts = plan.parts.clone()
+    let problem_schema = Schema.describe<Problem>(mut parts)
+    let groups: Vec<str> = []
+    for e in plan.endpoints { if !groups.contains(e.group) { groups.push(e.group.clone()) } }
+    let sections = html.Html.concat([group_section(g, plan, address, parts) for g in groups])
+    let schemas = html.Html.concat([schema_section(c) for c in parts.all])
+    let access = if plan.info.has_accounts {
+        html"""
+            <p>To sign in from an app or a script, <a href="#account_sign_in">create a session</a> or <a href="#account_sign_up">an account</a>, or use an access token from <a href="/connect">Connect</a>, and send the token with every request, as <code>Authorization: Bearer TOKEN</code>. The web app's session cookie works too. With the cookie, requests that change something also need an <code>Origin</code> header with the app's own address, which browsers send by themselves.</p>
+            <form class="boxed" id="token-form" data-check="$ROOT/me" hidden>
+            <p id="sender" role="status">Requests from this page are sent as ${viewer.name}, using your session, and act on real data.</p>
+            <div class="inline pair"><label>Use a token instead<input type="password" name="token" autocomplete="off" spellcheck="false" required></label><button class="quiet">Use token</button></div>
+            <button type="button" class="quiet" id="forget-token" hidden>Go back to your session</button>
+            </form>
+            """
+    } else {
+        html"""
+            <p>The app has no user accounts, so requests need no token. Requests from this page act on real data.</p>
+            """
+    }
+    youngblood.web.page(plan, "API", .Some(viewer.clone()), html"""
+        <h1>API</h1>
+        <p class="lead">Read and change what you keep in ${plan.info.name} as JSON.</p>
+        <p>Every path starts with <code>$ROOT</code>. Errors are answered as ${type_html(problem_schema)}, sent as <code>${http.PROBLEM_MEDIA_TYPE}</code>. Request bodies can be up to 1 MiB unless the endpoint says otherwise, and a larger one is refused with a plain 413. To generate a client or import this into another tool, use the <a href="$DOCUMENT_PATH">OpenAPI document</a>.</p>
+        $access
+        <div class="tools" id="tools" hidden><label>Filter endpoints<input type="search" id="filter" placeholder="Such as delete"></label><button type="button" class="quiet" id="toggle-all">Open all</button></div>
+        <p id="no-matches" class="muted" role="status" hidden>No endpoint matches that.</p>
+        $sections
+        <h2>Schemas</h2>
+        $schemas
+        <script src="$DOCS_SCRIPT_PATH" defer></script>
+        """)
+}
+
+priv fn group_section(group: str, plan: youngblood.Plan, address: str, parts: Components) -> html.Html {
+    let rows = html.Html.concat([endpoint_html(e, address, parts, plan.info.has_accounts) for e in plan.endpoints if e.group == group])
+    html"""
+        <section class="resource"><h2>$group</h2>
+        $rows</section>
+        """
+}
+
+priv fn endpoint_html(e: youngblood.PlannedEndpoint, address: str, parts: Components, has_accounts: bool) -> html.Html {
+    let about = e.endpoint
+    let detail = if about.detail.is_empty() {
+        html""
+    } else {
+        html"""
+            <p>${about.detail}</p>
+            """
+    }
+    let body = match about.body {
+        .Some(schema) => html"""
+            <dt>Body</dt><dd>${type_html(schema)}</dd>
+            """,
+        .None if about.content == .TakesFile => html"""
+            <dt>Body</dt><dd>the file</dd>
+            """,
+        .None => html"",
+    }
+    let answer = match about.answer {
+        .Some(schema) => html"""
+            ${about.status} with ${type_html(schema)}
+            """,
+        .None if about.content == .SendsFile => html"""
+            ${about.status} with the file
+            """,
+        .None if about.is_stream => html"""
+            ${about.status} with <code>text/event-stream</code>
+            """,
+        .None => html"""
+            ${about.status}, with no content
+            """,
+    }
+    let refusals = std.text.join(["$status ${http.reason(status)}" for status in all_refusals(about, has_accounts)], ", ")
+    let example = match about.answer {
+        .Some(schema) => sample("Example answer", "", pretty(parts.example(schema, ""))),
+        .None => html"",
+    }
+    // The form shows an answer once it is complete, which a stream never is.
+    let form = if about.is_stream { html"" } else { request_form(e, parts) }
+    html"""
+        <details class="endpoint" id="${operation_id(e)}">
+        <summary><b class="method">${std.Name.name(about.method)}</b> <code>${about.path}</code> <span class="muted">${about.summary}</span></summary>
+        <div>$detail<dl>$body<dt>Answers</dt><dd>$answer</dd><dt>Errors</dt><dd>$refusals</dd></dl>
+        ${sample("Example request", "curl", curl(e, address, parts))}
+        $example
+        $form</div>
+        </details>
+        """
+}
+
+/// Text to copy. The script adds the button that copies it, and rewrites the one named `curl` as the form changes.
+priv fn sample(title: str, name: str, content: str) -> html.Html {
+    html"""
+        <figure class="sample"><figcaption>$title</figcaption><pre data-name="$name" tabindex="0">$content</pre></figure>
+        """
+}
+
+/// The form that sends a request. It's hidden until the script, which it needs, shows it.
+priv fn request_form(e: youngblood.PlannedEndpoint, parts: Components) -> html.Html {
+    let about = e.endpoint
+    let ids = html.Html.concat([html"""
+        <label>$name<input type="number" name="$name" data-in="path" min="1" step="1" required></label>
+        """ for name in path_params(about.path)])
+    let body = match about.body {
+        .Some(schema) => {
+            let example = pretty(parts.example(schema, ""))
+            // An update starts empty, because sending the example would replace what is stored with it.
+            let is_update = about.method == http.Method.Patch
+            html"""
+                <label>Body<textarea class="code" name="body" rows="${example.split("\n").len()}" placeholder="${if is_update { example } else { "" }}" spellcheck="false" autocomplete="off" required>${if is_update { "" } else { example }}</textarea></label>
+                """
+        }
+        .None if about.content == .TakesFile => html"""
+            <label>name<input name="name" data-in="query" placeholder="FILE_NAME" required></label>
+            <label>File<input type="file" name="file" required></label>
+            """,
+        .None => html"",
+    }
+    let warning = match about.method {
+        .Get => html"",
+        .Delete => html"""
+            <label class="sure"><input type="checkbox" required><span>${if e.resource == ACCOUNT { "Really sign out. Without a token, this ends your session in the web app." } else { "Really delete it. This acts on your real data." }}</span></label>
+            """,
+        .Patch => html"""
+            <p class="notice">This changes your real data. Send only the fields that should change.</p>
+            """,
+        _ if e.resource == ACCOUNT => html"",
+        _ => html"""
+            <p class="notice">This adds to your real data.</p>
+            """,
+    }
+    html"""
+        <button type="button" class="quiet try" hidden>Try it</button>
+        <form class="stack request" data-method="${std.text.upper(std.Name.name(about.method))}" data-path="$ROOT${about.path}" data-public="${e.is_public}" hidden>
+        $ids$body$warning
+        <div class="buttons"><button>Send request</button><button type="button" class="quiet cancel">Cancel</button></div>
+        <div class="result" role="status"></div>
+        </form>
+        """
+}
+
+/// The request as a command to paste in a terminal, which reads the token from a variable so that a copied
+/// command doesn't hold it, and has names such as ID where a real id would name a real record. `curlFor` in the
+/// script writes the same command from the form's values.
+priv fn curl(e: youngblood.PlannedEndpoint, address: str, parts: Components) -> str {
+    let about = e.endpoint
+    let url = "$address$ROOT${about.path}"
+    for name in path_params(about.path) { url = std.text.replace(url, "{$name}", std.text.upper(name)) }
+    if about.content == .TakesFile { url.push("?name=FILE_NAME") }
+    let command = match about.method { .Get if about.is_stream => "curl -N", .Get => "curl", _ => "curl -X ${std.text.upper(std.Name.name(about.method))}" }
+    let lines: Vec<str> = ["$command ${quoted(url)}"]
+    if !e.is_public { lines.push("-H \"Authorization: Bearer $$TOKEN\"") }
+    if about.content == .TakesFile {
+        lines.push("-H 'Content-Type: $FILE_MEDIA_TYPE'")
+        lines.push("--data-binary @FILE")
+    }
+    if about.body is .Some(schema) {
+        lines.push("-H 'Content-Type: application/json'")
+        lines.push("--data-raw ${quoted(pretty(parts.example(schema, "")))}")
+    }
+    std.text.join(lines, " \\\n  ")
+}
+
+/// `value` as one word for a shell.
+priv fn quoted(value: str) -> str { "'${std.text.replace(value, "'", "'\\''")}'" }
+
+priv fn pretty(value: std.json.Value) -> str {
+    let json = value.encode()
+    try { std.json.format_pretty(json)? } catch { std.json.Bad { .. } => json }
+}
+
+priv fn schema_section(c: Component) -> html.Html {
+    let about = if c.about.is_empty() {
+        html""
+    } else {
+        html"""
+            <p class="muted">${c.about}</p>
+            """
+    }
+    let content = if c.choices.is_empty() {
+        let rows = html.Html.concat([html"""
+            <tr><td><code>${p.name}</code></td><td>${type_html(p.schema)}</td><td>${property_note(p)}</td></tr>
+            """ for p in c.properties])
+        html"""
+            <div class="scroll"><table><thead><tr><th>Field</th><th>Type</th><th>Notes</th></tr></thead><tbody>$rows</tbody></table></div>
+            """
+    } else {
+        html"""
+            <p>One of <code>${std.text.join(c.choices, ", ")}</code>.</p>
+            """
+    }
+    html"""
+        <section class="schema" id="schema-${c.name}"><h3>${c.name}</h3>$about$content</section>
+        """
+}
+
+priv fn property_note(p: Property) -> str {
+    let notes: Vec<str> = []
+    if !p.required { notes.push("Optional.") }
+    if p.min_length > 0 { notes.push("Can't be blank.") }
+    if p.max_length > 0 { notes.push("Up to ${p.max_length} characters.") }
+    if !p.about.is_empty() { notes.push(p.about.clone()) }
+    std.text.join(notes, " ")
+}
+
+/// A schema in words, such as `list of Book`, with links to the named ones.
+priv fn type_html(schema: std.json.Value) -> html.Html {
+    if schema.get_view("$$ref") is .Some(target) {
+        let name = std.text.replace(target.as_str() ?? "", "#/components/schemas/", "")
+        return html"""
+            <a href="#schema-$name">$name</a>
+            """
+    }
+    if schema.get_view("items") is .Some(item) {
+        return html"""
+            list of ${type_html(item)}
+            """
+    }
+    // The only other compound schema is an optional value, which `Schema for Option<T>` builds.
+    if schema.get_view("anyOf") is .Some(options) && options.at_view(0) is .Some(some) {
+        return html"""
+            ${type_html(some)} or null
+            """
+    }
+    let name = match schema.get_view("type") { .Some(t) => t.as_str() ?? "", .None => "" }
+    html"$name"
+}

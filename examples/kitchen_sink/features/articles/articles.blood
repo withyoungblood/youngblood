@@ -1,0 +1,127 @@
+/// The model. Every function takes the user it acts for, so that only the person who added an article can change it.
+namespace kitchen_sink.articles
+
+pub const CREATE_ARTICLES: str = """
+CREATE TABLE articles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    picture_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX articles_by_owner ON articles(owner_id);
+CREATE INDEX articles_by_picture ON articles(picture_id)
+"""
+
+/// Whether everyone can read all articles, even without signing in. Only the person who added an article can change it,
+/// either way. The same goes for the files in articles. A file that is in none stays private
+/// to the person who uploaded it.
+pub const ANYONE_CAN_READ: bool = true
+
+pub const MAX_CHARS: u64 = 200
+pub const MAX_LONG_CHARS: u64 = 50_000
+
+@derive(sql.Row)
+pub struct Article {
+    pub id: i64,
+    pub updated_at: i64,
+    pub title: str,
+    pub body: str,
+    pub picture_id: Option<i64>,
+}
+
+/// What a person can fill in.
+pub struct ArticleInput { pub title: str, pub body: str, pub picture_id: Option<i64> = .None }
+
+pub fn list_articles(viewer: youngblood.User) -> Vec<Article> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, title, body, picture_id FROM articles WHERE ${readable_by(viewer)} ORDER BY title".query_as<Article>()?
+}
+
+pub fn get_article(viewer: youngblood.User, id: i64) -> Article
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, title, body, picture_id FROM articles WHERE id = $id AND ${readable_by(viewer)}".query_opt<Article>()?)?
+}
+
+pub fn create_article(viewer: youngblood.User, input: ArticleInput) -> Article
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let article = check(viewer, input)?
+    sql"""
+        INSERT INTO articles(owner_id, title, body, picture_id)
+        VALUES(${viewer.id}, ${article.title}, ${article.body}, ${article.picture_id})
+        RETURNING id, updated_at, title, body, picture_id
+        """.returning_one<Article>()?
+}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the article has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_article(viewer: youngblood.User, id: i64, seen: Option<i64>, input: ArticleInput) -> Article
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    require_owner(viewer, id)?
+    let article = check(viewer, input)?
+    // It grows with every change, even within a second.
+    let saved = sql"""
+        UPDATE articles SET title = ${article.title}, body = ${article.body}, picture_id = ${article.picture_id}, updated_at = max(updated_at + 1, unixepoch())
+        WHERE id = $id AND owner_id = ${viewer.id} AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, title, body, picture_id
+        """.query_opt<Article>()?
+    if saved.is_none() {
+        let _ = get_article(viewer, id)?
+        fail youngblood.outdated("This article was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_article(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    require_owner(viewer, id)?
+    let deleted = sql"DELETE FROM articles WHERE id = $id AND owner_id = ${viewer.id}".exec()?
+    if deleted == 0 { fail youngblood.missing("That article doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+priv fn check(viewer: youngblood.User, input: ArticleInput) -> ArticleInput
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let article = ArticleInput { title: input.title.trim(), body: input.body.trim(), picture_id: input.picture_id }
+    if article.title.is_empty() { fail youngblood.invalid("Enter a title.") }
+    if article.body.is_empty() { fail youngblood.invalid("Enter a body.") }
+    if std.text.char_count(article.title) > MAX_CHARS {
+        fail youngblood.invalid("Each field can have up to $MAX_CHARS characters.")
+    }
+    if std.text.char_count(article.body) > MAX_LONG_CHARS {
+        fail youngblood.invalid("A long text can have up to $MAX_LONG_CHARS characters.")
+    }
+    if article.picture_id is .Some(id) { youngblood.files.check(viewer, id)? }
+    article
+}
+
+priv fn readable_by(viewer: youngblood.User) -> sql.Query {
+    if ANYONE_CAN_READ { sql"1 = 1" } else { sql"owner_id = ${viewer.id}" }
+}
+
+/// Whether `viewer` added it, which lets them change it.
+pub fn is_owner(viewer: youngblood.User, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM articles WHERE id = $id AND owner_id = ${viewer.id}".scalar<i64>()? == 1
+}
+
+priv fn require_owner(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if is_owner(viewer, id)? { return }
+    let _ = get_article(viewer, id)?
+    fail youngblood.forbidden("Only the person who added this article can change it.")
+}
+
+/// The same answer for an article that doesn't exist and one that the person can't read.
+priv fn found(move maybe: Option<Article>) -> Article fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(article) => article,
+        .None => fail youngblood.missing("That article doesn't exist."),
+    }
+}

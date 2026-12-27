@@ -1,0 +1,132 @@
+/// The part of `youngblood doctor` about the app in the current folder: its packages, its version of Youngblood and its port.
+namespace youngblood_cli
+
+/// The same as in lib/settings.blood, which this command doesn't depend on.
+priv const DEFAULT_APP_PORT: u64 = 12_080
+priv const LAST_PORT: u64 = 65_535
+
+/// What happens when a program tries to listen on a port.
+@derive(Copy, Eq, Show)
+pub enum PortState { Free, Taken, Refused }
+
+/// What answers on a port that is taken.
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    /// A Youngblood app that gives the name of this one.
+    ThisApp,
+    /// It answers /up as Youngblood does, but doesn't give this app's name.
+    Similar,
+    Unknown,
+}
+
+priv fn check_app() -> Vec<Finding>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let package = std.sys.Fs.read_text("package.blood") ?? ""
+    let lock = std.sys.Fs.read_text("package.lock") ?? ""
+    // Whether the packages are downloaded isn't checked, because `blood pkg fetch --offline` can write in Blood's cache.
+    let found: Vec<Finding> = [if is_there("package.lock") { good("package.lock") } else { bad(true, "There is no package.lock.", "blood pkg lock") }]
+    let home = install_folder(std.sys.Process.self_path() ?? "") ?? ""
+    let installed = if home.is_empty() { "" } else { (std.sys.Fs.read_text("$home/$RECORD") ?? "").trim() }
+    found.push(library_finding(try library_in(package), try Library.parse(LIBRARY), lock, installed))
+    found.push(check_port(quoted_after(package, "name:") ?? ""))
+    found
+}
+
+/// Compares the library that the app uses with the one that this command has. `installed` is what install.sh wrote about the command.
+/// The app's address isn't shown, because it can have a password in it.
+pub fn library_finding(app: Result<Library, Problem>, tool: Result<Library, Problem>, lock: str, installed: str) -> Finding {
+    let .Ok(current) = app else { return bad(false, "The app does not get Youngblood from a Git tag or branch, so its version was not compared.", "") }
+    let .Ok(own) = tool else { return bad(false, "The version of the youngblood command is not known, so the app's was not compared.", "") }
+    if current.url != own.url { return bad(false, "The app gets Youngblood from a different address than the youngblood command, so the versions were not compared.", "") }
+    if current.pin == "tag" && own.pin == "tag" {
+        if current.name == own.name { return good("Youngblood ${current.name}, the same as the youngblood command") }
+        return bad(true, "The app uses Youngblood ${current.name}, but the youngblood command is ${own.name}.", "youngblood update")
+    }
+    let used = describe(current, lock)
+    if own.pin == "tag" { return bad(false, "The app uses Youngblood $used, and the youngblood command is ${own.name}. They cannot be compared.", "") }
+    if locked_commit(lock) is .Some(commit) && commit == installed { return good("Youngblood $used, the same as the youngblood command") }
+    let are_known = locked_commit(lock).is_some() && commit_in(installed).is_some()
+    // The update would take an app away from another branch, or from a commit that someone chose.
+    let can_update = are_known && current.pin == own.pin && current.name == own.name
+    let end = if are_known { "" } else { " They cannot be compared." }
+    bad(false, "The app uses Youngblood $used, and the youngblood command is from ${origin_of(installed)}.$end", if can_update { "youngblood update" } else { "" })
+}
+
+/// The commit of the library in package.lock.
+priv fn locked_commit(lock: str) -> Option<str> {
+    let at = lock.find("name: \"youngblood\"") ?? return .None
+    commit_in(quoted_after("${lock[at..lock.len()]}", "commit:") ?? return .None)
+}
+
+priv fn check_port(id: str) -> Finding
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let setting = "${std.text.upper(id)}_PORT"
+    let .Some(port) = port_from(std.sys.Env.var(setting)) else { return bad(true, "$setting must be a number from 1 to $LAST_PORT.", "unset $setting") }
+    let state = state_of(port)
+    if state == .Free { return port_finding(setting, port, state, .Unknown, "", 0) }
+    let app = std.sys.Fs.read_text(APP) ?? ""
+    let info = app.find("AppInfo {") ?? 0
+    let name = quoted_after("${app[info..app.len()]}", "name:") ?? label_of(id)
+    let answer = if state == .Taken { who_answers(port, name) } else { Answer.Unknown }
+    port_finding(setting, port, state, answer, name, if answer == .ThisApp { 0 } else { next_free_port(port) })
+}
+
+/// The port in the app's setting, or `.None` if the app refuses to start with it.
+pub fn port_from(setting: Option<str>) -> Option<u64> {
+    let port = std.num.parse_u64(setting ?? "$DEFAULT_APP_PORT") ?? 0
+    if port == 0 || port > LAST_PORT { .None } else { .Some(port) }
+}
+
+/// `next` is a port that is free, or 0 if none was found.
+pub fn port_finding(setting: str, port: u64, state: PortState, answer: Answer, name: str, next: u64) -> Finding {
+    let fix = if next == 0 { "" } else { "$setting=$next youngblood serve" }
+    match state {
+        .Free => good("Port $port is free"),
+        .Refused => bad(true, "The app cannot use port $port on this computer.", fix),
+        .Taken => match answer {
+            .ThisApp => good("$name is running on port $port"),
+            .Similar => bad(true, "Port $port is in use, possibly by a different Youngblood app.", fix),
+            .Unknown => bad(true, "Port $port is in use, but this app did not answer there.", fix),
+        },
+    }
+}
+
+/// Listens on the port for a moment, as the app would.
+priv fn state_of(port: u64) -> PortState needs { std.sys.Net } {
+    try {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() }, std.sys.ListenOptions {})?
+        std.sys.Net.close_quiet(move listener)
+        .Free
+    } catch { std.sys.IoError { kind, .. } => if kind is .Other { code } && code == std.os.EADDRINUSE { .Taken } else { .Refused } }
+}
+
+priv fn next_free_port(port: u64) -> u64 needs { std.sys.Net } {
+    // Ports under 1024 are often only for the system's own programs.
+    let first = if port < 1_024 || port + 100 > LAST_PORT { DEFAULT_APP_PORT } else { port + 1 }
+    for i in 0..100u64 { if state_of(first + i) == .Free { return first + i } }
+    0
+}
+
+priv fn who_answers(port: u64, name: str) -> Answer
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }) } {
+        answer_from(page_at(port, "/up"), page_at(port, "/"), name)
+    }
+}
+
+/// Every Youngblood app answers /up in the same way, so only the first page can say which one it is.
+pub fn answer_from(health: str, home: str, name: str) -> Answer {
+    if health != "OK\n" { return .Unknown }
+    // Without accounts, an app with a public address refuses other addresses, and says its name.
+    if home.contains(" · $name</title>") || home.starts_with("$name has no user accounts") { .ThisApp } else { .Similar }
+}
+
+priv fn page_at(port: u64, path: str) -> str needs { http.Client } {
+    let req = http.ClientRequest.get("http://127.0.0.1:$port$path")
+    req.timeout = http.ClientTimeout { connect_ms: 1_000, headers_ms: 1_000, total_ms: 2_000, idle_ms: 1_000 }
+    let answer = http.Client.execute(req) ?? return ""
+    std.bytes.to_str(answer.body) ?? ""
+}

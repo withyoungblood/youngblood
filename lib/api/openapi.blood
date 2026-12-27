@@ -1,0 +1,140 @@
+/// The OpenAPI document, built from the endpoints each time it is asked for.
+namespace youngblood.api
+
+pub fn openapi(plan: youngblood.Plan) -> str {
+    let parts = plan.parts.clone()
+    let problem_schema = Schema.describe<Problem>(mut parts)
+    let paths: Vec<(str, std.json.Value)> = []
+    for path in all_paths(plan) {
+        let methods = [
+            (std.text.lower(std.Name.name(e.endpoint.method)), operation_json(e, problem_schema, plan.info.has_accounts))
+            for e in plan.endpoints if e.endpoint.path == path
+        ]
+        paths.push((path.clone(), object(methods)))
+    }
+    object([
+        ("openapi", text("3.1.0")),
+        ("info", object([
+            ("title", text("${plan.info.name} API")),
+            ("version", text("1")),
+            ("description", text(if plan.info.has_accounts { "Almost every endpoint needs you to be signed in, and only shows what you have access to." } else { "The app has no user accounts, so every endpoint works without a token." })),
+        ])),
+        ("servers", list([object([("url", text(ROOT))])])),
+        ("security", list([object([("token", list([]))]), object([("cookie", list([]))])])),
+        ("paths", object(paths)),
+        ("components", object([
+            ("schemas", object([(c.name.clone(), component_json(c, parts)) for c in parts.all])),
+            ("securitySchemes", object([("token", object([
+                ("type", text("http")), ("scheme", text("bearer")),
+                ("description", text("An access token, or the token from signing in at /sessions.")),
+            ])), ("cookie", object([
+                ("type", text("apiKey")), ("in", text("cookie")), ("name", text(youngblood.web.cookie_name(plan.info.id))),
+                ("description", text("The cookie that the web app sets when you sign in. Requests that change something must also send an Origin header with the app's own address, which browsers do by themselves.")),
+            ]))])),
+        ])),
+    ]).encode()
+}
+
+/// What a file is sent as, because its real type is found by looking at it.
+priv const FILE_MEDIA_TYPE: str = "application/octet-stream"
+
+priv fn all_paths(plan: youngblood.Plan) -> Vec<str> {
+    let paths: Vec<str> = []
+    for e in plan.endpoints {
+        if !paths.contains(e.endpoint.path) { paths.push(e.endpoint.path.clone()) }
+    }
+    paths
+}
+
+priv fn operation_json(e: youngblood.PlannedEndpoint, problem_schema: std.json.Value, has_accounts: bool) -> std.json.Value {
+    let about = e.endpoint
+    let made: Vec<(str, std.json.Value)> = [
+        ("operationId", text(operation_id(e))),
+        ("tags", list([text(e.group)])),
+        ("summary", text(about.summary)),
+    ]
+    if e.is_public { made.push(("security", list([]))) }
+    if !about.detail.is_empty() { made.push(("description", text(about.detail))) }
+    let params = [object([
+        ("name", text(name)), ("in", text("path")), ("required", std.json.Value.Bool { value: true }),
+        ("schema", object([("type", text("integer")), ("format", text("int64"))])),
+    ]) for name in path_params(about.path)]
+    if about.content == .TakesFile {
+        params.push(object([
+            ("name", text("name")), ("in", text("query")), ("required", std.json.Value.Bool { value: true }),
+            ("schema", object([("type", text("string"))])),
+        ]))
+        // An empty schema stands for raw bytes in OpenAPI 3.1.
+        made.push(("requestBody", object([
+            ("required", std.json.Value.Bool { value: true }), ("content", content(FILE_MEDIA_TYPE, object([]))),
+        ])))
+    }
+    if !params.is_empty() { made.push(("parameters", list(move params))) }
+    if about.body is .Some(body) {
+        made.push(("requestBody", object([
+            ("required", std.json.Value.Bool { value: true }),
+            ("content", content("application/json", body)),
+        ])))
+    }
+    let answers: Vec<(str, std.json.Value)> = []
+    let success: Vec<(str, std.json.Value)> = [("description", text(http.reason(about.status)))]
+    if about.is_stream { success.push(("content", content("text/event-stream", object([("type", text("string"))])))) }
+    if about.answer is .Some(schema) { success.push(("content", content("application/json", schema))) }
+    if about.content == .SendsFile { success.push(("content", content("*/*", object([])))) }
+    answers.push(("${about.status}", object(success)))
+    for status in all_refusals(about, has_accounts) {
+        // The web server refuses a body that is too large itself, before it reaches the API.
+        let refusal = if status == 413 { content("text/plain", object([("type", text("string"))])) } else { content(http.PROBLEM_MEDIA_TYPE, problem_schema) }
+        answers.push(("$status", object([("description", text(http.reason(status))), ("content", refusal)])))
+    }
+    made.push(("responses", object(answers)))
+    object(made)
+}
+
+/// Every error status that the endpoint can answer with, lowest first.
+pub fn all_refusals(about: Endpoint, has_accounts: bool) -> Vec<u16> {
+    let all = about.refusals.clone()
+    all.push(500)
+    if has_accounts { all.push(401) }
+    if about.body.is_some() || about.content == .TakesFile { all.push(413) }
+    // A change is refused when it comes from another site.
+    if about.method != http.Method.Get && !all.contains(403) { all.push(403) }
+    all.sort()
+    all
+}
+
+/// The names in braces in `path`, in order.
+pub fn path_params(path: str) -> Vec<str> {
+    [part[1..part.len() - 1].clone() for part in path.split("/") if part.starts_with("{")]
+}
+
+priv fn content(media_type: str, schema: std.json.Value) -> std.json.Value {
+    object([(media_type.clone(), object([("schema", schema.clone())]))])
+}
+
+priv fn component_json(c: Component, parts: Components) -> std.json.Value {
+    let made: Vec<(str, std.json.Value)> = []
+    if !c.about.is_empty() { made.push(("description", text(c.about))) }
+    if !c.choices.is_empty() {
+        made.push(("type", text("string")))
+        made.push(("enum", list([text(choice) for choice in c.choices])))
+        return object(made)
+    }
+    made.push(("type", text("object")))
+    made.push(("properties", object([(p.name.clone(), property_json(p, parts)) for p in c.properties])))
+    let required = [text(p.name) for p in c.properties if p.required]
+    if !required.is_empty() { made.push(("required", list(move required))) }
+    object(made)
+}
+
+priv fn property_json(p: Property, parts: Components) -> std.json.Value {
+    let made = std.json.object()
+    if p.schema is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { made.push(keys[i], values[i]) }
+    }
+    if !p.about.is_empty() { made.push("description", text(p.about)) }
+    if p.min_length > 0 { made.push("minLength", std.json.Value.from_i64(p.min_length)) }
+    if p.max_length > 0 { made.push("maxLength", std.json.Value.from_i64(p.max_length)) }
+    if !p.example.is_empty() { made.push("examples", list([parts.example(p.schema, p.example)])) }
+    std.json.ObjectBuilder.finish(move made)
+}

@@ -1,0 +1,14 @@
+namespace youngblood.android
+
+priv fn little_endian(numbers: [i64]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for n in numbers { for i in 0i64..8i64 { bytes.push(((n >> (i * 8)) & 255).to_u8()) } }
+    bytes
+}
+
+test "the phone's list of clock changes becomes a zone" {
+    let zone = zone_of(little_endian([0, 3600, 1000, -7200]))
+    assert zone.changes.len() == 2
+    assert zone.offset_at(999) == 3600
+    assert zone.offset_at(1000) == -7200
+}

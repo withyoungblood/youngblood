@@ -1,0 +1,134 @@
+namespace youngblood.accounts
+
+priv const PASSWORD: str = "correct horse battery"
+
+test "signing up signs you in, and signing out ends it" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let token = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        let .Some(user) = Auth.current_user(token.value)? else { fail std.NotFound {} }
+        assert user.email == "ada@example.com"
+
+        Auth.sign_out(token.value)?
+        assert Auth.current_user(token.value)?.is_none()
+        assert Auth.current_user("")?.is_none()
+    }
+}
+
+test "only the right password signs in" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let first = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        assert Auth.sign_in("ada@example.com", "wrong horse battery", "")?.is_none()
+        assert Auth.sign_in("grace@example.com", PASSWORD, "")?.is_none()
+        let .Some(second) = Auth.sign_in(" ADA@example.com ", PASSWORD, "")? else { fail std.NotFound {} }
+        assert second.value != first.value
+        assert Auth.current_user(second.value)?.is_some()
+
+        // Signing out in one browser leaves the other signed in.
+        Auth.sign_out(first.value)?
+        assert Auth.current_user(second.value)?.is_some()
+    }
+}
+
+test "a session stops working after 30 days" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let token = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(SESSION_SECONDS - 10))
+        assert Auth.current_user(token.value)?.is_some()
+        std.sys.Clock.TestControl.advance(std.time.seconds(20))
+        assert Auth.current_user(token.value)?.is_none()
+        let _ = Auth.sign_in("ada@example.com", PASSWORD, "")?
+        assert sql"SELECT count(*) FROM sessions".scalar<i64>()? == 1
+    }
+}
+
+test "the database holds neither passwords nor tokens" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let token = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        let stored = sql"SELECT password_hash FROM credentials".scalar<str>()?
+        assert stored.starts_with("$$argon2id$$v=19$$m=8,t=1,p=1$$")
+        assert !stored.contains(PASSWORD)
+        assert sql"SELECT token_hash FROM sessions".scalar<str>()? != token.value
+    }
+}
+
+test "a refused sign-up creates nothing" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let short = try { let _ = Auth.sign_up("ada@example.com", "Ada", "short")?; false } catch { PasswordError.TooShort => true, _ => ? }
+        assert short
+        let _ = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        let taken = try { let _ = Auth.sign_up("ada@example.com", "Eve", "another long password")?; false } catch { UserError.EmailTaken => true, _ => ? }
+        assert taken
+        assert sql"SELECT count(*) FROM users".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM sessions".scalar<i64>()? == 1
+        assert Auth.sign_in("ada@example.com", "another long password", "")?.is_none()
+    }
+}
+
+test "a sign-up that fails halfway leaves nothing behind" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        sql.exec_script("CREATE TRIGGER refuse BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'refused'); END")?
+        let refused = try { let _ = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?; false } catch { _ => true }
+        assert refused
+        assert sql"SELECT count(*) FROM users".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM credentials".scalar<i64>()? == 0
+
+        sql.exec_script("DROP TRIGGER refuse")?
+        let _ = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+    }
+}
+
+test "too many wrong passwords stop even the right one, from that client" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let _ = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        // The address of an account and one that nobody has are treated alike.
+        for email in ["ada@example.com", "nobody@example.com"] {
+            for _ in 0..youngblood.limits.PER_ACCOUNT_AND_CLIENT { assert Auth.sign_in(email, "nope", "192.0.2.1")?.is_none() }
+            let refused = try { let _ = Auth.sign_in(email, PASSWORD, "192.0.2.1")?; false } catch {
+                youngblood.limits.TooManyAttempts { retry_seconds } => retry_seconds > 0 && retry_seconds <= youngblood.limits.WINDOW_SECONDS,
+                _ => ?,
+            }
+            assert refused
+        }
+        assert Auth.sign_in("ada@example.com", PASSWORD, "192.0.2.2")?.is_some()
+        let _ = sql"UPDATE sign_in_failures SET expires_at = unixepoch()".exec()?
+        assert Auth.sign_in("ada@example.com", PASSWORD, "192.0.2.1")?.is_some()
+    }
+}
+
+test "a password is checked against its own salt and cost" {
+    provide { std.sys.Random.Live } {
+        let first = hash_password(PASSWORD, HashCost.for_tests())?
+        let second = hash_password(PASSWORD, HashCost { mem_kib: 16, iterations: 2 })?
+        assert first != second
+        assert verify_password(PASSWORD, first)?
+        assert verify_password(PASSWORD, second)?
+        assert !verify_password("wrong horse battery", second)?
+    }
+}
+
+test "a damaged password hash matches nothing" {
+    for stored in ["", "plain", "$$argon2id$$v=19$$m=8,t=1,p=1$$!!$$!!", "$$argon2id$$v=19$$m=9999999999,t=1,p=1$$AAAA$$AAAA", "$$argon2id$$v=19$$m=8,t=1,p=1$$AAAA$$"] {
+        assert !verify_password("", stored)?
+    }
+}

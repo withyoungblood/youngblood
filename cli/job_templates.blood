@@ -1,0 +1,78 @@
+/// The files of a new background job.
+namespace youngblood_cli
+
+/// Not `jobs`, because an app can have a resource with that name.
+priv const JOB_FOLDER: str = "background"
+
+priv const JOB_BLOOD: str = r#"namespace <<app>>.background
+
+/// What the job needs to know. Keep it to ids where you can, because the records may change before it runs.
+@derive(std.Json)
+pub struct <<Kind>> { pub user_id: i64 }
+
+/// Queue it with `youngblood.jobs.enqueue("<<job>>", <<app>>.background.<<Kind>> { user_id: viewer.id })?`.
+///
+/// It is tried again if it fails, and it can run twice if the app stops at the wrong moment. To repeat it by itself,
+/// add `every_seconds` in `App.jobs`. Its arguments are then `{}`, so it can't have required ones.
+pub fn <<job>>(args: <<Kind>>) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    // The account may be gone by now, and then there is nothing to do.
+    let .Some(_user) = youngblood.accounts.find_active_user(args.user_id)? else { return }
+    // Write the work here.
+}
+"#
+
+priv const JOB_TESTS_BLOOD: str = r#"namespace <<app>>.background
+
+test "<<job_words>> runs from the queue" {
+    <<test_start>>std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail")<<test_memory>>, <<app>>.<<App>> } {
+        let user = youngblood.accounts.create_user("ada@example.com", "Ada")?
+        youngblood.jobs.enqueue("<<job>>", <<Kind>> { user_id: user.id })?
+        assert youngblood.jobs.run_due()? == 1
+        assert sql"SELECT count(*) FROM background_jobs".scalar<i64>()? == 0
+    }<<test_end>>
+}
+"#
+
+/// For an app without accounts.
+priv const SHARED_JOB_BLOOD: str = r#"namespace <<app>>.background
+
+/// What the job needs to know. Keep it to ids where you can, because the records may change before it runs.
+@derive(std.Json)
+pub struct <<Kind>> { pub id: i64 }
+
+/// Queue it with `youngblood.jobs.enqueue("<<job>>", <<app>>.background.<<Kind>> { id: 1 })?`, with the id of a record.
+///
+/// It is tried again if it fails, and it can run twice if the app stops at the wrong moment. To repeat it by itself,
+/// add `every_seconds` in `App.jobs`. Its arguments are then `{}`, so it can't have required ones.
+pub fn <<job>>(_args: <<Kind>>) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    // Write the work here. The record may be gone by now, and then there is nothing to do.
+}
+"#
+
+priv const SHARED_JOB_TESTS_BLOOD: str = r#"namespace <<app>>.background
+
+test "<<job_words>> runs from the queue" {
+    <<test_start>>std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail")<<test_memory>>, <<app>>.<<App>> } {
+        youngblood.jobs.enqueue("<<job>>", <<Kind>> { id: 1 })?
+        assert youngblood.jobs.run_due()? == 1
+        assert sql"SELECT count(*) FROM background_jobs".scalar<i64>()? == 0
+    }<<test_end>>
+}
+"#
+
+priv const JOB_MAP: str = r#"feature_name: <<job>>
+purpose: "The background job <<job_words>>."
+
+entry_points:
+  - background/<<job>>.blood
+
+apps:
+  - <<app>>
+
+user_flow:
+  primary: "youngblood.jobs.enqueue → the server takes it from the queue → App.run_job in app.blood → <<job>>()"
+  error: "It fails → tried again with growing waits → marked as failed at /admin"
+
+related_features:
+  - <<app>> (lists the job and calls it from App.run_job in app.blood)
+"#

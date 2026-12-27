@@ -1,0 +1,30 @@
+/// The functions that UIKit calls. Youngblood's `youngblood.ios` does the work, and apps/shared says what is in the app.
+namespace bookshelf.ios
+
+@export("youngblood_open")
+pub fn open() -> u64 {
+    provide { std.sys.Host, youngblood.ios.Ios } { youngblood.ios.open(bookshelf.client.app()) }
+}
+
+@export("youngblood_close")
+pub fn close(handle: u64) -> bool { youngblood.ios.close(handle) }
+
+@export("youngblood_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32 {
+    provide { std.sys.Host, youngblood.ios.Ios } {
+        youngblood.ios.event(handle, kind, mods, a, b, now_ns, reduce_motion, text)
+    }
+}
+
+@export("youngblood_over")
+pub fn over(handle: u64, mut out: [u8]) -> u64 { youngblood.ios.over(handle, mut out) }
+
+@export("youngblood_carry_out")
+pub fn carry_out(job: u64) -> u64 {
+    provide { std.sys.Host, youngblood.ios.Ios } { youngblood.ios.carry_out(job) }
+}
+
+@export("youngblood_listen")
+pub fn listen(server: [u8], token: [u8]) -> bool {
+    provide { std.sys.Host, youngblood.ios.Ios } { youngblood.ios.listen(server, token) }
+}

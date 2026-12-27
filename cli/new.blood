@@ -1,0 +1,106 @@
+/// `youngblood new`, which creates an app.
+namespace youngblood_cli
+
+pub const VERSION: str = "0.2.0"
+/// Keep in step with `toolchain` in workspace.blood.
+pub const BLOOD_VERSION: str = "0.0.23"
+/// Where `new` and `update` get the library from. A tool built from a clone follows main, and bin/prepare-release makes
+/// this the release's tag in the one that people download.
+pub const LIBRARY: str = "https://github.com/youngbloodkit/youngblood.git#main"
+
+/// For the next steps, when the app has a page that runs WebAssembly.
+priv const ABOUT_GAME: str = "The game is then at http://localhost:12080/game. Its code is in game/.\nAfter each build, commit public/game.wasm, so that a deployed app has it."
+
+priv fn create_app(name: str, library: str, database: Database, wasm: bool, dry_run: bool) -> u8
+    needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    check_app_name(name)?
+    if std.sys.Fs.exists(name) ?? false { fail problem("$name already exists. Use a different name.") }
+    let changes = new_app(name, if library.is_empty() { LIBRARY.clone() } else { library }, database, wasm)?
+    changes.apply(name, dry_run)?
+    if dry_run { return 0 }
+    // An app inside another repository belongs to that one.
+    if output_of("git", ["rev-parse", "--is-inside-work-tree"], name) != .Some("true") && output_of("git", ["init", "-q"], name).is_none() {
+        warn("warning: cannot create a Git repository. To try again, run git init in $name.")
+    }
+    // It isn't checked here. That takes half a minute, every template is tested, and `generate` and `serve` check it.
+    say_gap()
+    for folder in [name.clone(), "$name/$APPS"] {
+        let is_locked = Step {
+            doing: "Downloading the packages for $folder", done: "Downloaded the packages for $folder", plain: "\nblood pkg lock, in $folder",
+            program: "blood", args: ["pkg", "lock"], folder: folder.clone(),
+        }.run()?
+        if !is_locked {
+            fail problem("$name is created, but its packages are not downloaded. Correct the problem above. Then run blood pkg lock in $name and in $name/$APPS.")
+        }
+    }
+    say("")
+    say_done("Created $name. Next:")
+    let database_steps = about_database(database, name)
+    say("""
+
+          cd $name
+          ${if wasm { "bin/build-game" } else { "youngblood generate scaffold book title:text author:text:optional" }}
+          youngblood serve
+
+        ${if wasm { ABOUT_GAME } else { "The first generate takes about 30 seconds." }}
+
+        The app answers only on this computer. Everyone who opens it can read and change its data.
+        To add accounts, run youngblood generate authentication.
+
+        Do not put the app on the public internet. The cryptography and TLS in Blood are not audited.
+        """)
+    if !database_steps.is_empty() { say("\n$database_steps") }
+    0
+}
+
+pub fn new_app(name: str, library: str, database: Database, wasm: bool = false) -> Changes fails { Problem } {
+    let from = Library.parse(library)?
+    let values = database_values(database, from)
+    for value in test_values_of(database, "migrations()") { values.push(value.clone()) }
+    let names: Vec<(str, str)> = [
+        ("app", name.clone()), ("App", type_name(name)), ("label", label_of(name)), ("APP", std.text.upper(name)), ("app-name", name.replace("_", "-")),
+        ("source", from.source("lib")), ("blood", BLOOD_VERSION.clone()),
+        ("game_readme", if wasm { GAME_README } else { "" }), ("game_agents", if wasm { GAME_AGENTS } else { "" }),
+    ]
+    for value in names { values.push(value.clone()) }
+    let files: Vec<NewFile> = [
+        file_from("package.blood", PACKAGE_BLOOD, values),
+        NewFile { path: "package.lock", text: locked_packages(.Some(database)) },
+        NewFile { path: "$APPS/package.lock", text: locked_packages(.None) },
+        file_from("main.blood", main_template(database), values),
+        file_from("config/database.yml", database_file(database), values),
+        NewFile { path: APP.clone(), text: if wasm { with_game(fill(APP_BLOOD, values), name) } else { fill(APP_BLOOD, values) } },
+        file_from("app_tests.blood", APP_TESTS_BLOOD, values),
+        file_from("README.md", README_MD, values),
+        file_from("AGENTS.md", AGENTS_MD, values),
+        file_from(".gitignore", GITIGNORE, values),
+        NewFile { path: "public/robots.txt", text: ROBOTS_TXT.clone() },
+        file_from(".feature-map.yaml", FEATURE_MAP_YAML, values),
+        file_from(".features/$name.yaml", APP_MAP, values),
+        NewFile { path: "bin/feature-map", text: FEATURE_MAP_SHIM.clone(), is_program: true },
+    ]
+    for file in deploy_files(name, database) { files.push(file.clone()) }
+    for file in skill_files() { files.push(file.clone()) }
+    for file in app_files(from, values) { files.push(file.clone()) }
+    if wasm { for file in wasm_files(values) { files.push(file.clone()) } }
+    Changes { files }
+}
+
+priv fn show_versions() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    say("youngblood $VERSION")
+    let package = std.sys.Fs.read_text("package.blood") ?? ""
+    if package.contains("name: \"youngblood\"") {
+        let pin = match (quoted_after(package, "tag:"), quoted_after(package, "branch:")) {
+            (.Some(tag), _) => tag,
+            (_, .Some(branch)) => "branch $branch",
+            _ => "unknown",
+        }
+        say("library    $pin (the app in this folder)")
+    }
+    say(output_of("blood", ["--version"], "") ?? "blood is not installed")
+    0
+}
+
+priv fn file_from(path: str, template: str, values: Vec<(str, str)>) -> NewFile { NewFile { path: path.clone(), text: fill(template, values) } }

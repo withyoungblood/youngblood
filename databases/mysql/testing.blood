@@ -1,0 +1,62 @@
+/// The databases of `Test`.
+namespace youngblood.mysql
+
+priv const TEST_SERVER: str = "TEST_DATABASE_URL"
+priv const TEST_PREFIX: str = "youngblood_test_"
+
+/// `pool` without closing it at the end.
+priv layer Pooled(pool: Pool): sql.Db needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+}
+
+/// With the time in it, in seconds.
+priv fn new_test_name() -> str needs { std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let random = std.sys.Random.bytes(6) catch { _ => fail sql.Error.Internal }
+    "$TEST_PREFIX${std.sys.Clock.wall().ns / 1_000_000_000}_${std.enc.hex_str(random)}"
+}
+
+priv fn open_test_database(name: str, migrations: Vec<sql.Migration>, server: str) -> Pool
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let url = if server.is_empty() { std.sys.Env.var(TEST_SERVER) ?? "mysql://root@127.0.0.1:3306/mysql" } else { server.clone() }
+    let server = open_pool(url)?
+    let created = try {
+        provide { Pooled(server) } {
+            remove_old_databases()?
+            sql.Db.exec_script("CREATE DATABASE $name")?
+        }
+    }
+    close_pool(move server)
+    if created is .Err(e) { fail e }
+    let address = parse_address(url)?
+    address.database = name.clone()
+    let pool = open_pool_at(move address)?
+    match (try { provide { Pooled(pool) } { let _ = youngblood.db.migrate(migrations)? } }) {
+        .Ok(_) => move pool,
+        .Err(e) => {
+            drop_test_database(move pool, name)
+            fail e
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct Old { name: str }
+
+priv fn remove_old_databases() needs { sql.Db } fails { sql.Error } {
+    let old = sql"SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA WHERE SCHEMA_NAME REGEXP '^youngblood_test_[0-9]+_[0-9a-f]+$$' AND CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(SCHEMA_NAME, '_', 3), '_', -1) AS SIGNED) < UNIX_TIMESTAMP() - 3600".query_as<Old>()?
+    // Another test may remove the same one.
+    for database in old { sql.Db.exec_script("DROP DATABASE IF EXISTS ${database.name}")? }
+}
+
+priv fn drop_test_database(move pool: Pool, name: str) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    // The test has its result by now, and `remove_old_databases` gets what stays.
+    pool_exec_script(pool, "DROP DATABASE IF EXISTS $name") ?? ()
+    close_pool(move pool)
+}

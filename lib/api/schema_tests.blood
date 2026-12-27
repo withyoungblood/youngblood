@@ -1,0 +1,53 @@
+namespace youngblood.api
+
+@derive(Copy, Eq, Show, std.Json, Schema)
+@std.Json(rename_all: "lowercase")
+pub enum Mood { Calm, Loud }
+
+/// A thing.
+@derive(std.Json, Schema)
+pub struct Sample {
+    /// Its name.
+    @Schema(max_length: 20) pub name: str,
+    pub mood: Mood,
+    pub tags: Vec<str> = [],
+    pub note: Option<str>,
+}
+
+/// An update.
+@derive(std.Json, Schema)
+pub struct ThingUpdate {
+    @Schema(min_length: 1) pub name: Option<str>,
+    pub note: Option<str>,
+    pub pages: Option<i64>,
+    pub due_at: Change<i64> = .Keep,
+    pub updated_at: Option<i64>,
+}
+
+test "an update can't have null for a field that needs a value" {
+    let parts = Components {}
+    let update = Schema.describe<ThingUpdate>(mut parts)
+    parts.require_values(update)
+    assert [p.name.clone() for p in parts.all[0].properties if p.schema.get_view("anyOf").is_none()] == ["name", "pages"]
+    let cases: Vec<(str, Option<str>)> = [
+        (r#"{"name":null}"#, .Some("name")), (r#"{"note":null,"pages":null}"#, .Some("pages")), ("[]", .None),
+        (r#"{"note":null,"due_at":null,"updated_at":null,"pages":1,"other":null}"#, .None),
+    ]
+    for c in cases { assert parts.null_field(update, std.json.Value.parse(c.0)?) == c.1 }
+}
+
+test "a schema follows its struct" {
+    let parts = Components {}
+    let mention = Schema.describe<Sample>(mut parts)
+    assert mention.encode() == "{\"$$ref\":\"#/components/schemas/Sample\"}"
+    assert parts.all.len() == 2
+    assert parts.all[0].about == "A thing."
+    let fields = parts.all[0].properties
+    assert [f.name.clone() for f in fields] == ["name", "mood", "tags", "note"]
+    assert [f.required for f in fields] == [true, true, false, false]
+    assert fields[0].about == "Its name."
+    assert fields[0].max_length == 20
+    assert fields[2].schema.encode() == "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
+    assert parts.all[1].choices == ["calm", "loud"]
+    assert std.json.encode(Mood.Loud) == "\"loud\""
+}

@@ -1,0 +1,15 @@
+/// Whether an app may be served.
+namespace youngblood
+
+test "an app without accounts doesn't go online by accident" {
+    let open = AppInfo { id: "notes", name: "Notes", about: "", has_accounts: false }
+    let local = youngblood.web.Site { origins: ["http://localhost:12080"], secure_cookies: false }
+    let online = youngblood.web.Site { origins: ["https://notes.example"], secure_cookies: true, behind_proxy: true }
+    assert problem_with(open, [], local) is .None
+    let problem = problem_with(open, [], online) ?? ""
+    assert problem.contains("https://notes.example") && problem.contains("youngblood generate authentication") && problem.contains("NOTES_ACCESS=everyone")
+    online.open_to_everyone = true
+    assert problem_with(open, [], online) is .None
+    online.open_to_everyone = false
+    assert problem_with(AppInfo { id: "notes", name: "Notes", about: "" }, [], online) is .None
+}

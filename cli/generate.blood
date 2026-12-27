@@ -1,0 +1,209 @@
+/// `youngblood generate`, which adds to an app that exists.
+namespace youngblood_cli
+
+/// The app in the current folder.
+priv fn app_name() -> str needs { std.sys.Fs } fails { Problem } {
+    let here = problem("run this command in the folder of a Youngblood app. To create an app, run youngblood new NAME.")
+    if !(std.sys.Fs.exists(APP) ?? false) { fail here }
+    let package = std.sys.Fs.read_text("package.blood") ?? fail here
+    let .Some(name) = quoted_after(package, "name:") else { fail here }
+    name
+}
+
+/// The first quoted text after `label`, as in `name: "bookshelf"`.
+priv fn quoted_after(text: str, label: str) -> Option<str> {
+    let at = text.find(label) ?? return .None
+    let parts = "${text[at + label.len()..text.len()]}".split("\"")
+    if parts.len() < 3 || !parts[0].trim().is_empty() { return .None }
+    .Some(parts[1].clone())
+}
+
+/// The resources in the current app, read from their `resource.blood` files. Apps made before `features/` have them in
+/// the app's own folder, and an app can have some in each.
+priv fn known_resources() -> Vec<Known> needs { std.sys.Fs } fails { Problem } {
+    let known = resources_in(".")?
+    if std.sys.Fs.exists(FEATURES) ?? false { for found in resources_in(FEATURES)? { known.push(found.clone()) } }
+    known
+}
+
+priv fn resources_in(folder: str) -> Vec<Known> needs { std.sys.Fs } fails { Problem } {
+    let known: Vec<Known> = []
+    for entry in std.sys.Fs.list(folder) ?? fail problem("cannot read the folder $folder.") {
+        let text = std.sys.Fs.read_text("$folder/${entry.name}/resource.blood") ?? continue
+        let .Some(one) = quoted_after(text, "singular:") else { continue }
+        let one = one.replace(" ", "_")
+        let model = std.sys.Fs.read_text("$folder/${entry.name}/${entry.name}.blood") ?? ""
+        known.push(Known { has_owner: !model.contains("fn get_$one(id: i64)"), names: Names { many: entry.name.clone(), kind: type_name(one), one }, title: quoted_after(text, " title:") ?? "" })
+    }
+    known
+}
+
+/// How to move the resources of an older app into `features/`, or nothing if they are all there.
+pub fn move_hint() -> str needs { std.sys.Fs } fails { Problem } {
+    let old = std.text.join([k.names.many.clone() for k in resources_in(".")? if k.names.many != FEATURES], " ")
+    if old.is_empty() { return "" }
+    """
+        New resources go in $FEATURES/. These still work in the app's own folder: $old
+        To move them, run this command. Then add $FEATURES/ before their paths in .features/.
+
+          mkdir -p $FEATURES && git mv $old $FEATURES/
+        """
+}
+
+/// The framework migration that creates the table for files.
+priv const FILES_MIGRATION: str = "MIGRATION_4"
+
+/// The number after the highest one in `app.blood`.
+pub fn next_version(app: str) -> i64 {
+    let highest: i64 = 0
+    for part in app.split("version:") {
+        let digits = part.trim_start().split(",")[0].trim()
+        highest = std.num.max(highest, std.num.parse_i64(digits) ?? 0)
+    }
+    highest + 1
+}
+
+priv fn read_app() -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(APP) ?? fail problem("cannot read $APP.")
+}
+
+priv fn generate_scaffold(name: str, words: Vec<str>, plural: str, dry_run: bool) -> u8
+    needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    let app = app_name()?
+    let names = Names.of(name, plural)?
+    if names.many == app || names.one == app { fail problem("the app has the name $app. Use a different name for the resource.") }
+    let known = known_resources()?
+    // Both folders have the namespace $app.${names.many}, so the name can be used only once. A folder that isn't a
+    // resource can have it as well, such as background/.
+    for path in ["$FEATURES/${names.many}", names.many.clone()] {
+        if path != FEATURES && (std.sys.Fs.exists(path) ?? false) { fail problem("$path already exists. Use a different name.") }
+    }
+    if known.any({ k => k.names.many == names.many }) { fail problem("the resource ${names.many} already exists. Use a different name, or change its code.") }
+    let fields = parse_fields(words, known)?
+    let database = app_database()
+    check_names(database, names, fields)?
+    let text = read_app()?
+    if fields.any({ f => f.kind == .File }) && !text.contains("${database.package()}.$FILES_MIGRATION") {
+        fail problem("this app has no table for files. Run youngblood update first.")
+    }
+    let has_accounts = !text.contains(NO_ACCOUNTS)
+    if !has_accounts && fields.any({ f => f.kind == .File }) {
+        fail problem("a file field needs accounts, because each file has an owner. Run youngblood generate authentication first.")
+    }
+    let has_maps = std.sys.Fs.exists(".features") ?? false
+    let has_apps = std.sys.Fs.exists(SHARED) ?? false
+    let changes = scaffold(app, names, fields, has_accounts, next_version(text), has_maps, has_apps, database)
+    changes.apply(".", dry_run)?
+    let hint = move_hint()?
+    if !hint.is_empty() { say("\n$hint") }
+    if dry_run { return 0 }
+    finish(has_apps)?
+}
+
+priv fn generate_migration(name: str, dry_run: bool) -> u8
+    needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    let _ = app_name()?
+    check_word(name, "the migration")?
+    let app = read_app()?
+    let constant = std.text.upper(name)
+    if app.contains("\"$name\"") || app.contains("const $constant:") { fail problem("$name already exists in $APP. Use a different name.") }
+    migration(name, next_version(app)).apply(".", dry_run)?
+    if dry_run { return 0 }
+    say("\nWrite the SQL in $constant, at the end of $APP. The app cannot start before that.${migration_note(app_database())}")
+    0
+}
+
+/// The text isn't SQL, so that the app can't record an empty migration as done.
+pub fn migration(name: str, version: i64) -> Changes {
+    let constant = std.text.upper(name)
+    Changes {
+        lines: [NewLine { marker: "migrations", text: "sql.Migration { version: $version, name: \"$name\", up: $constant }," }],
+        ending: "\nconst $constant: str = \"write the SQL here\"\n",
+    }
+}
+
+priv fn generate_job(name: str, dry_run: bool) -> u8
+    needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    let app = app_name()?
+    check_job_name(name)?
+    if read_app()?.contains("Job { name: \"$name\"") { fail problem("the job $name already exists. Use a different name.") }
+    let has_maps = std.sys.Fs.exists(".features") ?? false
+    job(app, name, !read_app()?.contains(NO_ACCOUNTS), has_maps, app_database()).apply(".", dry_run)?
+    if dry_run { return 0 }
+    say_gap()
+    if !check_step("").run()? { fail problem("the changes are in the app, but blood check failed. Correct the problems above.") }
+    say("\nWrite the code of the job in $JOB_FOLDER/$name.blood. The file also tells you how to queue the job.")
+    0
+}
+
+pub fn job(app: str, name: str, has_accounts: bool, has_maps: bool, database: Database) -> Changes {
+    let kind = type_name(name)
+    let values: Vec<(str, str)> = [("app", app.clone()), ("job", name.clone()), ("Kind", kind.clone()), ("job_words", words_of(name)), ("App", type_name(app))]
+    for value in test_values_of(database, "$app.migrations()") { values.push(value.clone()) }
+    let files: Vec<NewFile> = [
+        file_from("$JOB_FOLDER/$name.blood", if has_accounts { JOB_BLOOD } else { SHARED_JOB_BLOOD }, values),
+        file_from("$JOB_FOLDER/${name}_tests.blood", if has_accounts { JOB_TESTS_BLOOD } else { SHARED_JOB_TESTS_BLOOD }, values),
+    ]
+    if has_maps { files.push(file_from(".features/$name.yaml", JOB_MAP, values)) }
+    let here = "$app.$JOB_FOLDER"
+    Changes { files, lines: [
+        NewLine { marker: "jobs", text: "youngblood.jobs.Job { name: \"$name\" }," },
+        NewLine { marker: "run_job", text: "\"$name\" => $here.$name(std.json.decode<$here.$kind>(args)?)?," },
+    ] }
+}
+
+/// How `app.blood` says that nobody signs in. Apps from before accounts were optional say nothing, and have them.
+priv const NO_ACCOUNTS: str = "has_accounts: false"
+
+/// The tables for accounts are in every app, so this changes one word.
+priv fn generate_authentication(dry_run: bool) -> u8
+    needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
+    let app = app_name()?
+    let text = read_app()?
+    if !text.contains(NO_ACCOUNTS) { fail problem("this app already has accounts.") }
+    let shared = [k.names.many.clone() for k in known_resources()? if !k.has_owner]
+    Changes { replaced: [NewFile { path: APP.clone(), text: with_accounts(text) }] }.apply(".", dry_run)?
+    say("\n${about_accounts(app, shared)}")
+    if dry_run { return 0 }
+    finish(false)?
+}
+
+pub fn with_accounts(app: str) -> str { app.replace(NO_ACCOUNTS, "has_accounts: true") }
+
+/// What changes for people, and for the resources that were there before the accounts.
+pub fn about_accounts(app: str, shared: Vec<str>) -> str {
+    let made = """
+        People must now sign in to use the app. They create an account at /sign-up.
+        To create all accounts yourself in the admin, start the app with ${std.text.upper(app)}_SIGN_UP=closed.
+
+        In resources that you generate from now on, each record belongs to the person who adds it.
+        """
+    if shared.is_empty() { return made }
+    """
+        $made
+        These stay shared, because their records have no owner: ${std.text.join(shared, " ")}
+        Everyone who signs in can read and change them.
+        To let everyone read a resource without an account, add this line below `menu:` in its resource.blood:
+
+          visitors_can_read: true,
+        """
+}
+
+/// Checks the app, so that a problem shows up at once.
+priv fn finish(has_apps: bool) -> u8 needs { Screen, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    say_gap()
+    if !check_step("").run()? { fail problem("the changes are in the app, but blood check failed. Correct the problems above.") }
+    if has_apps {
+        if !check_step(APPS).run()? { fail problem("the changes are in the app, but blood check failed in $APPS. Correct the problems above.") }
+    }
+    say("\nTo start the app, run youngblood serve. This also runs new migrations.")
+    0
+}

@@ -1,0 +1,109 @@
+namespace youngblood.mail
+
+priv fn hello() -> Email { Email { to: "ada@example.com", subject: "Hello", text: "Line one\nhttps://x.example/?a=b" } }
+
+test "a message goes through the queue into a file" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, ToFolder("mail"), sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp } {
+        send(hello())?
+        send(hello())?
+        assert !std.sys.Fs.exists("mail")?
+        assert youngblood.jobs.run_due()? == 2
+        assert std.sys.Fs.list("mail")?.len() == 2
+        let text = std.sys.Fs.read_text("mail/19700101-000000-1.txt")?
+        assert text.contains("To: ada@example.com\nSubject: Hello\n\nLine one\nhttps://x.example/?a=b")
+    }
+}
+
+test "messages that could smuggle in headers or commands are refused" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        for to in ["", "ada", "a@b@c", "a@b>\r\nDATA", "a b@c", "a@b,c@d", "é@example.com"] {
+            assert try { send(Email { to: to.clone(), ..hello() })?; false } catch { youngblood.Refusal { .. } => true, _ => ? }
+        }
+        for subject in ["", " ", "Hi\r\nBcc: eve@example.com"] {
+            assert try { send(Email { subject: subject.clone(), ..hello() })?; false } catch { youngblood.Refusal { .. } => true, _ => ? }
+        }
+    }
+}
+
+test "a subject that isn't English is encoded without cutting a character in two" {
+    let subject = "Påminnelse: ${std.text.repeat("å", 60)}"
+    let decoded = ""
+    for word in encoded_words(subject).split("\r\n ") {
+        assert word.len() <= 75
+        decoded.push(std.bytes.to_str(std.enc.base64_decode_vec(word[10..word.len() - 2], .Standard)?)?)
+    }
+    assert decoded == subject
+}
+
+/// Answers one client with `replies`, one for each time that it is the server's turn, and returns what it was sent.
+priv fn pretend_server(listener: std.os.Fd, replies: Vec<str>) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move client) ?? ()
+    let heard = std.bytes.Bytes.new()
+    for i in 0..replies.len() {
+        std.sys.Net.send(client, std.bytes.of_str(replies[i]))?
+        let start = heard.len()
+        let ending = if i == 5 { "\r\n.\r\n" } else { "\r\n" }
+        while !(std.bytes.to_str(heard.view_of()[start..heard.len()]) ?? "").ends_with(ending) {
+            if std.sys.Net.recv_upto(client, mut heard, 4_096)? == 0 { break }
+        }
+    }
+    std.bytes.to_str(heard.view_of()) ?? ""
+}
+
+/// Delivers a message to a server that gives these replies. Returns what the server heard, and the reason if the
+/// message was refused.
+priv fn deliver_to(replies: Vec<str>) -> (str, Option<Undelivered>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { pretend_server(listener, replies) ?? "" }
+        let refused = try { send_to_server(port, "app@example.com", hello())?; Option<Undelivered>.None } catch { Undelivered { reason, is_final } => .Some(Undelivered { reason, is_final }) }
+        (server.join_ok(), refused)
+    }
+}
+
+test "a mail server gets the whole message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (heard, refused) = deliver_to(["220 hi\r\n", "250-hi\r\n250 SIZE 100\r\n", "250 ok\r\n", "250 ok\r\n", "354 go on\r\n", "250 queued\r\n"])?
+        assert refused == .None
+        assert heard.starts_with("EHLO localhost\r\nMAIL FROM:<app@example.com>\r\nRCPT TO:<ada@example.com>\r\nDATA\r\nFrom: <app@example.com>\r\n")
+        assert heard.contains(std.enc.base64_str(std.bytes.of_str("Line one\r\nhttps://x.example/?a=b"), .Standard))
+    }
+}
+
+test "a refusal is final when the mail server says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (_, unknown) = deliver_to(["220 hi\r\n", "250 hi\r\n", "250 ok\r\n", "550 no such user\r\n"])?
+        assert unknown == .Some(Undelivered { reason: "The mail server refused the message: 550 no such user", is_final: true })
+        let (_, busy) = deliver_to(["421 busy\r\n"])?
+        assert busy == .Some(Undelivered { reason: "The mail server refused the message: 421 busy", is_final: false })
+        let (_, gone) = deliver_to([])?
+        assert gone is .Some(u) && !u.is_final
+    }
+}
+
+test "a provider without encryption gets neither the message nor the password" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let account = Account { user: "ada", password: Password.of("pa55") }
+        scope {
+            let server = fork { pretend_server(listener, ["220 hi\r\n", "250-hi\r\n250 AUTH PLAIN\r\n"]) ?? "" }
+            let refused = try { send_to_provider("127.0.0.1", port, .Some(account), "app@example.com", hello())?; "" } catch { Undelivered { reason, .. } => reason }
+            assert refused.contains("does not offer encryption") && !refused.contains("pa55")
+            assert server.join_ok() == "EHLO example.com\r\n"
+        }
+    }
+}
+
+test "the ways to sign in are read from the answer to EHLO" {
+    let offers: Vec<str> = ["250-smtp.example.com", "250-auth LOGIN XOAUTH2", "250 STARTTLS"]
+    assert offers_sign_in(offers, "LOGIN") && !offers_sign_in(offers, "PLAIN")
+    assert offer(offers[2]) == "STARTTLS"
+}

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Changes this folder into the release that VERSION in cli/new.blood names, and prints its tag. The release workflow runs it.
+# In the repository, the tool and install.sh follow main, so that a clone works with the code that is in it.
+set -eu
+cd "$(dirname "$0")/.."
+tag=v$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' cli/new.blood)
+sed -i.bak "s|^\(pub const LIBRARY: str = \".*\)#main\"$|\1#$tag\"|" cli/new.blood
+sed -i.bak "s|^release=$|release=$tag|" install.sh
+rm cli/new.blood.bak install.sh.bak
+grep -q "^pub const LIBRARY: .*#$tag\"$" cli/new.blood
+grep -qx "release=$tag" install.sh
+echo "$tag"

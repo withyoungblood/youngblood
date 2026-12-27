@@ -1,0 +1,185 @@
+/// The model. Every function takes the user it acts for, so that only the person who added an item can change it.
+namespace kitchen_sink.items
+
+pub const CREATE_ITEMS: str = """
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    subtitle TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    quantity INTEGER NOT NULL,
+    rating INTEGER,
+    is_featured INTEGER NOT NULL DEFAULT 0 CHECK (is_featured IN (0, 1)),
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER,
+    category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX items_by_owner ON items(owner_id);
+CREATE INDEX items_by_category ON items(category_id);
+CREATE INDEX items_by_person ON items(person_id)
+"""
+
+/// Whether everyone can read all items, even without signing in. Only the person who added an item can change it,
+/// either way.
+pub const ANYONE_CAN_READ: bool = false
+
+pub const MAX_CHARS: u64 = 200
+pub const MAX_LONG_CHARS: u64 = 50_000
+
+@derive(sql.Row)
+pub struct Item {
+    pub id: i64,
+    pub updated_at: i64,
+    pub title: str,
+    pub subtitle: str,
+    pub description: str,
+    pub notes: str,
+    pub quantity: i64,
+    pub rating: Option<i64>,
+    pub is_featured: bool,
+    pub starts_at: i64,
+    pub ends_at: Option<i64>,
+    pub category_id: i64,
+    pub person_id: Option<i64>,
+}
+
+/// What a person can fill in.
+pub struct ItemInput {
+    pub title: str,
+    pub subtitle: str = "",
+    pub description: str,
+    pub notes: str = "",
+    pub quantity: Option<i64> = .None,
+    pub rating: Option<i64> = .None,
+    pub is_featured: bool = false,
+    pub starts_at: Option<i64> = .None,
+    pub ends_at: Option<i64> = .None,
+    pub category_id: Option<i64> = .None,
+    pub person_id: Option<i64> = .None,
+}
+
+pub fn list_items(viewer: youngblood.User) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id FROM items WHERE ${readable_by(viewer)} ORDER BY title".query_as<Item>()?
+}
+
+pub fn get_item(viewer: youngblood.User, id: i64) -> Item
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    found(sql"SELECT id, updated_at, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id FROM items WHERE id = $id AND ${readable_by(viewer)}".query_opt<Item>()?)?
+}
+
+pub fn create_item(viewer: youngblood.User, input: ItemInput) -> Item
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let item = check(viewer, input)?
+    sql"""
+        INSERT INTO items(owner_id, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id)
+        VALUES(${viewer.id}, ${item.title}, ${item.subtitle}, ${item.description}, ${item.notes}, ${item.quantity}, ${item.rating}, ${item.is_featured}, ${item.starts_at}, ${item.ends_at}, ${item.category_id}, ${item.person_id})
+        RETURNING id, updated_at, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id
+        """.returning_one<Item>()?
+}
+
+/// `seen` is the `updated_at` of the copy that the changes are based on. If the item has changed since, this
+/// refuses, so that nobody undoes someone else's edit without knowing. `.None` saves anyway.
+pub fn update_item(viewer: youngblood.User, id: i64, seen: Option<i64>, input: ItemInput) -> Item
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    require_owner(viewer, id)?
+    let item = check(viewer, input)?
+    // It grows with every change, even within a second.
+    let saved = sql"""
+        UPDATE items SET title = ${item.title}, subtitle = ${item.subtitle}, description = ${item.description}, notes = ${item.notes}, quantity = ${item.quantity}, rating = ${item.rating}, is_featured = ${item.is_featured}, starts_at = ${item.starts_at}, ends_at = ${item.ends_at}, category_id = ${item.category_id}, person_id = ${item.person_id}, updated_at = max(updated_at + 1, unixepoch())
+        WHERE id = $id AND owner_id = ${viewer.id} AND updated_at = coalesce($seen, updated_at)
+        RETURNING id, updated_at, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id
+        """.query_opt<Item>()?
+    if saved.is_none() {
+        let _ = get_item(viewer, id)?
+        fail youngblood.outdated("This item was changed after you opened it, so your changes weren't saved.")
+    }
+    found(move saved)?
+}
+
+pub fn delete_item(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    require_owner(viewer, id)?
+    let deleted = sql"DELETE FROM items WHERE id = $id AND owner_id = ${viewer.id}".exec()?
+    if deleted == 0 { fail youngblood.missing("That item doesn't exist.") }
+}
+
+/// Every create and update goes through here.
+priv fn check(viewer: youngblood.User, input: ItemInput) -> ItemInput
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    let item = ItemInput {
+        title: input.title.trim(),
+        subtitle: input.subtitle.trim(),
+        description: input.description.trim(),
+        notes: input.notes.trim(),
+        quantity: input.quantity,
+        rating: input.rating,
+        is_featured: input.is_featured,
+        starts_at: input.starts_at,
+        ends_at: input.ends_at,
+        category_id: input.category_id,
+        person_id: input.person_id,
+    }
+    if item.title.is_empty() { fail youngblood.invalid("Enter a title.") }
+    if item.description.is_empty() { fail youngblood.invalid("Enter a description.") }
+    if item.quantity.is_none() { fail youngblood.invalid("Enter a number for Quantity.") }
+    if item.starts_at.is_none() { fail youngblood.invalid("Enter a date and time for Starts.") }
+    if item.category_id.is_none() { fail youngblood.invalid("Choose a category.") }
+    if std.text.char_count(item.title) > MAX_CHARS || std.text.char_count(item.subtitle) > MAX_CHARS {
+        fail youngblood.invalid("Each field can have up to $MAX_CHARS characters.")
+    }
+    if std.text.char_count(item.description) > MAX_LONG_CHARS || std.text.char_count(item.notes) > MAX_LONG_CHARS {
+        fail youngblood.invalid("A long text can have up to $MAX_LONG_CHARS characters.")
+    }
+    if (item.rating ?? 1) < 1 || (item.rating ?? 1) > 5 { fail youngblood.invalid("Rating must be from 1 to 5.") }
+    if (item.ends_at ?? std.i64.MAX) < (item.starts_at ?? 0) { fail youngblood.invalid("An item can't end before it starts.") }
+    if item.category_id is .Some(id) {
+        // Someone else's category gets the same answer as one that doesn't exist.
+        let _ = try { kitchen_sink.categories.get_category(viewer, id)? } catch {
+            youngblood.Refusal { .. } => fail youngblood.invalid("Choose one of your categories."),
+            _ => ?,
+        }
+    }
+    if item.person_id is .Some(id) {
+        // Someone else's person gets the same answer as one that doesn't exist.
+        let _ = try { kitchen_sink.people.get_person(viewer, id)? } catch {
+            youngblood.Refusal { .. } => fail youngblood.invalid("Choose one of your people."),
+            _ => ?,
+        }
+    }
+    item
+}
+
+priv fn readable_by(viewer: youngblood.User) -> sql.Query {
+    if ANYONE_CAN_READ { sql"1 = 1" } else { sql"owner_id = ${viewer.id}" }
+}
+
+/// Whether `viewer` added it, which lets them change it.
+pub fn is_owner(viewer: youngblood.User, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM items WHERE id = $id AND owner_id = ${viewer.id}".scalar<i64>()? == 1
+}
+
+priv fn require_owner(viewer: youngblood.User, id: i64) needs { sql.Db } fails { youngblood.Refusal, sql.Error } {
+    if is_owner(viewer, id)? { return }
+    let _ = get_item(viewer, id)?
+    fail youngblood.forbidden("Only the person who added this item can change it.")
+}
+
+/// The same answer for an item that doesn't exist and one that the person can't read.
+priv fn found(move maybe: Option<Item>) -> Item fails { youngblood.Refusal } {
+    match move maybe {
+        .Some(item) => item,
+        .None => fail youngblood.missing("That item doesn't exist."),
+    }
+}

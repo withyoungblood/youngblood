@@ -1,0 +1,12 @@
+/// How the apps show books. Every column here has to be in the JSON of `/api/v1/books`.
+namespace bookshelf.client
+
+pub fn books() -> youngblood.client.Resource {
+    youngblood.client.Resource {
+        path: "books", one: "book", label: "Books", title: "title",
+        fields: [
+            youngblood.client.Field { column: "title", label: "Title", kind: .Text },
+            youngblood.client.Field { column: "author", label: "Author", kind: .Text, is_optional: true },
+        ],
+    }
+}

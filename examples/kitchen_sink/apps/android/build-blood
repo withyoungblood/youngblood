@@ -1,0 +1,35 @@
+#!/bin/bash
+# Builds the Blood code for Gradle, which runs this before it compiles app/.
+#
+# Leaves jni/arm64-v8a/libapp.so in the given folder, and the Kotlin and Java code of Youngblood and native_screens in java/.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org"; exit 1; }
+[ $# = 1 ] || { echo "usage: build-blood OUTPUT-FOLDER" >&2; exit 2; }
+android="$(cd "$(dirname "$0")" && pwd)"
+out="$1"
+cd "$android/.."
+
+blood pkg fetch
+# Blood keeps each package in a folder named after its hash in package.lock.
+package() {
+    local hash
+    hash="$(awk -v name="name: \"$1\"" 'index($0, name) { found = 1 } found && /hash:/ { gsub(/.*blake3:|".*/, ""); print; exit }' package.lock)"
+    for cache in "$HOME/Library/Caches/blood/v1/pkgs" "$HOME/.cache/blood/v1/pkgs"; do
+        [ -z "$hash" ] || [ ! -d "$cache/$hash" ] || { echo "$cache/$hash"; return; }
+    done
+    echo "error: Can't find the package $1." >&2
+    exit 1
+}
+shell="$(package youngblood.android)"
+screens="$(package native_screens)"
+
+# The package also has code for older apps, where Blood draws the screens. Some of its classes have the same names.
+classes="$out/java/youngblood/android"
+rm -rf "$out/java" # or a class that an update removed would stay
+mkdir -p "$classes" "$out/java/nativescreens" "$out/jni/arm64-v8a"
+cp "$shell"/compose/youngblood/android/* "$shell"/java/youngblood/android/{Vault,Web}.java "$classes/"
+cp "$screens"/android/nativescreens/* "$out/java/nativescreens/"
+chmod -R u+w "$out"
+
+blood build kitchen_sink.android --emit cdylib --release --target android-arm64 -o "$out/jni/arm64-v8a/libapp.so"

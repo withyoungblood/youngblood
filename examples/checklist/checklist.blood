@@ -1,0 +1,153 @@
+/// The whole app: what it knows, what it shows and what each press does. Nothing here is about iPhone or Android.
+namespace checklist
+
+pub struct Item { pub id: i64, pub title: str, pub due: Option<i64> = .None, pub is_done: bool = false }
+
+/// What the sheet holds until it is saved. A new item has the id 0.
+pub struct Draft { pub item: Item, pub notice: str = "", pub has_changes: bool = false }
+
+pub struct State {
+    pub items: Vec<Item> = []
+    pub last_id: i64 = 0
+    /// The id of the item whose details are open.
+    pub open: Option<i64> = .None
+    pub draft: Option<Draft> = .None
+    pub is_deleting: bool = false
+}
+
+pub enum Msg { Open(i64), Back, Add, Edit, Cancel, Save, AskToDelete, Keep, Delete }
+
+@derive(Copy, Eq)
+pub enum Field { Title, Due, Done }
+
+/// The phone's clock.
+pub service Clock {
+    /// How far the phone's time is ahead of UTC at this moment. Both are in seconds.
+    fn offset(at: i64) -> i64
+}
+
+// What is on the screens.
+
+pub fn State.screens(s: State) -> native_screens.Screens<Msg, Field> needs { Clock } {
+    let stack: Vec<native_screens.Screen<Msg, Field>> = [s.list()]
+    if s.opened() is .Some(i) { stack.push(details(s.items[i], s.is_deleting)) }
+    native_screens.Screens { stack, sheet: if s.draft is .Some(draft) { .Some(form(draft)) } else { .None } }
+}
+
+priv fn State.list(s: State) -> native_screens.Screen<Msg, Field> needs { Clock } {
+    let rows: Vec<native_screens.Item<Msg, Field>> = []
+    for item in s.items {
+        let about = if item.is_done { "Done" } else if item.due is .Some(at) { "Due ${time_text(at)}" } else { "" }
+        rows.push(native_screens.Item { key: "item-${item.id}", label: item.title.clone(), control: .Row { about, press: .Open(item.id) } })
+    }
+    native_screens.Screen {
+        key: "list", title: "Checklist", empty: "Nothing to do."
+        action: .Some(native_screens.Button { key: "add", label: "Add", role: .Add, press: .Add })
+        sections: if rows.is_empty() { [] } else { [native_screens.Section { key: "items", items: rows }] }
+    }
+}
+
+priv fn details(item: Item, is_deleting: bool) -> native_screens.Screen<Msg, Field> needs { Clock } {
+    let due = if item.due is .Some(at) { time_text(at) } else { "No date" }
+    let values: Vec<native_screens.Item<Msg, Field>> = [
+        native_screens.Item { key: "due", label: "Due", control: .Value { words: due, is_long: false } }
+        native_screens.Item { key: "done", label: "Done", control: .Value { words: if item.is_done { "Yes" } else { "No" }, is_long: false } }
+    ]
+    let delete: Vec<native_screens.Item<Msg, Field>> = [
+        native_screens.Item { key: "delete", label: "Delete", control: .Press { role: .Destructive, press: .AskToDelete, is_busy: false } }
+    ]
+    let question = native_screens.Question<Msg> {
+        words: "Delete this item?"
+        answers: [
+            native_screens.Button { key: "keep", label: "Keep it", role: .Cancel, press: .Keep }
+            native_screens.Button { key: "delete-it", label: "Delete", role: .Destructive, press: .Delete }
+        ]
+    }
+    native_screens.Screen {
+        key: "item-${item.id}", title: item.title.clone(), back: .Some(.Back)
+        action: .Some(native_screens.Button { key: "edit", label: "Edit", press: .Edit })
+        sections: [native_screens.Section { key: "values", items: values }, native_screens.Section { key: "delete", items: delete }]
+        question: if is_deleting { .Some(question) } else { .None }
+    }
+}
+
+priv fn form(draft: Draft) -> native_screens.Screen<Msg, Field> {
+    let item = draft.item
+    let fields: Vec<native_screens.Item<Msg, Field>> = [
+        native_screens.Item { key: "title", label: "Title", control: .Text { to: .Title, value: item.title.clone(), hint: "", writes: .Words } }
+        native_screens.Item { key: "due", label: "Due", control: .Time { to: .Due, seconds: item.due, is_optional: true } }
+        native_screens.Item { key: "done", label: "Done", control: .Switch { to: .Done, on: item.is_done } }
+    ]
+    native_screens.Screen {
+        key: "form", title: if item.id == 0 { "New item" } else { "Edit item" }, notice: draft.notice.clone()
+        close: .Some(native_screens.Button { key: "cancel", label: "Cancel", role: .Cancel, press: .Cancel })
+        action: .Some(native_screens.Button { key: "save", label: "Save", role: .Confirm, press: .Save })
+        sections: [native_screens.Section { key: "fields", items: fields }], has_changes: draft.has_changes, submit: "save"
+        focus: if item.id == 0 { .Some(native_screens.Focus { key: "title", turn: 0 }) } else { .None }
+    }
+}
+
+/// Such as `2026-03-01 14:05`.
+priv fn time_text(at: i64) -> str needs { Clock } {
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, Clock.offset(at)), "%Y-%m-%d %H:%M")
+}
+
+/// Where the open item is in the list.
+priv fn State.opened(s: State) -> Option<u64> {
+    let id = s.open ?? return .None
+    for i in 0..s.items.len() { if s.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+// What happens.
+
+/// What the phone calls with the key of what the person used, and what that holds now.
+pub fn State.use(mut s: State, key: str, value: str) needs { Clock } {
+    let used = s.screens().used(key, value) ?? return
+    if used is .Pressed(msg) { return s.on(msg) }
+    let .Some(draft) = s.draft.clone() else { return }
+    match used {
+        .Pressed(_) => (),
+        .Wrote { text, .. } => draft.item.title = text.clone(),
+        .Chose { number, .. } => draft.item.due = number,
+        .Switched { on, .. } => draft.item.is_done = on,
+    }
+    draft.has_changes = true
+    s.draft = .Some(draft)
+}
+
+pub fn State.on(mut s: State, msg: Msg) {
+    match msg {
+        .Open(id) => s.open = .Some(id),
+        .Back => s.open = .None,
+        .Add => s.draft = .Some(Draft { item: Item { id: 0, title: "" } }),
+        .Edit => { if s.opened() is .Some(i) { s.draft = .Some(Draft { item: s.items[i].clone() }) } }
+        .Cancel => s.draft = .None,
+        .Save => s.save(),
+        .AskToDelete => s.is_deleting = true,
+        .Keep => s.is_deleting = false,
+        .Delete => {
+            if s.open is .Some(id) { s.items.retain { item => item.id != id } }
+            s.is_deleting = false
+            s.open = .None
+        }
+    }
+}
+
+priv fn State.save(mut s: State) {
+    let .Some(draft) = s.draft.clone() else { return }
+    draft.item.title = draft.item.title.trim()
+    if draft.item.title.is_empty() {
+        draft.notice = "Enter a title."
+        s.draft = .Some(draft)
+        return
+    }
+    s.draft = .None
+    if s.opened() is .Some(i) {
+        s.items[i] = draft.item.clone()
+    } else {
+        s.last_id += 1
+        draft.item.id = s.last_id
+        s.items.push(draft.item.clone())
+    }
+}

@@ -1,0 +1,38 @@
+/// The MCP tools, which let an assistant use the same model functions.
+namespace bookshelf.loans
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        youngblood.mcp.describe("list_loans", "List loans", .Reads, "Lists the loans.", "", [])?,
+        youngblood.mcp.describe("create_loan", "Create a loan", .Adds,
+            "Saves a new loan. Check list_loans first.",
+            r#""borrower":{"type":"string"},"is_returned":{"type":"boolean"},"book_id":{"type":"integer","description":"An id from list_books"}"#, ["borrower", "book_id"])?,
+        youngblood.mcp.describe("update_loan", "Update a loan", .Replaces,
+            "Changes a loan. Leave a field out to keep its current value.",
+            r#""id":{"type":"integer","description":"An id from list_loans"},"changes":{"type":"object","properties":{"borrower":{"type":"string"},"is_returned":{"type":"boolean"},"book_id":{"type":"integer","description":"An id from list_books"},"updated_at":{"type":"integer","description":"What list_loans said. The change is refused if the loan has changed since."}},"additionalProperties":false}"#, ["id", "changes"])?,
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LoanChanges { id: i64, changes: LoanUpdate }
+
+pub fn call_tool(call: mcp.Tool.Call) -> mcp.Tool.Result
+    needs { sql.Db }
+    fails { youngblood.Refusal, std.json.Bad, sql.Error }
+{
+    match call.name {
+        "list_loans" => youngblood.mcp.answer(loan_list(list_loans()?)),
+        "create_loan" => {
+            let args = call.decode<NewLoan>()?
+            let input = LoanInput { borrower: args.borrower, is_returned: args.is_returned, book_id: .Some(args.book_id) }
+            youngblood.mcp.answer(loan_json(create_loan(input)?))
+        }
+        "update_loan" => {
+            let args = call.decode<LoanChanges>()?
+            let old = get_loan(args.id)?
+            youngblood.mcp.answer(loan_json(update_loan(old.id, .Some(args.changes.updated_at ?? old.updated_at), merged(move old, move args.changes))?))
+        }
+        _ => fail youngblood.missing("There is no such tool."),
+    }
+}

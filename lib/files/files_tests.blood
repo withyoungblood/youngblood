@@ -1,0 +1,327 @@
+/// Files through the whole app, from a form or an API request to the disk, which is in memory here.
+namespace youngblood.files
+
+priv const SITE: str = "http://localhost"
+priv const PNG: str = "\u{1}pixels" // stands in for the bytes after an image's first eight
+
+/// An app where a person keeps pictures. Its form also takes a title, which has to be filled in. It has a gallery too, and
+/// `is_open` lets everyone read that.
+priv layer PicturesApp(is_open: bool): youngblood.App needs { sql.Db } {
+    fn info() -> youngblood.AppInfo { youngblood.AppInfo { id: "pictures", name: "Pictures", about: "", max_file_bytes: 100_000 } }
+    fn migrations() -> Vec<sql.Migration> { migrations() }
+    fn resources(mut _parts: youngblood.api.Components) -> Vec<youngblood.Resource> fails { mcp.Error } {
+        [youngblood.Resource {
+            name: "pictures",
+            pages: [youngblood.web.Page { action: "save", method: .Post, path: "/pictures", takes_files: true }],
+            admin: [youngblood.admin.Table { table: "pictures", singular: "picture", plural: "pictures", title: "title" }],
+        }, youngblood.Resource {
+            name: "gallery", visitors_can_read: is_open, visitors_can_open_files: is_open,
+            live: [youngblood.live.Watched { table: "gallery", everyone: is_open }],
+            admin: [youngblood.admin.Table { table: "gallery", singular: "exhibit", plural: "gallery" }],
+        }]
+    }
+    fn show(_resource: str, _action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer fails { youngblood.Refusal, sql.Error } {
+        let title = youngblood.web.field(req, "title")
+        let file = youngblood.web.file_field(req, "file_id", "File")?
+        if title.is_empty() { fail youngblood.invalid("Enter a title.") }
+        if file is .Some(id) { check(viewer, id)? }
+        let _ = sql"INSERT INTO pictures(owner_id, title, file_id) VALUES(${viewer.id}, $title, $file)".exec()?
+        .Redirect { path: "/" }
+    }
+    fn answer(_resource: str, _action: str, _req: http.Request, _viewer: youngblood.User) -> http.Response fails { youngblood.Refusal, sql.Error } { http.Response.no_content() }
+    fn call_tool(_resource: str, _call: mcp.Tool.Call, _viewer: youngblood.User) -> mcp.Tool.Result fails { youngblood.Refusal, std.json.Bad, sql.Error } { mcp.Tool.Result.error("") }
+    fn admin_clean(_table: str, _column: str, value: str) -> str fails { youngblood.Refusal } { value.clone() }
+}
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "youngblood_1", up: youngblood.MIGRATION_1 },
+        sql.Migration { version: 2, name: "youngblood_2", up: youngblood.MIGRATION_2 },
+        sql.Migration { version: 3, name: "youngblood_3", up: youngblood.MIGRATION_3 },
+        sql.Migration { version: 4, name: "youngblood_4", up: youngblood.MIGRATION_4 },
+        sql.Migration { version: 5, name: "pictures", up: "CREATE TABLE pictures (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT NOT NULL, file_id INTEGER REFERENCES files(id))" },
+        sql.Migration { version: 6, name: "gallery", up: "CREATE TABLE gallery (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, image_id INTEGER REFERENCES files(id), notes_id INTEGER REFERENCES files(id))" },
+    ]
+}
+
+priv fn png() -> Vec<u8> {
+    let made: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    for b in std.bytes.of_str(PNG) { made.push(b) }
+    made
+}
+
+/// Creates a person and returns their access token.
+priv fn token_for(name: str) -> str
+    needs { sql.Db, std.sys.Random }
+    fails { youngblood.accounts.UserError, youngblood.accounts.AccessTokenError, youngblood.accounts.AuthUnavailable, sql.Error }
+{
+    let user = youngblood.accounts.create_user("$name@example.com", name)?
+    youngblood.accounts.create_access_token("pictures", user.id, "Test")?.value
+}
+
+/// Signs up and returns the `Cookie` header.
+priv fn join(name: str) -> str needs { youngblood.accounts.Auth } fails { youngblood.accounts.UserError, youngblood.accounts.PasswordError, youngblood.accounts.AuthUnavailable, sql.Error } {
+    "pictures_session=${youngblood.accounts.Auth.sign_up("$name@example.com", name, "correct horse battery")?.value}"
+}
+
+priv fn send(method: http.Method, path: str, headers: [(str, str)], body: [u8]) -> http.ClientResponse
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    let request = http.ClientRequest.new(method, "$SITE$path")
+    for h in headers { request = request.with_header(h.0, h.1)? }
+    http.Call.execute(if body.is_empty() { request } else { request.with_bytes_body(std.slice.to_vec(body)) })?
+}
+
+/// Sends the form with a title, and a file when `file_name` isn't empty.
+priv fn send_form(cookie: str, title: str, file_name: str, content: [u8], extra: str) -> http.ClientResponse
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    let body = std.bytes.Bytes.new()
+    body.push_str("--x\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n$title\r\n")
+    body.push_str(extra)
+    body.push_str("--x\r\nContent-Disposition: form-data; name=\"file_id\"; filename=\"$file_name\"\r\nContent-Type: text/html\r\n\r\n")
+    body.push_bytes(content)
+    body.push_str("\r\n--x--\r\n")
+    send(.Post, "/pictures", [("Cookie", cookie.clone()), ("Origin", SITE.clone()), ("Content-Type", "multipart/form-data; boundary=x")], body.view_of())?
+}
+
+priv fn text(answer: http.ClientResponse) -> str { std.bytes.to_str(answer.body) ?? "" }
+
+test "a form stores a file that only its owner can open" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.MemoryWith(migrations: migrations()), PicturesApp(false),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            assert youngblood.unlisted_tables()?.is_empty()
+            let ada = join("ada")?
+            let grace = join("grace")?
+            let long = std.text.repeat("50% & more=", 7_000) // large enough to be checked before it is read
+            assert send_form(ada, long, "C:\\me\\a %22b%22.png", png(), "")?.status == 303
+            assert sql"SELECT title FROM pictures WHERE file_id = 1".scalar<str>()? == long
+
+            let mine = send(.Get, "/files/1", [("Cookie", ada.clone())], [])?
+            assert mine.status == 200
+            assert mine.body == png()
+            assert mine.header("content-type") == .Some("image/png")
+            assert mine.header("content-disposition") == .Some("inline; filename*=UTF-8''a%20%22b%22.png")
+            assert mine.header("x-content-type-options") == .Some("nosniff")
+            assert send(.Get, "/files/1", [], [])?.status == 303
+            let hidden = send(.Get, "/files/1", [("Cookie", grace.clone())], [])?
+            assert hidden.status == 404
+            assert text(hidden) == text(send(.Get, "/files/99", [("Cookie", grace.clone())], [])?)
+
+            // Someone else's file can't be put in a record, whichever field names it.
+            for name in ["file_id", "file_id.kept"] {
+                let named = "--x\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n1\r\n"
+                assert send_form(grace, "Mine now", "", [], named)?.status == 422
+            }
+            let kept = "--x\r\nContent-Disposition: form-data; name=\"file_id.kept\"\r\n\r\n1\r\n"
+            assert send_form(ada, "Kept", "", [], kept)?.status == 303
+            assert send_form(ada, "Removed", "", [], "$kept--x\r\nContent-Disposition: form-data; name=\"file_id.remove\"\r\n\r\n1\r\n")?.status == 303
+            assert sql"SELECT group_concat(title || coalesce(file_id, '-')) FROM pictures WHERE id > 1".scalar<str>()? == "Kept1,Removed-"
+        }
+    }
+}
+
+test "files of the wrong size or type are refused, and a page can't be passed off as an image" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.MemoryWith(migrations: migrations()), PicturesApp(false),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let large = std.bytes.of_str(std.text.repeat("x", 100_001))
+            assert text(send_form(ada, "Large", "a.txt", large, "")?).contains("The limit is 97 KB.")
+            assert send_form(ada, "Larger", "a.txt", std.bytes.of_str(std.text.repeat("x", 200_001)), "")?.status == 413
+            assert send_form(ada, "Program", "a.png", [127, 69, 76, 70, 0], "")?.status == 422
+            assert send_form(ada, "Empty", "a.png", [], "")?.status == 422
+            assert sql"SELECT count(*) FROM files".scalar<i64>()? == 0
+            assert !std.sys.Fs.exists("files")?
+
+            assert send_form(ada, "Page", "a.png", std.bytes.of_str("<script>alert(1)</script>"), "")?.status == 303
+            let page = send(.Get, "/files/1", [("Cookie", ada.clone())], [])?
+            assert page.header("content-type") == .Some("text/plain; charset=utf-8")
+            assert (page.header("content-disposition") ?? "").starts_with("attachment;")
+
+            let cut = send(.Post, "/pictures", [("Cookie", ada.clone()), ("Origin", SITE.clone()), ("Content-Type", "multipart/form-data; boundary=x")], std.bytes.of_str("--x\r\n"))?
+            assert cut.status == 422
+        }
+    }
+}
+
+test "an app uploads and downloads with a token" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.MemoryWith(migrations: migrations()), PicturesApp(false),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = [("Authorization", "Bearer ${token_for("ada")?}")]
+            let grace = [("Authorization", "Bearer ${token_for("grace")?}")]
+            let made = send(.Post, "/api/v1/files?name=a%20b.png", ada, png())?
+            assert made.status == 201
+            let file = std.json.decode<FileJson>(text(made))?
+            assert file.name == "a b.png" && file.media_type == "image/png" && file.size == png().len().to_i64()
+            assert text(send(.Get, "/api/v1/files/1", ada, [])?) == text(made)
+            assert send(.Get, "/api/v1/files/1/content", ada, [])?.body == png()
+            for path in ["/api/v1/files/1", "/api/v1/files/1/content"] {
+                assert send(.Get, path, grace, [])?.status == 404
+                assert send(.Get, path, [], [])?.status == 401
+            }
+            assert send(.Post, "/api/v1/files?name=a.png", [], png())?.status == 401
+            assert send(.Post, "/api/v1/files", ada, png())?.status == 422
+            assert send(.Post, "/api/v1/files?name=a.txt", ada, std.bytes.of_str(std.text.repeat("x", 100_001)))?.status == 413
+            let document = youngblood.api.openapi(plan)
+            for part in ["files_upload", "application/octet-stream", "\"in\":\"query\""] { assert document.contains(part) }
+        }
+    }
+}
+
+test "everyone can open a file while a record that everyone can read holds it" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.MemoryWith(migrations: migrations()), PicturesApp(true),
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = [("Authorization", "Bearer ${token_for("ada")?}")]
+            let grace = [("Authorization", "Bearer ${token_for("grace")?}")]
+            let nobody: Vec<(str, str)> = []
+            let alan = [("Cookie", join("alan")?)]
+            // The first is in the gallery, the second in a private picture, and the third in nothing.
+            for name in ["shown.png", "private.png", "unused.png"] { assert send(.Post, "/api/v1/files?name=$name", ada, png())?.status == 201 }
+            assert send(.Post, "/api/v1/files?name=page.png", ada, std.bytes.of_str("<script>alert(1)</script>"))?.status == 201
+            let _ = sql"INSERT INTO gallery(owner_id, image_id, notes_id) VALUES(1, 1, 4)".exec()?
+            let _ = sql"INSERT INTO pictures(owner_id, title, file_id) VALUES(1, 'Private', 2)".exec()?
+
+            let answers = [
+                send(.Get, "/files/1", nobody, [])?, send(.Get, "/files/1", alan, [])?,
+                send(.Get, "/api/v1/files/1/content", nobody, [])?, send(.Get, "/api/v1/files/1/content", grace, [])?,
+            ]
+            for shown in answers {
+                assert shown.status == 200 && shown.body == png()
+                // Nothing on the way may keep a copy, because the file can become private again.
+                assert shown.header("cache-control") == .Some("no-store")
+                assert shown.header("x-content-type-options") == .Some("nosniff")
+            }
+            assert text(send(.Get, "/api/v1/files/1", [], [])?).contains("\"shown.png\"")
+            assert send(.Get, "/api/v1/files/1", [("Authorization", "Bearer ended")], [])?.status == 401
+            let markup = send(.Get, "/files/4", [], [])?
+            assert markup.header("content-type") == .Some("text/plain; charset=utf-8")
+            assert (markup.header("content-disposition") ?? "").starts_with("attachment;")
+
+            assert hides_from_others([2, 3], grace)?
+            // Opening a file doesn't let someone else hold it, which would keep it open.
+            assert send_form(alan[0].1, "Mine now", "", [], "--x\r\nContent-Disposition: form-data; name=\"file_id\"\r\n\r\n1\r\n")?.status == 422
+            assert send(.Post, "/api/v1/files?name=a.png", [], png())?.status == 401
+
+            // Every way to take it out of the gallery closes it, but not for its owner.
+            let _ = sql"UPDATE gallery SET image_id = 3".exec()?
+            assert hides_from_others([1, 2], grace)?
+            assert send(.Get, "/files/3", [], [])?.status == 200
+            let _ = sql"DELETE FROM gallery".exec()?
+            assert hides_from_others([1, 2, 3, 4], grace)?
+            assert send(.Get, "/api/v1/files/1/content", ada, [])?.status == 200
+        }
+    }
+}
+
+test "a gallery that is private again keeps its files private" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.MemoryWith(migrations: migrations()), PicturesApp(false),
+    } {
+        let plan = youngblood.Plan.load()?
+        assert plan.open_file_tables().is_empty()
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = [("Authorization", "Bearer ${token_for("ada")?}")]
+            let grace = [("Authorization", "Bearer ${token_for("grace")?}")]
+            assert send(.Post, "/api/v1/files?name=a.png", ada, png())?.status == 201
+            let _ = sql"INSERT INTO gallery(owner_id, image_id) VALUES(1, 1)".exec()?
+            for path in ["/api/v1/files/1", "/api/v1/files/1/content"] {
+                assert send(.Get, path, grace, [])?.status == 404
+                assert send(.Get, path, [], [])?.status == 401
+            }
+            assert send(.Get, "/files/1", [], [])?.status == 303
+        }
+    }
+}
+
+/// Whether visitors and someone else get the same answers for these files as for one that doesn't exist.
+priv fn hides_from_others(ids: Vec<i64>, other: [(str, str)]) -> bool needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let nobody: Vec<(str, str)> = []
+    let someone = std.slice.to_vec(other)
+    for id in ids {
+        for ending in ["", "/content"] {
+            for who in [nobody.clone(), someone.clone()] {
+                let hidden = send(.Get, "/api/v1/files/$id$ending", who, [])?
+                if hidden.status != 404 || text(hidden) != text(send(.Get, "/api/v1/files/99$ending", who, [])?) { return false }
+            }
+        }
+        if send(.Get, "/files/$id", nobody, [])?.header("location") != .Some("/sign-in") { return false }
+    }
+    true
+}
+
+test "files that no record holds are removed after a day, and those of a deleted person at once" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: migrations()), Storage.Disk("files"), std.sys.MemFs,
+    } {
+        let ada = youngblood.accounts.create_user("ada@example.com", "Ada")?
+        let grace = youngblood.accounts.create_user("grace@example.com", "Grace")?
+        for name in ["held", "old", "new"] { let _ = store(ada, name, png(), 1_000)? }
+        let _ = store(grace, "hers", png(), 1_000)?
+        let _ = sql"INSERT INTO pictures(owner_id, title, file_id) VALUES(1, 'a', 1), (2, 'b', 4)".exec()?
+        let _ = sql"UPDATE files SET created_at = unixepoch() - 90000 WHERE name != 'new'".exec()?
+        std.sys.Fs.write("files/notes.txt", std.bytes.of_str("not ours"))?
+        remove_unused()?
+        assert sql"SELECT group_concat(name) FROM files".scalar<str>()? == "held,new,hers"
+        assert std.sys.Fs.list("files")?.len() == 4
+        let _ = sql"DELETE FROM users WHERE id = ${grace.id}".exec()?
+        remove_unused()?
+        assert std.sys.Fs.list("files")?.len() == 3
+        assert download(ada, 1)?.status == 200
+    }
+}
+
+test "the types of files are read from their content" {
+    assert type_of(png()) == .Some("image/png")
+    assert type_of(b"GIF89a") == .Some("image/gif")
+    assert type_of(b"RIFF1234WEBPVP8 ") == .Some("image/webp")
+    assert type_of(b"%PDF-1.7") == .Some("application/pdf")
+    assert type_of(b"RIFF") == .Some("text/plain")
+    assert type_of(b"a\x00b").is_none()
+    assert type_of(b"\xff\xfe").is_none()
+    assert size_text(10_485_760) == "10 MB" && size_text(1_600_000) == "1.5 MB"
+}

@@ -1,0 +1,22 @@
+#!/bin/bash
+# Builds the Blood code for Xcode, which runs this before it compiles App/main.m.
+#
+# Leaves BloodApp.h and libchecklist.a in $DERIVED_FILE_DIR, and Screens.h and libNativeScreens.a from the package native_screens.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+command -v blood > /dev/null || { echo "error: Blood isn't installed. See https://blood-lang.org"; exit 1; }
+cd "$SRCROOT/.."
+out="$DERIVED_FILE_DIR"
+mkdir -p "$out"
+
+target=ios-arm64
+swift_target="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET"
+if [ "$PLATFORM_NAME" = iphonesimulator ]; then target=ios-sim-arm64 swift_target="$swift_target-simulator"; fi
+# Xcode's own settings would reach the compilers.
+clean() { env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" DEVELOPER_DIR="$DEVELOPER_DIR" ${BLOOD_PKG_ALLOW_LOCAL:+BLOOD_PKG_ALLOW_LOCAL=1} "$@"; }
+
+screens="$(clean ./screens-folder)"
+cp -p "$screens/ios/Screens.h" "$out/"
+clean xcrun --sdk "$PLATFORM_NAME" swiftc -swift-version 5 -O -wmo -parse-as-library -target "$swift_target" \
+    -module-name NativeScreens -emit-library -static -o "$out/libNativeScreens.a" "$screens/ios/Screens.swift"
+clean blood build checklist --emit staticlib --release --target $target --emit-header "$out/BloodApp.h" -o "$out/libchecklist.a"

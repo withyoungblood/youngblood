@@ -1,0 +1,49 @@
+# Where `youngblood deploy` puts the app. It uses Kamal: https://kamal-deploy.org/docs/configuration/overview/
+#
+# This file is in Git, so keep passwords out of it. They go in .kamal/secrets.
+
+service: bookshelf
+image: bookshelf
+
+servers:
+  web:
+    # Use one server only. The SQLite file is on it.
+    - 192.0.2.1
+
+# Kamal signs in as root. For another user:
+# ssh:
+#   user: ubuntu
+
+# The domain has to point to the server. Kamal gets the certificate for https.
+proxy:
+  ssl: true
+  host: bookshelf.example.com
+  app_port: 12080
+
+env:
+  clear:
+    BOOKSHELF_URL: https://bookshelf.example.com
+    # Stop visitors from creating accounts:
+    # BOOKSHELF_SIGN_UP: closed
+    # Let the pages of other websites use the JSON API:
+    # BOOKSHELF_API_ORIGINS: https://game.example
+    # Send email through a provider. For the password, add BOOKSHELF_SMTP_PASSWORD below secret, and in .kamal/secrets:
+    # BOOKSHELF_SMTP_HOST: smtp.example.com
+    # BOOKSHELF_SMTP_USER: apikey
+    # BOOKSHELF_MAIL_FROM: app@example.com
+  # secret:
+  #   - BOOKSHELF_SMTP_PASSWORD
+
+# The database and the uploaded files stay here when a new version starts. Back them up.
+volumes:
+  - bookshelf_data:/data
+
+builder:
+  # Use arm64 for a server with an ARM processor.
+  arch: amd64
+  secrets:
+    - GITHUB_TOKEN
+
+# The image goes from this computer to the server over SSH. You need no account for a registry.
+registry:
+  server: localhost:5555

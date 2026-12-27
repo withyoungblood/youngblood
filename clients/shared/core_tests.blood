@@ -1,0 +1,72 @@
+/// The requests that leave for the server, and what is made of its answers.
+namespace youngblood.client
+
+const SERVER: str = "http://localhost:12080"
+
+test "passwords only travel over https, or within this computer" {
+    assert server_address("https://shop.example/") == .Some("https://shop.example")
+    assert server_address(" http://localhost:12080 ") == .Some("http://localhost:12080")
+    for unsafe in ["http://shop.example", "http://localhost.example.com", "http://localhost@example.com", "https://shop.example/app", "shop.example", ""] {
+        assert server_address(unsafe) is .None
+    }
+}
+
+test "records are read by their fields, with the token, and new fields are ignored" {
+    provide { http.Client.Stub(.empty()), Core.Http(SERVER.clone()) } {
+        http.ClientStubCtrl.on_get("/api/v1/books", 200,
+            r#"{"books":[{"id":1,"title":"Emma","about":"","pages":400,"is_read":false,"due_at":null,"author_id":4,"colour":"red"}]}"#)
+        let records = Core.list("abc", shop().resources[0])?
+        assert records.len() == 1 && records[0].id == 1
+        assert records[0].values == [.Text("Emma"), .Text(""), .Number(400), .Flag(false), .Empty, .Number(4)]
+        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Bearer abc")
+    }
+}
+
+test "an update sends its fields as JSON" {
+    provide { http.Client.Stub(.empty()), Core.Http(SERVER.clone()) } {
+        http.ClientStubCtrl.on(.Patch, .Exact { path: "/api/v1/authors/4" }, 200, r#"{"id":4,"name":"\"G\""}"#)
+        let changes: Vec<Change> = [Change { column: "name", value: .Text("\"G\"") }, Change { column: "born_at", value: .Empty }, Change { column: "is_read", value: .Flag(true) }]
+        assert Core.update("abc", shop().resources[1], 4, changes)?.values == [.Text("\"G\"")]
+        assert http.ClientStubCtrl.requests()[0].body is .Json { data } && data == r#"{"name":"\"G\"","born_at":null,"is_read":true}"#
+    }
+}
+
+test "failures are told apart" {
+    provide { http.Client.Stub(.empty()), Core.Http(SERVER.clone()) } {
+        let books = shop().resources[0]
+        assert (try Core.list("abc", books)) is .Err(.Unreachable) // the stub has no answer for it
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/api/v1/sessions" }, 401, "{}")
+        http.ClientStubCtrl.on_get("/api/v1/books", 401, "{}")
+        http.ClientStubCtrl.on_get("/api/v1/authors", 200, "<html>")
+        http.ClientStubCtrl.on(.Delete, .Exact { path: "/api/v1/books/1" }, 404, "{}")
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/api/v1/books" }, 422, r#"{"title":"No","status":422,"detail":"Enter a title."}"#)
+        assert (try Core.sign_in("ada@example.com", "wrong")) is .Err(.WrongPassword)
+        assert (try Core.list("abc", books)) is .Err(.SignedOut)
+        assert (try Core.list("abc", shop().resources[1])) is .Err(.Unexpected)
+        assert (try Core.delete("abc", books, 1)) is .Err(.NotFound)
+        assert (try Core.create("abc", books, [])) is .Err(.Refused { why }) && why == "Enter a title."
+    }
+}
+
+test "times follow the clock of the person, across a change to summer time" {
+    let stockholm = Zone { changes: [ZoneChange { from_seconds: 0, offset: 3600 }, ZoneChange { from_seconds: 1_774_746_000, offset: 7200 }] }
+    assert stockholm.text(1_774_745_999) == "2026-03-29 01:59"
+    assert stockholm.text(1_774_746_000) == "2026-03-29 03:00"
+    for at in [1_774_742_400i64, 1_774_746_000, 1_800_000_000] { assert stockholm.parse(stockholm.text(at)) == .Some(at) }
+    assert Zone {}.text(0) == "1970-01-01 00:00 UTC"
+    assert Zone {}.parse("2024-02-29T12:30") == .Some(1_709_209_800)
+    for wrong in ["2026-02-29 10:00", "2026-13-01 10:00", "2026-01-01", "2026-01-01 24:00", "-1-01-01 10:00"] { assert Zone {}.parse(wrong) is .None }
+}
+
+test "a server that doesn't say whether it has accounts has them" {
+    for (answer, has_accounts, opened) in [
+        (r#"{"id":"shop","name":"Shop","about":"","open_sign_up":true,"min_password_chars":12}"#, true, 0u64),
+        (r#"{"id":"shop","name":"Shop","has_accounts":false,"visitors_can_read":["books"],"open_sign_up":false}"#, false, 1u64),
+    ] {
+        provide { http.Client.Stub(.empty()), Core.Http(SERVER.clone()) } {
+            http.ClientStubCtrl.on_get("/api/v1/app", 200, answer)
+            let about = Core.about()?
+            assert about.has_accounts == has_accounts && about.visitors_can_read.len() == opened
+        }
+    }
+}

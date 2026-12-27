@@ -1,0 +1,257 @@
+/// Answers as text for a person, or as JSON for a program.
+///
+/// Stored text comes from strangers, so nothing in it may move the cursor, change colours or reorder a line in the
+/// terminal of the person who looks at it. All text goes through `one_line` or `paragraphs` first.
+namespace youngblood.console
+
+/// Text columns don't get narrower than this to make a table fit.
+priv const NARROWEST: u64 = 12
+priv const GAP: u64 = 2
+priv const LINE_SEPARATOR: u32 = 0x2028
+priv const PARAGRAPH_SEPARATOR: u32 = 0x2029
+
+/// Text for a terminal that is `width` characters wide, without a line break at the end. A width of 0 means no limit.
+pub fn as_text(answer: Answer, width: u64) -> str {
+    match answer {
+        .Rows { columns, rows, more, noun } => rows_text(columns, rows, more, noun, width),
+        .Record { columns, cells } => record_text(columns, cells),
+        .Number(n) => "$n",
+        .Changed { count } => "${counted(count, "record")} changed",
+        .Said(text) => paragraphs(text),
+    }
+}
+
+/// Compact JSON on one line. Times are Unix seconds, like in the JSON API.
+pub fn as_json(answer: Answer) -> str {
+    let value: std.json.Value = match answer {
+        .Rows { columns, rows, .. } => {
+            let names = unique_names(columns)
+            youngblood.api.list([object(names, row) for row in rows])
+        },
+        .Record { columns, cells } => object(unique_names(columns), cells),
+        .Number(n) => std.json.Value.from_i64(n),
+        .Changed { count } => object(["changed"], [Cell.Number(count)]),
+        .Said(text) => object(["message"], [Cell.Text(text.clone())]),
+    }
+    escaped(value.encode())
+}
+
+// Tables
+
+priv fn rows_text(columns: Vec<str>, rows: Vec<Vec<Cell>>, more: bool, noun: str, width: u64) -> str {
+    if rows.is_empty() { return "No ${noun}s." }
+    let names = [one_line(name) for name in columns]
+    let texts = [[one_line(cell_text(cell_at(row, i))) for i in 0..names.len()] for row in rows]
+    let shown = match column_widths(names, rows, texts, width) {
+        .Some(widths) => table(names, texts, widths),
+        .None => blocks(names, texts, width),
+    }
+    "$shown\n\n${summary(rows.len(), more, noun)}"
+}
+
+priv fn summary(count: u64, more: bool, noun: str) -> str {
+    let rows = counted(count.to_i64(), noun)
+    if more { "$rows. There are more. To see them, add a larger limit or an offset." } else { rows }
+}
+
+/// The width of each column, or nothing when the table can't fit. Only text gets cut, the widest column first.
+priv fn column_widths(names: Vec<str>, rows: Vec<Vec<Cell>>, texts: Vec<Vec<str>>, width: u64) -> Option<Vec<u64>> {
+    let widths = [std.text.str_width(name) for name in names]
+    for row in texts {
+        for i in 0..widths.len() { widths[i] = std.num.max(widths[i], std.text.str_width(row[i])) }
+    }
+    if width == 0 { return .Some(widths) }
+    let least = widths.clone()
+    for i in 0..widths.len() {
+        if rows.any({ row => cell_at(row, i) is .Text(_) }) {
+            least[i] = std.num.min(widths[i], NARROWEST)
+            widths[i] = std.num.min(widths[i], std.num.max(width, NARROWEST))
+        }
+    }
+    if table_width(least) > width { return .None }
+    while table_width(widths) > width {
+        let widest: Option<u64> = .None
+        for i in 0..widths.len() {
+            if widths[i] > least[i] && (widest is .None || widths[i] > widths[widest ?? 0]) { widest = .Some(i) }
+        }
+        let .Some(i) = widest else { return .None }
+        widths[i] = widths[i] - 1
+    }
+    .Some(widths)
+}
+
+priv fn table_width(widths: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for width in widths { total = total + width + GAP }
+    total - std.num.min(total, GAP)
+}
+
+priv fn table(names: Vec<str>, texts: Vec<Vec<str>>, widths: Vec<u64>) -> str {
+    let lines: Vec<str> = [table_line(names, widths), table_line([std.text.repeat("─", width) for width in widths], widths)]
+    for row in texts { lines.push(table_line(row, widths)) }
+    std.text.join(lines, "\n")
+}
+
+/// Pads before a cell and not after it, so that no line ends in spaces.
+priv fn table_line(texts: Vec<str>, widths: Vec<u64>) -> str {
+    let line = ""
+    let missing: u64 = 0
+    for i in 0..widths.len() {
+        let text = shortened(texts[i], widths[i])
+        if !text.is_empty() {
+            line.push(std.text.repeat(" ", missing))
+            line.push(text)
+            missing = 0
+        }
+        missing = missing + widths[i] - std.num.min(widths[i], std.text.str_width(text)) + GAP
+    }
+    line
+}
+
+priv fn blocks(names: Vec<str>, texts: Vec<Vec<str>>, width: u64) -> str {
+    let records = [
+        std.text.join([shortened("${names[i]}: ${row[i]}", width) for i in 0..names.len()], "\n") for row in texts
+    ]
+    std.text.join(records, "\n\n")
+}
+
+/// `text` in at most `width` characters of the terminal, with `…` where it was cut.
+priv fn shortened(text: str, width: u64) -> str {
+    if std.text.str_width(text) <= width { return text.clone() }
+    if width == 0 { return "" }
+    let end: u64 = 0
+    let used: u64 = 1
+    while end < text.len() {
+        let next = std.text.next_grapheme(text, end)
+        used = used + std.text.str_width(text[end..next])
+        if used > width { break }
+        end = next
+    }
+    "${text[0..end]}…"
+}
+
+// Records
+
+priv fn record_text(columns: Vec<str>, cells: Vec<Cell>) -> str {
+    let names = [one_line(name) for name in columns]
+    let widest: u64 = 0
+    for name in names { widest = std.num.max(widest, std.text.str_width(name)) }
+    let indent = std.text.repeat(" ", widest + GAP)
+    let lines: Vec<str> = []
+    for i in 0..names.len() {
+        let parts = paragraphs(cell_text(cell_at(cells, i))).split("\n")
+        for at in 0..parts.len() {
+            lines.push(if parts[at].is_empty() && at > 0 { "" } else if at > 0 { "$indent${parts[at]}" } else {
+                table_line([names[i].clone(), parts[at].clone()], [widest, std.text.str_width(parts[at])])
+            })
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// Cells
+
+/// SQL decides how many cells there are, so a missing one is empty and not a crash.
+priv fn cell_at(cells: Vec<Cell>, i: u64) -> Cell { cells.get_cloned(i) ?? Cell.Null }
+
+priv fn cell_text(cell: Cell) -> str {
+    match cell {
+        .Null => "null",
+        .Flag(on) => "$on",
+        .Number(n) => "$n",
+        .Real(x) => {
+            let text = ""
+            std.text.push_f64_shortest(mut text, x)
+            text
+        },
+        .Text(text) => text.clone(),
+        .Time(seconds) => time_text(seconds),
+        .Binary { bytes } => counted(bytes.to_i64(), "byte"),
+    }
+}
+
+/// Years outside 1700 to 2200 don't fit in a timestamp, and are shown as the plain number.
+priv fn time_text(seconds: i64) -> str {
+    if seconds < -8_520_336_000 || seconds > 7_258_118_400 { return "$seconds" }
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 }, 0), "%Y-%m-%d %H:%M:%S")
+}
+
+priv fn counted(count: i64, noun: str) -> str { if count == 1 { "1 $noun" } else { "$count ${noun}s" } }
+
+// Text from strangers
+
+priv fn one_line(text: str) -> str { harmless(text, " ", " ") }
+
+/// Keeps tabs and line breaks, except line breaks at the end.
+priv fn paragraphs(text: str) -> str {
+    let clean = harmless(text, "\n", "\t")
+    let end = clean.len()
+    while end > 0 && clean.byte(end - 1) == 10 { end = end - 1 }
+    clean[0..end].clone()
+}
+
+priv fn harmless(text: str, line_break: str, tab: str) -> str {
+    let clean = ""
+    let after_return = false
+    for c in text.chars() {
+        if c == 9 {
+            clean.push(tab)
+        } else if c == 10 && after_return {
+            // The return before it was the line break.
+        } else if c == 10 || c == 13 || c == LINE_SEPARATOR || c == PARAGRAPH_SEPARATOR {
+            clean.push(line_break)
+        } else if is_harmful(c) {
+            clean.push("�")
+        } else {
+            std.text.push_char(mut clean, c)
+        }
+        after_return = c == 13
+    }
+    clean
+}
+
+/// Control characters, which start every escape sequence, and the ones that change the direction of the text around them.
+priv fn is_harmful(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+// JSON
+
+/// JSON allows these characters as they are, but it can end up in a terminal too. They only occur in its texts.
+priv fn escaped(json: str) -> str {
+    let clean = ""
+    for c in json.chars() {
+        if is_harmful(c) { clean.push("\\u${std.enc.hex_str([(c >> 8).to_u8(), (c & 0xff).to_u8()])}") } else { std.text.push_char(mut clean, c) }
+    }
+    clean
+}
+
+priv fn object(names: Vec<str>, cells: Vec<Cell>) -> std.json.Value {
+    youngblood.api.object([(names[i].clone(), cell_json(cell_at(cells, i))) for i in 0..names.len()])
+}
+
+priv fn cell_json(cell: Cell) -> std.json.Value {
+    match cell {
+        .Null => .Null,
+        .Flag(on) => .Bool { value: on },
+        .Number(n) | .Time(n) => std.json.Value.from_i64(n),
+        .Real(x) => if std.f64.is_finite(x) { std.json.Value.from_f64(x) } else { .Null },
+        .Text(text) => youngblood.api.text(text),
+        .Binary { bytes } => object(["bytes"], [Cell.Number(bytes.to_i64())]),
+    }
+}
+
+/// SQL can give two columns the same name. The later ones get a number that no other column has.
+priv fn unique_names(columns: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for column in columns {
+        let name = column.clone()
+        let number: u64 = 2
+        while names.contains(name) || (number > 2 && columns.contains(name)) {
+            name = "${column}_$number"
+            number = number + 1
+        }
+        names.push(name)
+    }
+    names
+}

@@ -1,0 +1,110 @@
+/// Admin accounts and sign-in. They are separate from the app's users: being one gives no access to the other.
+namespace youngblood.admin
+
+priv const SESSION_SECONDS: i64 = 43_200 // 12 hours
+priv const TOKEN_BYTES: u64 = 32
+priv const PASSWORD_BYTES: u64 = 15
+
+@derive(sql.Row)
+pub struct Admin { pub id: i64, pub email: str }
+
+@derive(sql.Row)
+priv struct AdminLogin { id: i64, password_hash: str, is_active: bool }
+
+/// Creates an admin, or gives an existing one a new password, turns it back on, signs it out everywhere and
+/// forgets its wrong passwords.
+/// Returns the generated password, which isn't stored.
+///
+/// This doesn't check who is asking. Only call it for someone who already controls the database file.
+pub fn create_admin(email: str) -> str
+    needs { AdminSite, sql.Db, std.sys.Random }
+    fails { Invalid, Unavailable, sql.Error }
+{
+    let address = clean_email(email)?
+    let password = std.enc.hex_str(std.sys.Random.bytes(PASSWORD_BYTES) ?? fail Unavailable {})
+    let hash = AdminSite.hash_password(password)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let existing = sql"SELECT id FROM admin_users WHERE email = $address".scalar_opt<i64>()?
+            let _ = sql"INSERT INTO admin_users(email, password_hash) VALUES($address, $hash) ${youngblood.db.or_update("email")} password_hash = ${youngblood.db.inserted("password_hash")}, is_active = 1".exec()?
+            let id = sql"SELECT id FROM admin_users WHERE email = $address".scalar<i64>()?
+            let _ = sql"DELETE FROM admin_sessions WHERE admin_id = $id".exec()?
+            youngblood.limits.unlock(.Admin, address)?
+            record_change(.None, if existing.is_none() { "created" } else { "edited" }, "admin_users", id, address, "password")?
+        }
+    })?
+    password
+}
+
+priv fn clean_email(raw: str) -> str fails { Invalid } {
+    let email = std.text.lower(raw.trim())
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || email.contains(" ") || email.len() > youngblood.limits.MAX_EMAIL_BYTES {
+        fail Invalid { message: "Enter an email address like name@example.com." }
+    }
+    email
+}
+
+/// Returns a session token, or `.None` when the email and password don't match an active admin.
+priv fn sign_in(email: str, password: str, client: str) -> Option<str>
+    needs { AdminSite, sql.Db, std.sys.Random }
+    fails { Unavailable, youngblood.limits.TooManyAttempts, sql.Error }
+{
+    let attempt = youngblood.limits.Attempt.new(.Admin, email, client)
+    if !attempt.is_possible() { return .None }
+    youngblood.limits.check(attempt)?
+    let address = std.text.lower(email.trim())
+    let login = sql"SELECT id, password_hash, is_active FROM admin_users WHERE email = $address".query_opt<AdminLogin>()?
+    let .Some(found) = login else {
+        // Do the same work as for a real account, so that the time taken doesn't reveal who has one.
+        let _ = try { AdminSite.hash_password("no such admin")? } catch { Invalid { .. } => "", _ => ? }
+        youngblood.limits.record_failure(attempt)?
+        return .None
+    }
+    if !AdminSite.verify_password(password, found.password_hash)? || !found.is_active {
+        youngblood.limits.record_failure(attempt)?
+        return .None
+    }
+    youngblood.limits.record_success(attempt)?
+    let token = std.enc.hex_str(std.sys.Random.bytes(TOKEN_BYTES) ?? fail Unavailable {})
+    let hash = token_hash(token)
+    let _ = sql"DELETE FROM admin_sessions WHERE expires_at <= ${youngblood.db.now()}".exec()?
+    let _ = sql"INSERT INTO admin_sessions(token_hash, admin_id, expires_at) SELECT $hash, id, ${youngblood.db.now()} + $SESSION_SECONDS FROM admin_users WHERE id = ${found.id} AND is_active = 1".exec()?
+    .Some(token)
+}
+
+priv fn current_admin(token: str) -> Option<Admin> needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(token)
+    sql"SELECT a.id, a.email FROM admin_sessions s JOIN admin_users a ON a.id = s.admin_id WHERE s.token_hash = $hash AND s.expires_at > ${youngblood.db.now()} AND a.is_active = 1".query_opt<Admin>()?
+}
+
+priv fn sign_out(token: str) needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(token)
+    let _ = sql"DELETE FROM admin_sessions WHERE token_hash = $hash".exec()?
+}
+
+/// Checks again inside a write, so that an admin who was just turned off can't finish a change.
+priv fn require_active(admin: Admin) needs { sql.Db } fails { Missing, sql.Error } {
+    if !(sql"SELECT is_active FROM admin_users WHERE id = ${admin.id}".scalar_opt<bool>()? ?? false) { fail Missing {} }
+}
+
+/// Finishes a change to an admin account.
+priv fn admin_saved(admin: Admin, id: i64, secrets: Vec<(str, str)>)
+    needs { AdminSite, sql.Db }
+    fails { Invalid, Unavailable, sql.Error }
+{
+    // Refusing this also means that there is always an active admin left.
+    if id == admin.id && sql"SELECT is_active FROM admin_users WHERE id = $id".scalar<i64>()? == 0 {
+        fail Invalid { message: "You can't turn off your own account. Ask another admin." }
+    }
+    let address = clean_email(sql"SELECT email FROM admin_users WHERE id = $id".scalar<str>()?)?
+    let _ = sql"UPDATE admin_users SET email = $address WHERE id = $id".exec()?
+    for s in secrets {
+        let hash = AdminSite.hash_password(s.1)?
+        let _ = sql"UPDATE admin_users SET password_hash = $hash WHERE id = $id".exec()?
+        let _ = sql"DELETE FROM admin_sessions WHERE admin_id = $id".exec()?
+    }
+    let _ = sql"DELETE FROM admin_sessions WHERE admin_id IN (SELECT id FROM admin_users WHERE is_active = 0)".exec()?
+}
+
+priv fn token_hash(token: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token))) }

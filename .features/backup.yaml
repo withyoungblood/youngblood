@@ -1,0 +1,22 @@
+feature_name: backup
+purpose: "youngblood backup: copies the SQLite database and the uploaded files of a deployed app to an S3 bucket all the time, with Litestream and rclone, and brings them back on an empty server."
+
+entry_points:
+  - cli/backup.blood
+  - cli/backup_templates.blood
+  - cli/backup_restore.blood
+  - cli/backup_files.blood
+
+apps:
+  - cli
+
+user_flow:
+  primary: "youngblood backup setup asks for the bucket, service, region and key → curl lists, writes, reads and deletes in the bucket → Dockerfile, config/deploy.yml and .kamal/secrets changed, key in .kamal/backup_keys → commit and youngblood deploy → Litestream starts the app and copies each change"
+  alt: "Empty server → deploy finds no /data/APP.db in the volume and a backup in the bucket → DEPLOY_TIMEOUT=900 → Litestream restores the file, then starts the app; youngblood backup restore --at TIME → dry run of Litestream in a new container says what there is → asks → stops the app → copy checked and put in place, database from before kept as APP-before-restore-*.db → app started, and the --at that undoes it is printed"
+  error: "Bucket or key doesn't work → nothing changed; the folder has a backup already → asks if it is this app's; backup unreadable on an empty server → deploy stops, and Litestream doesn't start the app; PostgreSQL or MySQL → says that it is only for SQLite"
+
+related_features:
+  - deploy (runs what this sets up, and stops the old container first, so that only one writes)
+  - command_line_tool (backup is a group of commands, like generate, and youngblood doctor says if the last change is in the bucket)
+
+notes: "Settings are <ID>_BACKUP_BUCKET, _PATH, _REGION and _ENDPOINT below env/clear. The copies are in PATH/database/ in the bucket. The keys reach Litestream as LITESTREAM_ACCESS_KEY_ID and LITESTREAM_SECRET_ACCESS_KEY. LITESTREAM_VERSION and its two checksums are in cli/backup_templates.blood, and youngblood update moves a Dockerfile to them. replicate -restore-if-db-not-exists starts fresh only if the folder has no backup, and fails on any other error. Litestream passes SIGTERM to the app and copies the last changes after it has stopped, for up to 20 s, because the stop hook gives the container 30 s. A restarted app that is behind the bucket continues from it. with_litestream and with_backup find lines by their text, and return .None if someone changed them. restore moves .APP.db-litestream away with the old file, so Litestream continues after the last change in the bucket and all earlier times stay available. It deletes nothing in the volume. It starts the container by its id, because kamal app start takes the version of the newest commit. youngblood doctor asks the running container with litestream sync -wait and litestream ltx (copies_finding in cli/doctor_deploy.blood). It looks for changes that wait and not at the age of the last copy, because an idle app makes none. The script with-files, written by cli/backup_files.blood into the Dockerfile, is what Litestream runs with -exec: it gets PATH/files/ if there is no folder APP.db-files, runs the app, and lets rclone sync the folder when its list of files changed, at most once a minute and once after the app stopped, for up to 8 s. A half finished first copy stays in APP.db-files.new, so it is never taken for all files. Stored files never change, so their size is enough to compare. Deleted ones go to PATH/files-deleted/ for 30 days, counted from the deletion, and with-files --get-deleted, which restore runs, brings them back; the app removes those without a record when it starts. An empty folder is never synced. curl signs the requests of setup and gets the keys through its input, never as an argument."

@@ -1,0 +1,228 @@
+/// The page frame and stylesheet that every page of an app shares.
+namespace youngblood.web
+
+/// Wraps `content` in the page frame. The header shows the menu, and the account of who is signed in. Without an account,
+/// the menu has only what visitors can read.
+pub fn page(plan: youngblood.Plan, title: str, viewer: Option<youngblood.User>, content: html.Html) -> html.Html {
+    let is_visitor = viewer is .Some(user) && user.is_visitor()
+    let has_all = !plan.info.has_accounts || (viewer.is_some() && !is_visitor)
+    let account = match viewer {
+        .Some(_) if is_visitor => html"""
+            <div class="account"><a href="/sign-in">Sign in</a></div>
+            """,
+        .Some(user) if plan.info.has_accounts => html"""
+            <div class="account"><span>${user.name}</span><form method="post" action="/sign-out"><button class="quiet">Sign out</button></form></div>
+            """,
+        _ => html"",
+    }
+    let entries = menu_entries(plan, has_all)
+    let links = html.Html.concat([menu_link(entry) for entry in entries])
+    let menu = if has_all {
+        html"""
+            <nav aria-label="Main">$links<a href="/connect">Connect</a><a href="${youngblood.api.DOCS_PATH}">API</a></nav>
+            """
+    } else if !entries.is_empty() {
+        html"""
+            <nav aria-label="Main">$links</nav>
+            """
+    } else {
+        html""
+    }
+    html"""
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="dark light">
+        <title>$title · ${plan.info.name}</title>
+        <link rel="stylesheet" href="/style.css">
+        </head>
+        <body>
+        <header><a class="wordmark" href="/">${plan.info.name}</a>$menu$account</header>
+        <main>$content</main>
+        </body>
+        </html>
+        """
+}
+
+/// Without `has_all`, only the ones that visitors can read.
+priv fn menu_entries(plan: youngblood.Plan, has_all: bool) -> Vec<(str, str)> {
+    let entries: Vec<(str, str)> = []
+    for r in plan.resources { if (has_all || r.visitors_can_read) && r.menu is .Some(entry) { entries.push(entry.clone()) } }
+    entries
+}
+
+priv fn menu_link(entry: (str, str)) -> html.Html {
+    html"""
+        <a href="${entry.1}">${entry.0}</a>
+        """
+}
+
+/// The first page. Signed-out visitors are told what the app is, and everyone else gets a way to each resource.
+priv fn home_page(plan: youngblood.Plan, viewer: Option<youngblood.User>, open_sign_up: bool) -> html.Html {
+    let entries = menu_entries(plan, viewer.is_some())
+    let rows = html.Html.concat([html"""
+        <li>${menu_link(entry)}</li>
+        """ for entry in entries])
+    let list = if entries.is_empty() { html"" } else {
+        html"""
+            <ul class="rows">$rows</ul>
+            """
+    }
+    let content = if viewer.is_none() {
+        let sign_up = if open_sign_up {
+            html"""
+                <a class="button" href="/sign-up">Create an account</a>
+                """
+        } else { html"" }
+        html"""
+            $list<div class="buttons">$sign_up<a class="button quiet" href="/sign-in">Sign in</a></div>
+            """
+    } else if entries.is_empty() {
+        html"""
+            <h2>Add your first resource</h2>
+            <p>A resource is one kind of thing that the app stores. This command writes its table, pages, JSON endpoints, tools for assistants and admin entry:</p>
+            <pre>youngblood generate scaffold book title:text author:text:optional</pre>
+            <p>Then start the server again.</p>
+            """
+    } else {
+        list
+    }
+    page(plan, plan.info.name, viewer, html"""
+        <h1>${plan.info.name}</h1><p class="lead">${plan.info.about}</p>$content
+        """)
+}
+
+/// A page that only says something, such as why a request was refused.
+priv fn message_page(plan: youngblood.Plan, status: u16, title: str, detail: str) -> http.Response {
+    http.Response.html(status, page(plan, title, .None, html"""
+        <h1>$title</h1><p class="lead">$detail</p><p><a href="/">Go to the first page</a></p>
+        """))
+}
+
+pub const STYLESHEET: str = r##"
+:root {
+  --bg: #0d0d0f; --surface: #161618; --line: #2a2a2e; --text: #f2f2f3; --muted: #a0a0a8;
+  --accent: #ff4b45; --button: #d42a25; --button-hover: #b8211d; --notice: #2b1416;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #faf9f8; --surface: #ffffff; --line: #dedbd8; --text: #1b1a1a; --muted: #66625f;
+    --accent: #c4201b; --button: #c4201b; --button-hover: #a31713; --notice: #fdeceb;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+header {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  max-width: 760px; margin: 0 auto; padding: 20px 24px;
+}
+.wordmark { flex: none; color: var(--text); font-size: 20px; font-weight: 600; letter-spacing: -0.02em; text-decoration: none; }
+nav { display: flex; flex: 1; flex-wrap: wrap; gap: 0 20px; padding-left: 12px; }
+nav a { padding: 10px 0; color: var(--muted); text-decoration: none; }
+nav a:hover { color: var(--text); }
+.account { display: flex; align-items: center; gap: 12px; color: var(--muted); min-width: 0; margin-left: auto; }
+.account span { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 24px 80px; }
+main.narrow, .narrow { max-width: 380px; margin: 0 auto; }
+h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.2; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+h2 { margin: 48px 0 12px; font-size: 18px; }
+p { margin: 0 0 16px; }
+a { color: var(--accent); }
+.muted { color: var(--muted); }
+h1 + form.stack { margin-top: 20px; }
+form + form { margin-top: 16px; }
+.lead { color: var(--muted); margin-bottom: 28px; overflow-wrap: anywhere; }
+form.stack { display: grid; gap: 16px; }
+fieldset { display: grid; gap: 16px; min-width: 0; margin: 0; padding: 0; border: 0; }
+fieldset:disabled button { opacity: 0.6; cursor: default; }
+label { display: grid; gap: 6px; font-size: 14px; font-weight: 500; }
+label small { color: var(--muted); font-weight: 400; }
+input, select, textarea {
+  width: 100%; min-height: 44px; padding: 9px 12px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 8px; font: inherit;
+}
+textarea { resize: vertical; }
+button, .button {
+  min-height: 44px; padding: 9px 18px; color: #fff; background: var(--button);
+  border: 0; border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+.button { display: inline-block; flex: none; text-decoration: none; }
+button:hover, .button:hover { background: var(--button-hover); }
+button:disabled { opacity: 0.6; cursor: default; }
+button.quiet, .button.quiet { color: var(--muted); background: transparent; border: 1px solid var(--line); font-weight: 500; }
+button.quiet:hover, .button.quiet:hover { color: var(--text); border-color: var(--muted); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.notice { padding: 11px 14px; background: var(--notice); border-left: 3px solid var(--accent); border-radius: 4px; }
+ul.rows { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+ul.rows li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+ul.rows li > div { min-width: 0; overflow-wrap: anywhere; }
+ul.rows li > a { min-width: 0; overflow-wrap: anywhere; }
+ul.rows li > span { max-width: 33%; overflow-wrap: break-word; }
+ul.rows a { color: var(--text); font-weight: 600; text-decoration: none; }
+ul.rows a:hover { color: var(--accent); }
+pre {
+  margin: 0 0 16px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.panel { margin: 0 0 32px; padding: 20px 20px 4px; border: 1px solid var(--accent); border-radius: 8px; }
+.panel h2 { margin-top: 0; }
+.inline { display: grid; grid-template-columns: 1fr 1fr auto; gap: 12px; align-items: end; }
+.actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+.prose { white-space: pre-wrap; overflow-wrap: anywhere; }
+textarea.code { font: 14px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+input[type=file] { padding: 8px 12px; }
+.file { display: grid; gap: 8px; }
+.file p { margin: 0; font-size: 14px; }
+.boxed { padding: 16px 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.endpoint { border-top: 1px solid var(--line); }
+.endpoint:not(:has(+ .endpoint)) { border-bottom: 1px solid var(--line); }
+.endpoint summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 14px 0; cursor: pointer; list-style: none; }
+.endpoint summary:hover code { color: var(--accent); }
+.endpoint .method { width: 62px; font-size: 13px; letter-spacing: 0.03em; }
+.endpoint .muted { margin-left: auto; }
+.endpoint > div { padding: 0 0 12px 74px; }
+dl { display: grid; grid-template-columns: 74px 1fr; gap: 6px 12px; margin: 0; }
+dt { color: var(--muted); }
+dl.record { grid-template-columns: minmax(90px, max-content) 1fr; gap: 10px 24px; margin: 0 0 28px; }
+dl.record dd { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+dd { margin: 0; }
+.sample { margin: 16px 0; }
+.sample figcaption { display: flex; align-items: center; justify-content: space-between; min-height: 32px; margin-bottom: 4px; font-size: 14px; font-weight: 500; }
+.sample pre { max-height: 420px; margin: 0; overflow: auto; }
+button.copy { min-height: 32px; padding: 3px 10px; font-size: 13px; }
+.request { margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--line); }
+.request .notice { margin: 0; }
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.buttons > form { margin: 0; }
+ul.rows + .buttons { margin-top: 28px; }
+label.sure { display: flex; align-items: flex-start; gap: 10px; }
+label.sure input { flex: none; width: 20px; min-height: 20px; margin: 0; }
+.result:empty { display: none; }
+.result h4 { margin: 0; font-size: 16px; }
+.tools { display: flex; align-items: end; gap: 12px; margin-top: 32px; }
+.tools label { flex: 1; }
+#forget-token { margin-top: 12px; }
+.schema { margin-top: 28px; scroll-margin-top: 20px; }
+h3 { margin: 0 0 6px; font-size: 16px; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 8px 16px 8px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { color: var(--muted); font-size: 14px; font-weight: 500; }
+.after { margin-top: 24px; }
+.inline.pair { grid-template-columns: 1fr auto; }
+@media (max-width: 600px) {
+  .inline, .inline.pair { grid-template-columns: 1fr; }
+  .endpoint .muted { width: 100%; margin-left: 0; }
+  .endpoint > div { padding-left: 0; }
+  header { flex-wrap: wrap; }
+  .account { flex: 1 1 0; justify-content: flex-end; }
+  nav { order: 1; flex: 1 0 100%; padding-left: 0; }
+}
+"##

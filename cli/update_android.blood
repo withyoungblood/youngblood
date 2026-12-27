@@ -1,0 +1,70 @@
+/// The part of `youngblood update` for apps made when Blood drew the Android screens. New apps show them with Jetpack Compose.
+/// The old way keeps working, so an app only moves if nobody has changed its files.
+namespace youngblood_cli
+
+/// The files that differ in an app with Jetpack Compose, and a hash of each as `new` wrote it until then, from `fingerprint`.
+pub const DRAWN_ANDROID: [(str, str); 8] = [
+    ("package.blood", "8529f55e37347e3c8da28b55dabd2dbf25817d90b0169dfe7db11dc97b7b12ba"),
+    ("main.blood", "598f56e63aeb33dfab7ad27b3a6f0326a0dd6832628bde7c34c87a8c74d7c7eb"),
+    ("build-blood", "efae87747b6bf904d76e2f44eb44120c4c3572c01242ec45a8e32a1bd7bd4e40"),
+    ("run", "045b4f622db0e2ffe394bcb6a9b94f761ca28f91694a055d2dd3a5eb1ee12fb9"),
+    ("build.gradle.kts", "59b2964ac79aaf2046a4bf5282c4694d473ca596b194959fedf558a1cfa03d05"),
+    ("app/build.gradle.kts", "0f8b20d75bd749fd3310a6586baffa9ea86bd4291862f2eb5a44b493cbabd314"),
+    ("app/src/main/AndroidManifest.xml", "9e7cdf896b6063166ffe0c034049787cb55bd0d060e1479a93c6e8ed0f816306"),
+    ("app/src/main/res/values/styles.xml", "1ccd2cd0e01dbce006f0ca3ecac502a00fab9812d20a0d80beca2a2ddc83cb4a"),
+]
+
+/// `is_drawn` is whether Blood draws the app's screens. If the app can't move, `changed` has the files that stop it.
+pub struct AndroidMove { pub is_drawn: bool = false, pub changes: Changes = Changes {}, pub changed: Vec<str> = [] }
+
+/// What moves apps/android to Jetpack Compose. `old` is `DRAWN_ANDROID`, and `current` the library before the update.
+pub fn android_move(app: str, current: Library, next: Library, old: [(str, str)]) -> AndroidMove needs { std.sys.Fs } {
+    let folder = youngblood_cli.android.FOLDER
+    let main = std.sys.Fs.read_text("$folder/main.blood") ?? return AndroidMove {}
+    if !main.contains("@export(\"blood_android_open\")") { return AndroidMove {} }
+    let made = AndroidMove { is_drawn: true }
+    for file in youngblood_cli.android.files(app, BLOOD_VERSION, next.source("clients/android")) {
+        let hash: Option<str> = .None
+        for (path, known) in old { if file.path == "$folder/$path" { hash = .Some(known.clone()) } }
+        let text = std.sys.Fs.read_text(file.path) ?? ""
+        if hash is .Some(hash) && fingerprint(text, app, current) == hash { made.changes.replaced.push(file.clone()) }
+            else if hash is .None && !(std.sys.Fs.exists(file.path) ?? true) { made.changes.files.push(file.clone()) }
+            else if hash is .Some(_) || text != file.text { made.changed.push(file.path.clone()) }
+    }
+    if !made.changed.is_empty() { made.changes = Changes {} }
+    made
+}
+
+/// A hash, from `fingerprint`, of each build-blood that `new` wrote for Jetpack Compose before this one. The first is from before the
+/// code that shows the screens moved to the package native_screens. Without the newer script, such an app doesn't build.
+pub const OLDER_BUILDS: [str; 1] = ["af74461c25d5586f7d5f9cd2ab3be6bf7f5045951ad93a95e4ea6d5b840fe198"]
+
+/// The newer build-blood for an app that already has Jetpack Compose, or `.None` if the one it has isn't one of `older`.
+pub fn android_build(app: str, current: Library, next: Library, older: [str]) -> Option<NewFile> needs { std.sys.Fs } {
+    let path = "${youngblood_cli.android.FOLDER}/build-blood"
+    let hash = fingerprint(std.sys.Fs.read_text(path) ?? return .None, app, current)
+    if !older.any({ known => known == hash }) { return .None }
+    for file in youngblood_cli.android.files(app, BLOOD_VERSION, next.source("clients/android")) { if file.path == path { return .Some(file.clone()) } }
+    .None
+}
+
+/// A hash of a file in apps/android without the app's own words, so that it is the same for every app. An app that is named after
+/// a word in the file gets another hash, and then counts as changed.
+pub fn fingerprint(text: str, app: str, library: Library) -> str {
+    let plain = text.clone()
+    for word in [library.source("clients/android"), label_of(app), youngblood_cli.android.java_name(app), std.text.upper(app), app.clone()] {
+        plain = plain.replace(word, "<<>>")
+    }
+    std.text.to_hex(std.hash.blake3(std.bytes.of_str(plain)).to_vec())
+}
+
+/// What to tell someone whose app stays as it is.
+pub fn android_hint(made: AndroidMove) -> str {
+    if made.changed.is_empty() { return "" }
+    """
+    The Android app keeps its old screens, because these files have your changes:
+      ${std.text.join(made.changed, "\n  ")}
+    To get native screens, run youngblood new with the app's name in an empty folder. Copy its ${youngblood_cli.android.FOLDER} here.
+    Then make your changes again.
+    """
+}

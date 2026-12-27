@@ -1,0 +1,9 @@
+namespace bookshelf.background
+
+test "send reminder runs from the queue" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.sys.MemFs, youngblood.mail.ToFolder("mail"), sql.sqlite.MemoryWith(migrations: bookshelf.migrations()), bookshelf.Bookshelf } {
+        youngblood.jobs.enqueue("send_reminder", SendReminder { id: 1 })?
+        assert youngblood.jobs.run_due()? == 1
+        assert sql"SELECT count(*) FROM background_jobs".scalar<i64>()? == 0
+    }
+}

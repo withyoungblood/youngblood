@@ -1,0 +1,62 @@
+/// Hears about changes that were made elsewhere, so that the app can load what it shows again.
+namespace youngblood.client
+
+/// What the server tells on `/api/v1/changes`.
+@derive(Eq, Show)
+pub enum News {
+    /// The server listens to changes from now on. What changed before that isn't told, so everything has to be loaded.
+    Ready,
+    /// A record of this resource was added, changed or deleted.
+    Changed { resource: str },
+    SignedOut,
+}
+
+/// The server sends something at least every 20 seconds, so one that is silent for longer is gone.
+priv const LISTENING: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 0, idle_ms: 50_000 }
+
+/// Waits for news and gives each to `hear`, until the connection ends. Returns false once there is nothing more to
+/// come, because the session has ended or `hear` returned false. Otherwise, try again after a few seconds.
+///
+/// This takes a thread of its own for as long as the user is signed in. The `http.Client` has to hand over an answer
+/// while it arrives: `http.Client.Reactor` does, and `http.ClientFetch` doesn't. Cancelling the task ends the wait.
+pub fn listen(server: str, token: str, hear: |News| -> bool) -> bool needs { http.Client } {
+    let request = http.ClientRequest.get("$server$ROOT/changes").with_timeout(LISTENING).with_bearer(token) ?? return true
+    let answer = http.Client.open(request) ?? return true
+    let (status, _, body) = answer.into_parts()
+    let goes_on = true
+    if status == 200 {
+        goes_on = hear_all(mut body, hear)
+    } else if status == 401 {
+        let _ = hear(.SignedOut)
+        goes_on = false
+    }
+    http.Client.close_body(move body) ?? ()
+    goes_on
+}
+
+priv fn hear_all(mut body: http.BodyHandle, hear: |News| -> bool) -> bool needs { http.Client } {
+    let events = http.SseParser.new()
+    loop {
+        let part = http.Client.read_body(mut body, 4_096) ?? return true
+        let at: u64 = 0
+        while (events.step(part.data, mut at) ?? return true) is .Some(event) {
+            let news = news_of(event) ?? continue
+            let is_last = news == .SignedOut
+            if !hear(news) || is_last { return false }
+        }
+        if part.done { return true }
+    }
+}
+
+@derive(std.Json)
+priv struct ChangedResource { resource: str }
+
+/// `.None` for an event that only a newer version of the app knows.
+priv fn news_of(event: http.SseEvent) -> Option<News> {
+    match event.event {
+        "ready" => .Some(.Ready),
+        "changed" => .Some(.Changed { resource: (std.json.decode<ChangedResource>(event.data) ?? return .None).resource.clone() }),
+        "signed_out" => .Some(.SignedOut),
+        _ => .None,
+    }
+}

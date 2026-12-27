@@ -1,0 +1,20 @@
+namespace kitchen_sink.categories
+
+test "only the person who added a category can change it" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()) } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        let category = create_category(ada, CategoryInput { name: "  Ada Lovelace " })?
+        assert category.name == "Ada Lovelace"
+        assert list_categories(grace)?.is_empty() != ANYONE_CAN_READ
+
+        let refused = try { delete_category(grace, category.id)?; false } catch {
+            youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
+            _ => ?,
+        }
+        assert refused
+        assert list_categories(ada)?.len() == 1
+    }
+}

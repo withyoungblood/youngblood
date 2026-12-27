@@ -1,0 +1,43 @@
+/// Work that runs after the request that asked for it, in a queue in the app's own database.
+///
+/// An app lists its jobs in `App.jobs` and runs them in `App.run_job`. `enqueue` adds one to the queue, also inside
+/// a transaction, where it only counts if that is committed. The app's server runs the queue, one job at a time.
+///
+/// A job can run more than once, because the app may stop after the work is done and before that is recorded.
+/// Write jobs so that a second run does no harm.
+namespace youngblood.jobs
+
+pub const MAX_ATTEMPTS: i64 = 5
+
+/// One kind of job that an app has.
+pub struct Job {
+    pub name: str,
+    /// Also run it by itself, this often. The times are multiples of it in UTC, so that 3,600 is every hour on the
+    /// hour, and 86,400 is midnight. Runs that were missed while the app was off become one run. Its arguments
+    /// are `{}`.
+    pub every_seconds: i64 = 0,
+    /// How often to try before giving up. The waits in between are 30 seconds, 2 minutes, 8 minutes and so on.
+    pub max_attempts: i64 = MAX_ATTEMPTS,
+}
+
+/// Adds a job to the queue. `App.run_job` gets `args` as JSON.
+pub fn enqueue<T: std.Json>(name: str, args: T) needs { sql.Db } fails { sql.Error } { enqueue_in(0, name, args)? }
+
+/// Adds a job that waits for at least `seconds` first.
+pub fn enqueue_in<T: std.Json>(seconds: i64, name: str, args: T) needs { sql.Db } fails { sql.Error } {
+    let text = std.json.encode(args)
+    let _ = sql"INSERT INTO background_jobs(name, args, run_at) VALUES($name, $text, ${youngblood.db.now()} + $seconds)".exec()?
+}
+
+/// How the admin shows the queue. The arguments stay hidden, because they can hold what only the user should see.
+pub fn admin_tables() -> Vec<youngblood.admin.Table> {
+    [
+        youngblood.admin.Table {
+            table: "background_jobs", singular: "background job", plural: "background jobs", title: "name",
+            fields: [youngblood.admin.Field { column: "args", input: .Hidden }, youngblood.admin.Field { column: "error", input: .LongText }],
+            attention: .Some(youngblood.admin.Attention { column: "state", value: "failed", button: "Run again" }),
+            can_create: false, can_edit: false,
+        },
+        youngblood.admin.Table { table: "job_schedules", singular: "job schedule", plural: "job schedules", is_hidden: true },
+    ]
+}

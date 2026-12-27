@@ -1,0 +1,144 @@
+/// Opens the window and keeps it going: requests leave on other tasks, and their answers come back as messages.
+namespace youngblood.desktop
+
+/// How often to look for an answer while a request is on its way.
+priv const CHECK_MS: i64 = 30
+/// How often to look for news from the server otherwise. Blood's window can't be woken from another task.
+priv const NEWS_MS: i64 = 1_000
+/// How many requests can be on their way at once.
+priv const SENDERS: u64 = 3
+/// All three columns fit in the smallest one.
+priv const WINDOW: ui.app.WindowSpec = ui.app.WindowSpec {
+    kind: ui.app.WindowKind.Standard { initial_size: ui.app.Size { w: 1040.0, h: 680.0 }, min: Option.Some(ui.app.Size { w: 820.0, h: 480.0 }) }
+}
+
+/// Shows the window until it is closed. Returns false if it couldn't be opened.
+///
+/// The window stays on this thread, as macOS requires. Other tasks send the requests, so that the window
+/// never waits for the network and one slow answer doesn't hold up the next.
+pub fn run(move state: youngblood.client.State) -> bool
+    needs { ui.WindowHost, youngblood.client.Core, youngblood.client.SavedSession, http.Client, std.sys.Clock, std.tasks.Tasks }
+{
+    let requests: std.sync.Channel<youngblood.client.Ticket> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move requests)
+    let answers: std.sync.Channel<youngblood.client.Msg> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move answers)
+
+    let opened = false
+    scope {
+        let senders = fork { std.tasks.for_n_bounded(SENDERS, SENDERS) { _ => answer_requests(requests, answers) } }
+        opened = show(mut state, requests, answers)
+        std.sync.Channel.close(requests)
+        std.tasks.Task.cancel(move senders)
+    }
+    opened
+}
+
+/// Sends requests until there are no more to come.
+priv fn answer_requests(requests: std.sync.Channel<youngblood.client.Ticket>, answers: std.sync.Channel<youngblood.client.Msg>)
+    needs { youngblood.client.Core }
+{
+    while (try requests.recv()).ok() is .Some(ticket) {
+        let answer = youngblood.client.carry_out(ticket.request)
+        let _ = answers.try_send(.Answered { number: ticket.number, answer })
+    }
+}
+
+priv fn show(
+    mut state: youngblood.client.State,
+    requests: std.sync.Channel<youngblood.client.Ticket>,
+    answers: std.sync.Channel<youngblood.client.Msg>,
+) -> bool needs { ui.WindowHost, youngblood.client.SavedSession, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let runner = ui.app.Runner.open<ui.app.Main, youngblood.client.Msg>()
+    defer runner.close()
+    let started = false
+    let waiting: u64 = 0
+    let waited: Option<ui.Id> = .None
+    let seen: Option<i64> = .None
+    let is_open = true
+    // Once around for each token, and for each time that there is none.
+    while is_open {
+        let (server, token) = (state.server.clone(), state.token())
+        is_open = false
+        scope {
+            let listener = fork { if !token.is_empty() { keep_listening(server, token, answers) } }
+            defer std.tasks.Task.cancel(move listener)
+            while runner.next(
+                mut state,
+                { s, mut shell =>
+                    shell.window_with(ui.app.MAIN, s.app.name, WINDOW)
+                    shell.on_close(.AskToQuit) // a form with changes keeps the window open
+                    if waiting > 0 || !s.token().is_empty() { shell.every("answers", std.time.millis(if waiting > 0 { CHECK_MS } else { NEWS_MS }), .Tick) }
+                },
+                { _, s, mut v => draw(s, mut v) },
+                youngblood.client.on,
+            ) {
+                if !runner.is_open(ui.app.MAIN) { return false }
+                if !started {
+                    started = true
+                    let _ = runner.send(mut state, ui.app.MAIN, .Started, youngblood.client.on)
+                }
+                state.now = std.sys.Clock.wall().ns / 1_000_000_000
+                while answers.try_recv() is .Ok(answer) {
+                    if answer is .Answered { .. } { waiting -= 1 }
+                    let _ = runner.send(mut state, ui.app.MAIN, answer, youngblood.client.on)
+                    runner.wake_now()
+                }
+                // A new field is drawn on the next turn, so this looks once more then, without waiting for the person.
+                let sought = state.seek
+                seek(mut state, mut runner)
+                if state.seek is .Some(_) {
+                    if waited == sought { state.seek = .None } else { runner.wake_now() }
+                }
+                waited = state.seek
+                // The arrow keys can select a record that is out of sight. A new one is drawn on the next turn.
+                if state.selected != seen {
+                    let row = selected_row(state)
+                    let is_drawn = if row is .Some(id) { scroll_to(id, mut runner) is .Some(_) } else { true }
+                    if is_drawn { seen = state.selected }
+                    runner.wake_now()
+                }
+                state.save_session()
+                let tickets = std.mem.take(mut state.outbox)
+                for ticket in move tickets {
+                    waiting += 1
+                    let _ = requests.try_send(move ticket)
+                    runner.wake_now()
+                }
+                if state.may_close { runner.request_quit() }
+                if state.token() != token {
+                    is_open = true
+                    break
+                }
+            }
+        }
+    }
+    state.save_session() // the last message can be a sign-out
+    started
+}
+
+/// Scrolls to the field that gets the focus, if it is out of sight.
+priv fn seek(mut state: youngblood.client.State, mut runner: ui.app.Runner<ui.app.Main, youngblood.client.Msg>)
+    needs { ui.WindowHost }
+{
+    let .Some(field) = state.seek else { return }
+    let .Some(scrolled) = scroll_to(field, mut runner) else { return } // it isn't drawn yet
+    state.seek = .None
+    if scrolled {
+        let _ = runner.send(mut state, ui.app.MAIN, .Focus(field), youngblood.client.on)
+        runner.wake_now()
+    }
+}
+
+/// Returns whether it had to scroll, or `.None` if nothing with this id is drawn.
+priv fn scroll_to(id: ui.Id, mut runner: ui.app.Runner<ui.app.Main, youngblood.client.Msg>) -> Option<bool> needs { ui.WindowHost } {
+    let slot = runner.find_slot(ui.app.MAIN) ?? return .None
+    let scrolled: Option<bool> = .None
+    let leased = runner.take_slot(slot)
+    if move leased is .Some(window) {
+        scrolled = youngblood.client.bring_into_view(mut window.session.scene, id)
+        if scrolled == .Some(true) { window.session.invalidate() }
+        runner.restore_slot(slot, move window)
+    }
+    scrolled
+}

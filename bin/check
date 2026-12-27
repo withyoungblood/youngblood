@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs what CI leaves out, to save its minutes. Run it before you merge a change to the code.
+#
+#   bin/check         compile, run the tests, also those of examples/checklist, and check install.sh, youngblood update and the
+#                     feature maps
+#   bin/check --all   also generate and test the example apps, and try every client of the kitchen sink.
+#                     Use it after changing lib/, clients/, a template in cli/, or examples/
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ $# -gt 1 ] || { [ $# = 1 ] && [ "$1" != --all ]; }; then echo "usage: bin/check [--all]" >&2; exit 2; fi
+
+step() { echo "== $*"; "$@"; }
+step bin/feature-map validate --strict
+step bin/feature-map check
+step blood pkg fetch
+step blood check
+step blood test
+step bin/test-install
+step bin/test-update
+# With the code of clients/screens in this folder.
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+step bin/copy-checklist "$copy"
+(cd "$copy/checklist" && export BLOOD_PKG_ALLOW_LOCAL=1 && step blood check && step blood test)
+if [ "${1:-}" = --all ]; then
+  step bin/check-example
+  step bin/kitchen-sink check
+fi
+echo "Everything passed."

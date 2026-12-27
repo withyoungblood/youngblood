@@ -1,0 +1,38 @@
+/// The button that deletes a record, and what it says about the records that go with it.
+namespace youngblood.web
+
+/// How many records of one table point at the record, and how many of those `viewer` didn't add.
+priv struct Dependents { table: str, count: i64, of_others: i64 }
+
+/// A button that deletes record `id` of `table` by posting to `path`. When others go with it, because they require this one,
+/// it says so first. People can add records to someone else's, so some may not be the viewer's own.
+pub fn delete_form(viewer: youngblood.User, table: str, id: i64, path: str) -> html.Html needs { sql.Db } fails { sql.Error } {
+    let along = dependents(viewer, table, id)?
+    let warning = if along.is_empty() { html"" } else {
+        let counts = std.text.join(["${d.count} in ${d.table.replace("_", " ")}" for d in along], ", ")
+        // A resource that everyone shares passes `everyone()`, and then nobody knows whose are whose.
+        let verb = if viewer.id == youngblood.EVERYONE { "may have added" } else { "added" }
+        let others = if along.any({ d => d.of_others > 0 }) { " Other people $verb some of these." } else { "" }
+        html"""
+            <p class="muted">Deleting it also deletes the records that need it, and whatever needs those: $counts.$others</p>
+            """
+    }
+    html"""
+        <form method="post" action="$path">$warning<button class="quiet">Delete</button></form>
+        """
+}
+
+/// The table and column names come from the database's own schema, never from a request.
+priv fn dependents(viewer: youngblood.User, table: str, id: i64) -> Vec<Dependents> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<Dependents> = []
+    for r in youngblood.db.references_to(table)? {
+        if r.on_delete != "CASCADE" { continue }
+        let points = sql"FROM ${sql.ident(r.table)} WHERE ${sql.ident(r.column)} = $id"
+        let count = sql"SELECT count(*) $points".scalar<i64>()?
+        if count == 0 { continue }
+        let has_owner = youngblood.db.columns(r.table)?.any({ c => c.name == "owner_id" })
+        let of_others = if has_owner { sql"SELECT count(*) $points AND owner_id <> ${viewer.id}".scalar<i64>()? } else { 0 }
+        found.push(Dependents { table: r.table.clone(), count, of_others })
+    }
+    found
+}

@@ -1,0 +1,180 @@
+/// The screens as descriptions, used the way a phone's own controls use them.
+namespace youngblood.client
+
+fn use_it(mut s: State, key: str, value: str) -> bool {
+    let msg = s.message(key, value) ?? return false
+    send(mut s, msg)
+    true
+}
+
+priv fn top(s: State) -> native_screens.Screen<Msg, Place> {
+    let stack = s.screens().stack
+    stack[stack.len() - 1].clone()
+}
+
+priv fn control(s: State, key: str) -> native_screens.Control<Msg, Place> {
+    if s.screens().sheet is .Some(screen) {
+        for section in screen.sections { for item in section.items { if item.key == key { return item.control.clone() } } }
+    }
+    .Note
+}
+
+test "the list is described, and a row opens its record" {
+    provide { Example } {
+        let s = State.new(shop(), "http://localhost:12080")
+        assert top(s).key == "connecting"
+        settle(mut s)
+        sign_in_as_ada(mut s)
+        let page = top(s)
+        assert page.title == "Books" && page.sections[0].items.len() == 2
+        assert page.sections[0].items[0].label == "Middlemarch"
+        assert page.sections[0].items[0].control is .Row { about, .. } && about.contains("880")
+        assert use_it(mut s, "refresh", "")
+        settle(mut s)
+        assert use_it(mut s, "record-1", "")
+        assert s.selected == .Some(1)
+        assert top(s).title == "Middlemarch" && s.screens().stack.len() == 2
+        assert !use_it(mut s, "record-1", "")
+    }
+}
+
+test "the form takes every kind of value, and saves only what changed" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .Select(1))
+        send(mut s, .Edit)
+        assert s.screens().sheet is .Some(screen) && screen.title == "Edit book" && !screen.has_changes
+        assert control(s, "field-1") is .Text { value, writes, .. } && value == "A town\nand its people" && writes == .Lines
+        assert use_it(mut s, "field-0", "Emma")
+        assert use_it(mut s, "field-1", "One\nTwo")
+        assert use_it(mut s, "field-2", "-12")
+        assert use_it(mut s, "field-3", "0")
+        assert use_it(mut s, "field-4", "1767225660")
+        assert control(s, "field-4") is .Time { seconds, .. } && seconds == .Some(1_767_225_660)
+        assert use_it(mut s, "field-5", "")
+        assert !use_it(mut s, "field-5", "x")
+        assert !use_it(mut s, "record-1", "") // it is under the form
+        assert s.screens().sheet is .Some(screen) && screen.has_changes
+        assert use_it(mut s, "save", "")
+        let values = [c.value.clone() for c in sent_changes(s) if c.column != "updated_at"]
+        assert values == [.Text("Emma"), .Text("One\nTwo"), .Number(-12), .Flag(false), .Number(1_767_225_660), .Empty]
+        settle(mut s)
+        assert s.screens().sheet is .None
+    }
+}
+
+test "a refused form says why, and closing one with changes asks first" {
+    provide { Example } {
+        let s = signed_in()
+        assert use_it(mut s, "new", "")
+        assert use_it(mut s, "save", "")
+        assert s.screens().sheet is .Some(screen) && screen.notice == "Enter a title."
+        assert use_it(mut s, "field-0", "Emma")
+        assert use_it(mut s, "cancel", "")
+        assert s.screens().sheet is .Some(screen) && screen.question is .Some(_)
+        assert !use_it(mut s, "save", "") // the question comes first
+        assert use_it(mut s, "keep", "")
+        assert use_it(mut s, "cancel", "")
+        assert use_it(mut s, "drop", "")
+        assert s.screens().sheet is .None
+    }
+}
+
+test "the JSON has what the native side reads" {
+    provide { Example } {
+        let s = signed_in()
+        send(mut s, .New)
+        let json = std.json.Value.parse(s.screens().json())?
+        assert json.get("stack")? is .List { items } && items[0].get("title")?.as_str() == .Some("Books")
+        assert json.get("sheet")?.get("action")?.get("role")?.as_str() == .Some("confirm")
+        assert json.get("sheet")?.get("question")? is .Null
+    }
+}
+
+test "someone signs in with the keyboard's Return, and signs out in the account tab" {
+    provide { Example } {
+        let s = State.new(shop(), "http://localhost:12080")
+        settle(mut s)
+        assert top(s).key == "sign-in" && s.screens().tabs.is_empty()
+        assert use_it(mut s, "switch", "") && top(s).key == "sign-up" && use_it(mut s, "name", "Ada")
+        assert use_it(mut s, "switch", "")
+        assert use_it(mut s, "email", "ada@example.co") && use_it(mut s, "email", "ada@example.com")
+        assert use_it(mut s, "password", "secre") && use_it(mut s, "password", "secret")
+        assert s.password.value() == "secret" && !s.screens().json().contains("secret")
+        assert use_it(mut s, top(s).submit, "")
+        settle(mut s)
+        assert [tab.label.clone() for tab in s.screens().tabs] == ["Books", "Authors", "Account"]
+        assert use_it(mut s, "tab-1", "") && top(s).title == "Authors"
+        assert use_it(mut s, "menu", "") && top(s).key == "menu"
+        assert use_it(mut s, "sign-out", "")
+        assert top(s).key == "sign-in"
+    }
+}
+
+test "a record goes back to its list, and is deleted after a question" {
+    provide { Example } {
+        let s = signed_in()
+        assert use_it(mut s, "record-1", "")
+        assert top(s).sections[0].items.len() == 6
+        assert use_it(mut s, "back", "") && top(s).key == "list-books" && !use_it(mut s, "back", "")
+        assert use_it(mut s, "record-1", "") && use_it(mut s, "delete", "")
+        assert top(s).question is .Some(q) && q.words.contains("can't be undone")
+        assert !use_it(mut s, "back", "")
+        assert use_it(mut s, "keep", "") && top(s).question is .None
+        assert use_it(mut s, "delete", "") && use_it(mut s, "sure", "")
+        assert top(s).question is .None && top(s).sections[1].items[0].control is .Press { is_busy, .. } && is_busy
+        settle(mut s)
+        assert top(s).key == "list-books"
+    }
+}
+
+test "a new form starts in its first field, and a mistake goes to the field to correct" {
+    provide { Example } {
+        let s = signed_in()
+        assert use_it(mut s, "new", "") && use_it(mut s, "field-0", "Emma")
+        assert s.screens().sheet is .Some(f) && f.focus == .Some(native_screens.Focus { key: "field-0", turn: 0 })
+        for turn in [1u64, 2] {
+            assert use_it(mut s, "save", "")
+            assert s.screens().sheet is .Some(f) && f.focus == .Some(native_screens.Focus { key: "field-2", turn })
+        }
+    }
+}
+
+test "resources that don't fit at the bottom open from the last tab" {
+    provide { Example } {
+        let app = shop()
+        for n in 0..4 { app.resources.push(Resource { path: "more$n", one: "thing", label: "More $n", fields: [] }) }
+        let s = State.new(app, "http://localhost:12080")
+        settle(mut s)
+        sign_in_as_ada(mut s)
+        assert s.screens().tabs.len() == 5 && s.screens().tabs[4].label == "More"
+        assert use_it(mut s, "menu", "") && use_it(mut s, "resource-5", "")
+        assert s.screens().stack.len() == 2 && s.screens().tabs[4].is_current
+        assert use_it(mut s, "back", "") && top(s).key == "menu"
+    }
+}
+
+test "a record's page has the app's own views, with values from its fields and words to stand in" {
+    provide { Example } {
+        let app = shop()
+        app.resources[0].views = [
+            NativeView { name: "progress", label: "Progress", columns: ["pages", "is_read", "due_at", "nothing"] }
+            NativeView { name: "due", label: "Due", columns: ["due_at"] }
+        ]
+        let s = State.new(app, "http://localhost:12080")
+        settle(mut s)
+        sign_in_as_ada(mut s)
+        assert use_it(mut s, "record-2", "") // Emma, which has no due date
+        assert top(s).sections[1].key == "views" && !use_it(mut s, "view-0", "")
+        let page = listed(std.json.Value.parse(s.screens().json())?, "stack")[1].clone()
+        let views = listed(listed(page, "sections")[1], "items")
+        assert views.len() == 2 && views[0].get("kind")?.as_str() == .Some("value") && views[0].get("text")?.as_str() == .Some("400, No")
+        assert views[0].get("view")?.encode() == "{\"name\":\"progress\",\"values\":{\"pages\":400,\"is_read\":false,\"due_at\":null}}"
+        assert views[1].get("text")?.as_str() == .Some("–")
+    }
+}
+
+priv fn listed(json: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let .List { items } = json.get(name) ?? std.json.Value.Null else { return [] }
+    [items[i].clone() for i in 0..items.len()]
+}

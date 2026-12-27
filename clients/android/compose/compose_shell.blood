@@ -1,0 +1,81 @@
+/// What the exported functions of an app with Jetpack Compose do. `ScreensActivity` shows what `State.screens` describes.
+/// Blood draws nothing here. `shell.blood` is for apps where it does, and the two share the requests, the news and the vault.
+///
+/// Everything runs on Android's main thread, except `carry_out` and `listen`.
+namespace youngblood.android
+
+// The kinds of event, as in App.java.
+/// The key of what was used, a line break, and what it holds now.
+priv const EV_USED: u32 = 1
+/// 8 bytes with the boxed `Msg`.
+priv const EV_ANSWERED: u32 = 2
+/// The phone can be in another time zone.
+priv const EV_ZONE: u32 = 3
+priv const EV_BACK: u32 = 4
+
+/// What the C code offers the Blood code. An app provides it in each function that it exports.
+pub bundle AndroidScreens = { Bridge, Phone, PhoneTimes, Vault, youngblood.client.Web }
+
+/// `followed` is the token that `Phone.follow` got, or empty.
+priv struct ScreensApp { state: youngblood.client.State, followed: str = "" }
+
+/// Starts the app, and returns its handle. The first event sends its requests, because the answers need the handle.
+pub fn screens_open(client: youngblood.client.App) -> u64 needs { Bridge, std.sys.Stdio, Vault, PhoneTimes } {
+    let address = server()
+    provide { KeyStore, youngblood.client.SavedSession.Keychain(client.id.clone(), address.clone()) } {
+        let state = youngblood.client.State.resume(client, address)
+        state.controls = youngblood.client.Controls { edits_long_text: true, picks_times: true, shows_screens: true }
+        state.zone = phone_zone()
+        std.hot.box_new(ScreensApp { state: move state })
+    }
+}
+
+pub fn screens_close(handle: u64) -> bool { std.hot.try_box_drop<ScreensApp>(handle) }
+
+pub fn screens_event(handle: u64, kind: u32, data: [u8]) needs { Bridge, std.sys.Stdio, Phone, PhoneTimes, Vault } {
+    let .Some(app) = std.hot.try_box_take<ScreensApp>(handle) else { return }
+    let msg: Option<youngblood.client.Msg> = match kind {
+        EV_USED => used(app.state, std.text.from_utf8_lossy(data)),
+        EV_ANSWERED => if data.len() == 8 { std.hot.try_box_into_inner<youngblood.client.Msg>(std.bytes.load_u64_le(data, 0)) } else { .None },
+        EV_BACK => youngblood.client.back(app.state),
+        _ => .None,
+    }
+    if kind == EV_ZONE { app.state.zone = phone_zone() }
+    if msg is .Some(msg) {
+        let cmds: ui.Cmds<youngblood.client.Msg> = ui.Cmds.new() // they are for a page that Blood draws
+        youngblood.client.on(mut app.state, msg, mut cmds)
+    }
+    let address = server()
+    provide { KeyStore, youngblood.client.SavedSession.Keychain(app.state.app.id.clone(), address.clone()) } {
+        app.state.save_session()
+    }
+    let tickets = std.mem.take(mut app.state.outbox)
+    for ticket in move tickets { Phone.send(handle, std.hot.box_new_shared(Job { server: address.clone(), ticket: move ticket })) }
+    let token = app.state.token()
+    if token != app.followed {
+        Phone.follow(handle, std.bytes.of_str(token))
+        app.followed = token
+    }
+    std.hot.box_put(handle, move app)
+}
+
+priv fn used(s: youngblood.client.State, text: str) -> Option<youngblood.client.Msg> {
+    let end = text.find("\n") ?? return .None
+    let value = text[end + 1..text.len()].clone()
+    s.message(text[0..end], value)
+}
+
+/// Writes 1 if Back does something in the app or 0 if it leaves it, and then the JSON of the screens. Returns the length,
+/// and writes nothing if it doesn't fit.
+pub fn screens_read(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(app) = std.hot.try_box_take<ScreensApp>(handle) else { return 0 }
+    let goes_back = youngblood.client.back(app.state) is .Some(_)
+    let json = app.state.screens().json()
+    std.hot.box_put(handle, move app)
+    let bytes = std.bytes.of_str(json)
+    let length = bytes.len() + 1
+    if out.len() < length { return length }
+    out[0] = if goes_back { 1 } else { 0 }
+    for i in 0u64..bytes.len() { out[i + 1] = bytes[i] }
+    length
+}

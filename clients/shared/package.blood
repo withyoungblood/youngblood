@@ -1,0 +1,14 @@
+/// What the desktop and phone apps have in common: the client for the JSON API, the app's state and its screens.
+Package {
+    name: "youngblood.client"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "native_screens" }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    // The phone apps define these. Nothing in the desktop app uses them.
+    ffi: Ffi { symbols: ["youngblood_web_open", "youngblood_web_read", "youngblood_web_close"] }
+}

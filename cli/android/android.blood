@@ -1,0 +1,46 @@
+/// Writes apps/android: the Gradle project that puts the app's Blood code on a phone.
+namespace youngblood_cli.android
+
+pub const FOLDER: str = "apps/android"
+
+/// `source` is where the app gets Youngblood from, as in package.blood, without the folder in the repository.
+pub fn files(app: str, blood: str, source: str) -> Vec<youngblood_cli.NewFile> {
+    let values: Vec<(str, str)> = [
+        ("java_name", java_name(app)), ("kotlin_name", kotlin_name(app)), ("android_source", source.clone()), ("blood", blood.clone()),
+        ("app", app.clone()), ("APP", std.text.upper(app)), ("label", youngblood_cli.label_of(app)),
+    ]
+    [
+        file("package.blood", PACKAGE_BLOOD, values),
+        file("main.blood", MAIN_BLOOD, values),
+        file("build-blood", BUILD_BLOOD, values),
+        file("run", RUN, values),
+        file("gradlew", GRADLEW, values),
+        file(".gitignore", GITIGNORE, values),
+        file("settings.gradle.kts", SETTINGS_GRADLE_KTS, values),
+        file("build.gradle.kts", BUILD_GRADLE_KTS, values),
+        file("gradle.properties", GRADLE_PROPERTIES, values),
+        file("gradle/wrapper/gradle-wrapper.properties", GRADLE_WRAPPER_PROPERTIES, values),
+        file("app/build.gradle.kts", APP_BUILD_GRADLE_KTS, values),
+        file("app/src/main/AndroidManifest.xml", ANDROIDMANIFEST_XML, values),
+        file("app/src/main/java/com/example/${java_name(app)}/MainActivity.kt", MAINACTIVITY_KT, values),
+        file("app/src/main/res/values/styles.xml", STYLES_XML, values),
+        file("app/src/main/res/values-night/styles.xml", NIGHT_STYLES_XML, values),
+        file("app/src/main/res/drawable/icon.xml", ICON_XML, values),
+        file("app/src/main/res/xml/network.xml", NETWORK_XML, values),
+        file("app/src/debug/res/xml/network.xml", DEBUG_NETWORK_XML, values),
+    ]
+}
+
+priv fn file(path: str, template: str, values: Vec<(str, str)>) -> youngblood_cli.NewFile {
+    youngblood_cli.NewFile { path: "$FOLDER/$path", text: youngblood_cli.fill(template, values), is_program: template.starts_with("#!") }
+}
+
+priv const JAVA_WORDS: str = "abstract boolean byte case char class double enum final finally float goto implements import instanceof int interface long native new null package private protected public short static super switch synchronized throw throws transient void volatile"
+
+/// The app's part of its name on Android, where every part is also a Java name.
+pub fn java_name(app: str) -> str { if JAVA_WORDS.split(" ").contains(app) { "${app}_app" } else { app.clone() } }
+
+/// Words that Kotlin keeps for itself and Java doesn't. An app can have such a name, but its Kotlin code has to quote it.
+priv const KOTLIN_WORDS: str = "as fun in is object typealias typeof val var when"
+
+priv fn kotlin_name(app: str) -> str { if KOTLIN_WORDS.split(" ").contains(app) { "`$app`" } else { java_name(app) } }

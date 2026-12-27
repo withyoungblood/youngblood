@@ -1,0 +1,139 @@
+/// The JSON API and its docs, through the whole app.
+namespace youngblood.api
+
+priv const SITE: str = "http://localhost"
+
+priv fn send(method: http.Method, path: str, token: str, body: str) -> http.ClientResponse
+    needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader }
+{
+    let bare = http.ClientRequest.new(method, "$SITE$ROOT$path")
+    let request = if token.is_empty() { bare } else { bare.with_bearer(token)? }
+    http.Call.execute(if body.is_empty() { request } else { request.with_json_body(body) })?
+}
+
+priv fn text_of(answer: http.ClientResponse) -> str { std.bytes.to_str(answer.body) ?? "" }
+
+test "an app can sign in, use a resource and sign out" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let _ = youngblood.accounts.Auth.sign_up("ada@example.com", "Ada", "correct horse battery")?
+            let entered = send(.Post, "/sessions", "", "{\"email\":\"ada@example.com\",\"password\":\"correct horse battery\"}")?
+            assert entered.status == 201
+            let token = std.json.decode<youngblood.accounts.Session>(text_of(entered))?.token
+            assert text_of(send(.Get, "/me", token, "")?).contains("ada@example.com")
+            assert send(.Post, "/notes", token, "{\"title\":\"Engine\"}")?.status == 201
+            assert text_of(send(.Get, "/notes", token, "")?) == "{\"notes\":[{\"id\":1,\"title\":\"Engine\"}]}"
+            assert send(.Delete, "/session", token, "")?.status == 204
+            assert send(.Get, "/notes", token, "")?.status == 401
+
+            let access = youngblood.accounts.create_access_token("notes", 1, "Script")?.value
+            assert access.starts_with("notes_")
+            assert send(.Get, "/notes", access, "")?.status == 200
+            assert send(.Delete, "/session", access, "")?.status == 403
+        }
+    }
+}
+
+test "an app can create an account, unless sign-up is closed" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let cost = youngblood.accounts.HashCost.for_tests()
+        let ada = "{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery\"}"
+        for is_open in [false, true] {
+            let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false, open_sign_up: is_open }
+            provide {
+                youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+                youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+                youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+            } {
+                let about = std.json.decode<youngblood.accounts.About>(text_of(send(.Get, "/app", "", "")?))?
+                assert about.id == "notes" && about.open_sign_up == is_open
+                let joined = send(.Post, "/users", "", ada)?
+                if !is_open {
+                    assert joined.status == 403
+                    assert sql"SELECT count(*) FROM users".scalar<i64>()? == 0
+                    continue
+                }
+                assert joined.status == 201
+                let token = std.json.decode<youngblood.accounts.Session>(text_of(joined))?.token
+                assert text_of(send(.Get, "/me", token, "")?).contains("ada@example.com")
+                assert send(.Post, "/users", "", ada)?.status == 409
+                assert send(.Post, "/users", "", ada.replace("ada@", "eve@").replace("correct horse battery", "short"))?.status == 422
+            }
+        }
+    }
+}
+
+test "refusals follow RFC 9457 and say what to do" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let user = youngblood.accounts.create_user("ada@example.com", "Ada")?
+            let token = youngblood.accounts.create_access_token("notes", user.id, "Script")?.value
+            assert send(.Post, "/notes", token, "{\"title\":\"Engine\"}")?.status == 201
+            let cases: Vec<(http.Method, str, str, u16)> = [
+                (.Patch, "/notes/1", "{\"title\":null}", 422), (.Patch, "/notes/1", "[", 422), (.Patch, "/notes/9", "{}", 404),
+                (.Post, "/notes", "{\"title\":\" \"}", 422), (.Post, "/notes", "{\"titel\":\"x\"}", 422), (.Post, "/notes", "[", 422),
+                (.Get, "/nowhere", "", 404), (.Delete, "/notes", "", 405),
+            ]
+            for c in cases {
+                let answer = send(c.0, c.1, token, c.2)?
+                assert answer.status == c.3
+                assert answer.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+                assert !std.json.decode<Problem>(text_of(answer))?.detail.is_empty()
+            }
+            assert text_of(send(.Patch, "/notes/1", token, "{\"title\":null}")?).contains("\\\"title\\\"")
+            assert send(.Patch, "/notes/1", token, "{\"title\":\"Mill\",\"updated_at\":null}")?.status == 200
+        }
+    }
+}
+
+test "the document and the docs page cover every endpoint" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let document = std.json.Value.parse(openapi(plan))?
+            let paths = document.get("paths")?
+            for e in plan.endpoints {
+                assert paths.get(e.endpoint.path)?.get_view(std.text.lower(std.Name.name(e.endpoint.method))).is_some()
+            }
+            let page = docs_page(plan, youngblood.User { id: 1, email: "a@x.org", name: "Ada" }, SITE).into_str()
+            for id in ["account_about", "account_sign_up", "account_sign_in", "notes_list", "notes_create"] {
+                assert page.contains("id=\"$id\"")
+                assert openapi(plan).contains("\"operationId\":\"$id\"")
+            }
+        }
+    }
+}

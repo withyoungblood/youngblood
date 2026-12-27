@@ -1,0 +1,238 @@
+/// What an app's exported functions do. `host/BloodViewController.m` calls those.
+///
+/// Everything runs on the main thread, except `carry_out`, which waits for the server on another.
+namespace youngblood.ios
+
+/// `Answered` in BloodViewController.m: `a` and `b` are the halves of what `carry_out` returned.
+priv const EV_ANSWERED: u32 = 4096
+/// A swipe from the left edge.
+const EV_BACK: u32 = 4101
+/// `Heard` in BloodViewController.m: `a` and `b` are the halves of what `listen` passed on.
+priv const EV_HEARD: u32 = 4103
+/// The phone moved to another time zone.
+priv const EV_ZONE: u32 = 4102
+/// The app shows its screens with SwiftUI. See `ios/Screens.swift` in `native_screens`.
+const EV_SHOWS_SCREENS: u32 = 4104
+/// Something on one of those was used. The text is the key of it, a line break, and what it holds now.
+const EV_USED: u32 = 4105
+/// Three bits of the answer to an event say which keyboard the field wants.
+priv const KEYBOARD_SHIFT: u32 = 5
+/// `AtEnd` in BloodViewController.m: the last scroll moved nothing. It is Blood's REQ_SNAPSHOT, which this app has no use for.
+priv const REQ_AT_END: u32 = 4
+/// The longest text that a field with one line takes, in bytes.
+priv const FIELD_BYTES: u32 = 65_535
+
+pub extern service Phone {
+    /// Calls the app's `youngblood_carry_out(job)` on another thread, and then delivers what it returns.
+    fn send(handle: u64, job: u64) = "youngblood_send"
+    /// Calls the app's `youngblood_listen` with these on a thread of its own, again and again while the app is in the
+    /// foreground. It stops the last one first, and without a token it does only that.
+    fn follow(handle: u64, server: [u8], token: [u8]) = "youngblood_follow"
+}
+
+pub shareable extern service PhoneLine {
+    /// Delivers a piece of news, or returns false because nobody follows it any more.
+    fn hear(news: u64) -> bool = "youngblood_hear"
+}
+
+pub extern service PhoneClock {
+    /// Writes two numbers for each time that the clocks change: when, and how far they are ahead of UTC from then on.
+    /// Both are in seconds. Returns how many numbers there are, and writes none if they don't fit.
+    fn changes(mut out: [i64]) -> u64 = "youngblood_zone_changes"
+}
+
+/// What the exports in the app's own main.blood provide, beside `std.sys.Host`. Blood lets only a program do that.
+pub bundle Ios = { Phone, PhoneLine, PhoneClock, ui.WindowHost, ui.desktop.KeychainSys, youngblood.client.Web }
+
+priv fn phone_zone() -> youngblood.client.Zone needs { PhoneClock } {
+    let none: [i64; 0] = []
+    let numbers = std.Vec.filled<i64>(PhoneClock.changes(mut none), 0)
+    let _ = PhoneClock.changes(mut numbers)
+    zone_of(numbers)
+}
+
+fn zone_of(numbers: Vec<i64>) -> youngblood.client.Zone {
+    let changes: Vec<youngblood.client.ZoneChange> = []
+    for i in 0..numbers.len() / 2 {
+        changes.push(youngblood.client.ZoneChange { from_seconds: numbers[2 * i], offset: numbers[2 * i + 1] })
+    }
+    youngblood.client.Zone { changes }
+}
+
+struct App { page: Page, surface: ui.ios.Surface<youngblood.client.Msg>, following: str = "", is_at_end: bool = false }
+
+priv struct Heard { token: str, news: youngblood.client.News }
+
+struct Page { state: youngblood.client.State }
+
+impl ui.App<youngblood.client.Msg> for Page {
+    fn draw(s: Page, mut v: ui.View<youngblood.client.Msg>) { youngblood.client.draw_phone(s.state, mut v) }
+    fn on(mut s: Page, msg: youngblood.client.Msg, mut cmds: ui.Cmds<youngblood.client.Msg>) { youngblood.client.on(mut s.state, msg.clone(), mut cmds) }
+}
+
+priv struct Job { server: str, ticket: youngblood.client.Ticket }
+
+priv struct Done { number: u64, answer: youngblood.client.Answer }
+
+priv fn server() -> str needs { std.sys.Env } {
+    let setting = std.sys.Env.var("YOUNGBLOOD_SERVER") ?? ""
+    // A wrong address gets an error on the first request. It must not fall back to another server.
+    youngblood.client.server_address(setting) ?? "https://invalid.invalid"
+}
+
+/// Starts the app, and returns its handle.
+pub fn open(client: youngblood.client.App) -> u64 needs { std.sys.Env, std.sys.Stdio, ui.desktop.KeychainSys, PhoneClock } {
+    let address = server()
+    provide { ui.desktop.CredentialHost.Live, youngblood.client.SavedSession.Keychain(client.id.clone(), address.clone()) } {
+        let app = App.new(youngblood.client.State.resume(client, address))
+        app.page.state.zone = phone_zone()
+        std.hot.box_new(move app)
+    }
+}
+
+/// UIKit edits long texts and picks times.
+fn App.new(move state: youngblood.client.State) -> App {
+    state.controls = youngblood.client.Controls { edits_long_text: true, picks_times: true }
+    App { page: Page { state: move state }, surface: ui.ios.Surface.new<youngblood.client.Msg>(2048, .Dark) }
+}
+
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<App>(handle) }
+
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32
+    needs { std.sys.Env, std.sys.Stdio, ui.desktop.KeychainSys, ui.WindowHost, Phone, PhoneClock }
+{
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return 0 }
+    app.surface.window.prefer(if reduce_motion { ui.MotionPref.Instant } else { ui.MotionPref.Full })
+    match kind {
+        EV_ANSWERED => answered(mut app, join(a, b)),
+        EV_HEARD => heard(mut app, join(a, b)),
+        EV_ZONE => app.page.state.zone = phone_zone(),
+        EV_SHOWS_SCREENS => app.page.state.controls.shows_screens = true,
+        EV_USED => used(mut app, std.text.from_utf8_lossy(text)),
+        _ => app.take(ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }, std.text.from_utf8_lossy(text)),
+    }
+    let address = server()
+    let id = app.page.state.app.id.clone()
+    provide { ui.desktop.CredentialHost.Live, youngblood.client.SavedSession.Keychain(id, address.clone()) } {
+        app.page.state.save_session()
+    }
+    let tickets = std.mem.take(mut app.page.state.outbox)
+    for ticket in move tickets { Phone.send(handle, std.hot.box_new_shared(Job { server: address.clone(), ticket: move ticket })) }
+    if app.follow() is .Some(token) { Phone.follow(handle, std.bytes.of_str(address), std.bytes.of_str(token)) }
+    app.surface.frame(app.page, handle)
+    let requests = app.requests()
+    std.hot.box_put(handle, move app)
+    requests
+}
+
+/// The token to hear about changes with, if it isn't the same as before. It is empty when nobody is signed in.
+fn App.follow(mut app: App) -> Option<str> {
+    let token = app.page.state.token()
+    if token == app.following { return .None }
+    app.following = token.clone()
+    .Some(token)
+}
+
+/// What the person did. `text` is what they typed, for the events that have one.
+fn App.take(mut app: App, ev: ui.engine.HostEvent, move text: str) {
+    let before = app.scrolled()
+    match ev.kind {
+        EV_BACK => { if youngblood.client.back(app.page.state) is .Some(msg) { tell(mut app, msg) } }
+        EV_TEXT => { if app.is_long() { youngblood.client.type_whole(mut app.page.state, mut app.surface.window, move text) } }
+        EV_TEXT_ENDED => app.surface.window.input(mut app.page, .Focus { id: ui.Id.none() }),
+        EV_PICKED => tell(mut app, .Picked { seconds: picked(ev) }),
+        EV_PICKER_CLOSED => tell(mut app, .ClosePicker),
+        ui.engine.EV_COMMIT => typed(mut app, move text),
+        _ => ui.ios.route(mut app.surface.window, mut app.page, ev),
+    }
+    app.is_at_end = ev.kind == ui.engine.EV_SCROLL && app.scrolled() == before
+}
+
+/// How far everything on the page is scrolled, taken together.
+priv fn App.scrolled(app: App) -> f32 {
+    let all: f32 = 0.0
+    for one in app.surface.window.eph.scroll { all += one.y.seg.target }
+    all
+}
+
+/// What UIKit has to do after an event. A long text has UIKit's own text view, which opens the keyboard itself.
+fn App.requests(app: App) -> u32 {
+    let w = app.surface.window
+    let at_end = if app.is_at_end { REQ_AT_END } else { 0 }
+    if ui.engine.current_field(w, w.focused()) is .None || app.is_long() { return app.surface.requests(0, false) | at_end }
+    let keyboard = keyboard_number(youngblood.client.focused_input(app.page.state, w) ?? .Text)
+    app.surface.requests(FIELD_BYTES, false) | at_end | (keyboard << KEYBOARD_SHIFT)
+}
+
+/// The numbers of `KeyboardText` and the others in BloodViewController.m.
+priv fn keyboard_number(input: youngblood.client.Input) -> u32 {
+    match input { .Email => 1, .Password => 2, .Number => 3, .Text | .LongText { .. } => 0 }
+}
+
+priv fn App.is_long(app: App) -> bool {
+    let w = app.surface.window
+    ui.engine.current_field(w, w.focused()) is .Some(field) && field.kind is .MultiLine
+}
+
+/// Describes what UIKit shows over the page, for `host/BloodOver.m`.
+pub fn over(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return 0 }
+    let length = app.over().write(mut out)
+    std.hot.box_put(handle, move app)
+    length
+}
+
+fn App.over(app: App) -> Over {
+    let s = app.page.state
+    if s.controls.shows_screens { return .Screens { json: s.screens().json() } }
+    if s.picking is .Some(picking) {
+        return .Date { label: picking.label.clone(), seconds: picking.seconds, may_be_empty: picking.is_optional }
+    }
+    let w = app.surface.window
+    let .Some(.LongText { field }) = youngblood.client.focused_input(s, w) else { return .Nothing }
+    let label = if s.form is .Some(form) { form.resource.fields[field].label.clone() } else { "" }
+    text_over(w, label, youngblood.client.focused_text(s, w) ?? "", ui.Color.from_rgb(youngblood.client.TEXT, 1.0), ui.Color.from_rgb(youngblood.client.BG, 1.0))
+}
+
+/// Sends one request and waits for its answer. Returns 0 if `job` was already carried out.
+pub fn carry_out(job: u64) -> u64 needs { youngblood.client.Web } {
+    let .Some(Job { server, ticket }) = std.hot.try_box_into_inner<Job>(job) else { return 0 }
+    provide { youngblood.client.PhoneClient, youngblood.client.Core.Http(move server) } {
+        let answer = youngblood.client.carry_out(ticket.request)
+        std.hot.box_new_shared(Done { number: ticket.number, answer: move answer })
+    }
+}
+
+priv fn answered(mut app: App, done: u64) {
+    let .Some(Done { number, answer }) = std.hot.try_box_into_inner<Done>(done) else { return }
+    tell(mut app, .Answered { number, answer: move answer })
+}
+
+fn used(mut app: App, text: str) {
+    let end = text.find("\n") ?? return
+    let value = text[end + 1..text.len()].clone()
+    if app.page.state.message(text[0..end], value) is .Some(msg) { tell(mut app, msg) }
+}
+
+priv fn heard(mut app: App, news: u64) {
+    let .Some(Heard { token, news }) = std.hot.try_box_into_inner<Heard>(news) else { return }
+    tell(mut app, .Heard { token, news })
+}
+
+/// Waits for news from the server, and passes it on. Returns whether to try again once the connection is lost.
+pub fn listen(server: [u8], token: [u8]) -> bool needs { youngblood.client.Web, PhoneLine } {
+    let token = std.text.from_utf8_lossy(token)
+    provide { youngblood.client.PhoneClient } {
+        youngblood.client.listen(std.text.from_utf8_lossy(server), token) { news =>
+            PhoneLine.hear(std.hot.box_new_shared(Heard { token: token.clone(), news: news.clone() }))
+        }
+    }
+}
+
+/// Replaces the selection. The view controller has just selected what the keyboard changed.
+priv fn typed(mut app: App, move words: str) {
+    let input = if words.is_empty() { ui.Input.Key { key: .Backspace } } else { ui.Input.Commit { text: move words } }
+    app.surface.window.input(mut app.page, input)
+}
+
+priv fn tell(mut app: App, msg: youngblood.client.Msg) { ui.dispatch(mut app.surface.window, mut app.page, msg) }

@@ -1,0 +1,143 @@
+/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace kitchen_sink.readings
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/readings" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/readings" },
+        youngblood.web.Page { action: "show", method: .Get, path: "/readings/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/readings/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/readings/{id}" },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/readings/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked who is signed in and where a form came from.
+pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, viewer, list_readings(viewer)?, ReadingInput {}, "", choices(viewer)?),
+        "create" => {
+            let input = read_form(req)?
+            try {
+                let _ = create_reading(viewer, input)?
+                .Redirect { path: "/readings" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, viewer, list_readings(viewer)?, input, message, choices(viewer)?),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let reading = get_reading(viewer, youngblood.web.path_id(req)?)?
+            show_page(reading, is_owner(viewer, reading.id)?, choices(viewer)?)
+        }
+        "edit" => {
+            let reading = get_reading(viewer, youngblood.web.path_id(req)?)?
+            require_owner(viewer, reading.id)?
+            let input = ReadingInput {
+                value: .Some(reading.value),
+                taken_at: .Some(reading.taken_at),
+                item_id: .Some(reading.item_id),
+            }
+            edit_page(viewer, 200, reading.id, .Some(reading.updated_at), input, "", choices(viewer)?)?
+        }
+        "update" => {
+            let id = get_reading(viewer, youngblood.web.path_id(req)?)?.id
+            require_owner(viewer, id)?
+            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)?
+            try {
+                let _ = update_reading(viewer, id, seen, input)?
+                .Redirect { path: "/readings" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(viewer, 422, id, seen, input, message, choices(viewer)?)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_reading(viewer, youngblood.web.path_id(req)?)?
+            .Redirect { path: "/readings" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> ReadingInput fails { youngblood.Refusal } {
+    ReadingInput {
+        value: youngblood.web.number_field(req, "value", "Value")?,
+        taken_at: youngblood.web.time_field(req, "taken_at", "Taken")?,
+        item_id: youngblood.web.number_field(req, "item_id", "Item")?,
+    }
+}
+
+/// What a reading can point at.
+priv struct Choices { item: Vec<(str, str)> }
+
+priv fn choices(viewer: youngblood.User) -> Choices needs { sql.Db } fails { sql.Error } {
+    let item_choices: Vec<(str, str)> = [("", "Choose an item")]
+    for i in kitchen_sink.items.list_items(viewer)? { item_choices.push(("${i.id}", i.title.clone())) }
+    Choices { item: item_choices }
+}
+
+priv fn list_page(status: u16, viewer: youngblood.User, readings: Vec<Reading>, input: ReadingInput, message: str, choices: Choices) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/readings/${r.id}">Reading ${r.id}</a><span class="muted">${r.value}</span><span class="muted">${youngblood.web.format_when(r.taken_at)}</span></li>
+        """ for r in readings])
+    let add = if viewer.is_visitor() { html"" } else {
+        html"""
+            <h2>Add a reading</h2>
+            ${form("/readings", .None, input, message, choices)}
+            """
+    }
+    .Page { status, title: "Readings", content: html"""
+        <h1>Readings</h1>
+        <ul class="rows" data-live>$rows</ul>
+        $add
+        """ }
+}
+
+priv fn show_page(r: Reading, can_change: bool, choices: Choices) -> youngblood.web.Answer {
+    let edit = if !can_change { html"" } else {
+        html"""
+            <p><a class="button" href="/readings/${r.id}/edit">Edit</a></p>
+            """
+    }
+    .Page { status: 200, title: "Reading", content: html"""
+        <h1 data-live>Reading ${r.id}</h1>
+        <dl class="record" data-live>
+            <dt>Value</dt><dd>${r.value}</dd>
+            <dt>Taken</dt><dd>${youngblood.web.format_when(r.taken_at)}</dd>
+            <dt>Item</dt><dd>${youngblood.web.label_of(choices.item, "${r.item_id}")}</dd>
+        </dl>
+        $edit
+        """ }
+}
+
+priv fn edit_page(viewer: youngblood.User, status: u16, id: i64, seen: Option<i64>, input: ReadingInput, message: str, choices: Choices) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(viewer, "readings", id, "/readings/$id/delete")?
+    .Page { status, title: "Edit reading", content: html"""
+        <h1>Edit reading</h1>
+        ${form("/readings/$id", seen, input, message, choices)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: ReadingInput, message: str, choices: Choices) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path">
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <label>Value<input type="number" name="value" value="${youngblood.web.number_value(input.value)}" required></label>
+            <label>Taken (UTC)${youngblood.web.time_input("taken_at", input.taken_at, true)}</label>
+            <label>Item${youngblood.web.select("item_id", choices.item, youngblood.web.number_value(input.item_id), true)}</label>
+            <button>Save</button>
+        </form>
+        """
+}

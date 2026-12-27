@@ -1,0 +1,381 @@
+/// Reads and changes records of any registered resource.
+///
+/// Table and column names in these queries come from the registry and the database's own schema, never from
+/// a request. Values are always bound as parameters.
+namespace youngblood.admin
+
+priv const PAGE_SIZE: i64 = 50
+priv const MAX_OPTIONS: i64 = 500
+priv const PREVIEW_CHARS: i64 = 100
+
+/// `cells` match the columns they were loaded with. An empty column is `.None`.
+///
+/// `prints` holds the fingerprint of each value for the form. `too_big` marks stored values that a form can't
+/// send back.
+priv struct Entry { id: i64, label: str, cells: Vec<Option<str>>, prints: Vec<str>, too_big: Vec<bool> }
+
+@derive(sql.Row)
+priv struct RawEntry { id: i64, label: str, cells: str }
+
+priv struct Listing { entries: Vec<Entry>, total: i64 }
+
+@derive(sql.Row)
+priv struct Choice { id: i64, label: str }
+
+/// Records elsewhere that point at the one being deleted.
+priv struct Related { label: str, count: i64, blocks: bool }
+
+priv fn count_records(resource: Table) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.ident(resource.table)}".scalar<i64>()?
+}
+
+priv fn list_entries(resource: Table, columns: Vec<Column>, filter: sql.Query, page: i64) -> Listing
+    needs { AdminSite, sql.Db }
+    fails { sql.Error }
+{
+    let table = sql.ident(resource.table)
+    let total = sql"SELECT count(*) FROM $table r WHERE $filter".scalar<i64>()?
+    let offset = (page - 1) * PAGE_SIZE
+    let rows = sql"SELECT r.${youngblood.db.row_id()} AS id, ${label_sql(resource, "r")} AS label, ${cells_sql(columns, true)} AS cells FROM $table r WHERE $filter ORDER BY r.${youngblood.db.row_id()} DESC LIMIT $PAGE_SIZE OFFSET $offset".query_as<RawEntry>()?
+    let entries: Vec<Entry> = []
+    for row in rows { entries.push(decode_entry(row, columns, true)?) }
+    Listing { entries, total }
+}
+
+priv fn load_entry(resource: Table, columns: Vec<Column>, id: i64) -> Entry
+    needs { AdminSite, sql.Db }
+    fails { Missing, sql.Error }
+{
+    let found = sql"SELECT r.${youngblood.db.row_id()} AS id, ${label_sql(resource, "r")} AS label, ${cells_sql(columns, false)} AS cells FROM ${sql.ident(resource.table)} r WHERE r.${youngblood.db.row_id()} = $id".query_opt<RawEntry>()?
+    match move found { .Some(row) => decode_entry(row, columns, false)?, .None => fail Missing {} }
+}
+
+/// What a foreign key can point at, or `.None` if there are too many to list.
+priv fn load_choices(table: str) -> Option<Vec<Choice>> needs { AdminSite, sql.Db } fails { sql.Error } {
+    let resource = table_or_plain(table)
+    let limit = MAX_OPTIONS + 1
+    let rows = sql"SELECT c.id, c.label FROM (SELECT r.${youngblood.db.row_id()} AS id, ${label_sql(resource, "r")} AS label FROM ${sql.ident(table)} r) c ORDER BY lower(c.label), c.id LIMIT $limit".query_as<Choice>()?
+    if rows.len().to_i64() > MAX_OPTIONS { .None } else { .Some(rows) }
+}
+
+priv fn load_related(resource: Table, id: i64) -> Vec<Related> needs { AdminSite, sql.Db } fails { sql.Error } {
+    let related: Vec<Related> = []
+    for key in youngblood.db.references_to(resource.table)? {
+        let count = sql"SELECT count(*) FROM ${sql.ident(key.table)} r WHERE r.${sql.ident(key.column)} = $id".scalar<i64>()?
+        let blocks = key.on_delete != "CASCADE" && key.on_delete != "SET NULL"
+        let known = find_table(key.table)
+        // Hidden tables, such as sessions, only matter when they stop the record from being deleted.
+        if count == 0 || (known.is_none() && !blocks) { continue }
+        let name = match known { .Some(r) => counted(count, r), .None => "$count in ${key.table}" }
+        related.push(Related { label: "$name (${std.text.lower(label_of(key.column))})", count, blocks })
+    }
+    related
+}
+
+/// Creates a record when `id` is `.None`, and edits it otherwise. Only fields that were sent and that differ
+/// from the stored value are written. Returns the record's id.
+priv fn save(admin: Admin, resource: Table, columns: Vec<Column>, id: Option<i64>, form: [(str, str)]) -> i64
+    needs { AdminSite, sql.Db }
+    fails { Conflict, Invalid, Missing, Unavailable, sql.Error }
+{
+    save_as(.Some(admin.clone()), resource, columns, id, form)?
+}
+
+/// The same, where `.None` is someone who controls the database file. See `operator.blood`.
+priv fn save_as(admin: Option<Admin>, resource: Table, columns: Vec<Column>, id: Option<i64>, form: [(str, str)]) -> i64
+    needs { AdminSite, sql.Db }
+    fails { Conflict, Invalid, Missing, Unavailable, sql.Error }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            if admin is .Some(a) { require_active(a)? }
+            let before = match id { .Some(value) => load_entry(resource, columns, value)?.cells, .None => [Option<str>.None for _ in columns] }
+            let names: Vec<str> = []
+            let values: Vec<sql.Val> = []
+            let conflicts: Vec<str> = []
+            for i in 0..columns.len() {
+                let column = columns[i]
+                if column.read_only { continue }
+                let .Some(text) = sent_value(form, column) else { continue }
+                if id.is_some() {
+                    let stored = canonical_cell(column, before[i])
+                    if text == stored || !was_edited(form, column, text) { continue }
+                    if was_changed_since(form, column, stored) { conflicts.push(label_of(column.name)) }
+                }
+                if id.is_none() && text.is_empty() && (column.has_default || column.nullable) { continue }
+                values.push(read_value(resource, column, text)?)
+                names.push(column.name.clone())
+            }
+            if !conflicts.is_empty() { fail Conflict { labels: std.text.join(conflicts, ", ") } }
+            let secrets: Vec<(str, str)> = []
+            for s in resource.secrets {
+                let value = http.Form.get_cloned(form, s.name) ?? ""
+                if !value.is_empty() { secrets.push((s.name.clone(), value)) }
+            }
+            let saved_id = match id {
+                .Some(value) => { update(resource, value, names, values)?; value }
+                .None => {
+                    let columns_set = names.clone()
+                    // An empty hash matches no password. `admin_saved` replaces it if one was given.
+                    if resource.table == "admin_users" {
+                        columns_set.push("password_hash")
+                        values.push(sql.text(""))
+                    }
+                    insert(resource, columns_set, values)?
+                }
+            }
+            if resource.table == "admin_users" {
+                let .Some(a) = admin else { fail Invalid { message: ADMINS_ELSEWHERE.clone() } }
+                admin_saved(a, saved_id, secrets)?
+            } else {
+                AdminSite.saved(tx, resource.table, saved_id, secrets.clone())?
+            }
+            for s in secrets { names.push(s.0.clone()) }
+            if id.is_none() || !names.is_empty() {
+                let label = load_entry(resource, [], saved_id)?.label
+                record_change(id_of(admin), if id.is_none() { "created" } else { "edited" }, resource.table, saved_id, label, std.text.join(names, ", "))?
+            }
+            saved_id
+        }
+    })?
+}
+
+/// A form also carries a fingerprint of each value it was loaded with. It shows which fields the person
+/// edited, so that saving an old form doesn't undo what someone else changed in the meantime.
+priv fn fingerprint(column: Column, value: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical(column, value))))
+}
+
+priv fn fingerprint_of(column: Column, cell: Option<str>) -> str {
+    fingerprint(column, canonical_cell(column, cell))
+}
+
+priv fn canonical_cell(column: Column, cell: Option<str>) -> str {
+    match cell { .Some(value) => canonical(column, value), .None => "" }
+}
+
+priv fn fingerprint_name(column: Column) -> str { "was:${column.name}" }
+
+/// The value as a browser would send it back unedited. A one-line input drops line breaks.
+priv fn canonical(column: Column, value: str) -> str {
+    let text = value.replace("\r\n", "\n").replace("\r", "\n")
+    if column.kind == .LongText { text } else { text.replace("\n", "") }
+}
+
+priv fn sent_value(form: [(str, str)], column: Column) -> Option<str> {
+    match http.Form.get_cloned(form, column.name) { .Some(sent) => .Some(canonical(column, sent)), .None => .None }
+}
+
+priv fn was_edited(form: [(str, str)], column: Column, text: str) -> bool {
+    match http.Form.get_cloned(form, fingerprint_name(column)) { .Some(was) => was != fingerprint(column, text), .None => true }
+}
+
+priv fn was_changed_since(form: [(str, str)], column: Column, stored: str) -> bool {
+    match http.Form.get_cloned(form, fingerprint_name(column)) { .Some(was) => was != fingerprint(column, stored), .None => false }
+}
+
+priv fn delete(admin: Admin, resource: Table, id: i64)
+    needs { AdminSite, sql.Db }
+    fails { Missing, sql.Error }
+{
+    delete_as(.Some(admin.clone()), resource, id)?
+}
+
+priv fn delete_as(admin: Option<Admin>, resource: Table, id: i64)
+    needs { AdminSite, sql.Db }
+    fails { Missing, sql.Error }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if admin is .Some(a) { require_active(a)? }
+            let label = load_entry(resource, [], id)?.label
+            let _ = sql"DELETE FROM ${sql.ident(resource.table)} WHERE ${youngblood.db.row_id()} = $id".exec()?
+            record_change(id_of(admin), "deleted", resource.table, id, label, "")?
+        }
+    })?
+}
+
+priv fn count_attention(resource: Table) -> i64 needs { sql.Db } fails { sql.Error } {
+    let .Some(a) = resource.attention else { return 0 }
+    sql"SELECT count(*) FROM ${sql.ident(resource.table)} WHERE ${sql.ident(a.column)} = ${a.value}".scalar<i64>()?
+}
+
+priv fn needs_attention(resource: Table, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(a) = resource.attention else { return false }
+    sql"SELECT EXISTS (SELECT 1 FROM ${sql.ident(resource.table)} WHERE ${youngblood.db.row_id()} = $id AND ${sql.ident(a.column)} = ${a.value})".scalar<bool>()?
+}
+
+/// Does nothing if the record no longer needs attention, for example because another admin was first.
+priv fn attend(admin: Admin, resource: Table, id: i64)
+    needs { AdminSite, sql.Db }
+    fails { Missing, sql.Error }
+{
+    let .Some(a) = resource.attention else { fail Missing {} }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            require_active(admin)?
+            let label = load_entry(resource, [], id)?.label
+            if needs_attention(resource, id)? {
+                AdminSite.attend(tx, resource.table, id)?
+                record_change(.Some(admin.id), "edited", resource.table, id, label, a.column)?
+            }
+        }
+    })?
+}
+
+priv fn id_of(admin: Option<Admin>) -> Option<i64> { match admin { .Some(a) => .Some(a.id), .None => .None } }
+
+/// Adds a line to the log. It names the changed fields but never holds their values.
+priv fn record_change(admin: Option<i64>, action: str, table: str, id: i64, label: str, fields: str)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let _ = sql"INSERT INTO admin_log(admin_id, action, resource, record_id, record, fields) VALUES($admin, $action, $table, $id, $label, $fields)".exec()?
+}
+
+priv fn update(resource: Table, id: i64, names: Vec<str>, values: Vec<sql.Val>) needs { sql.Db } fails { sql.Error } {
+    if names.is_empty() { return }
+    let changes = sql.begin(4, 64)
+    for i in 0..names.len() {
+        if i > 0 { changes.lit(", ") }
+        changes.push_ident(names[i])
+        changes.lit(" = ")
+        changes.push_val(values[i].clone())
+    }
+    // Grows with every change, even within a second, so that an edit based on an older copy can be refused.
+    if has_updated_at(resource)? {
+        changes.lit(", updated_at = ")
+        changes.push_query(youngblood.db.larger(sql"updated_at + 1", youngblood.db.now()))
+    }
+    let _ = sql"UPDATE ${sql.ident(resource.table)} SET ${changes.finish()} WHERE ${youngblood.db.row_id()} = $id".exec()?
+}
+
+priv fn insert(resource: Table, names: Vec<str>, values: Vec<sql.Val>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = sql.ident(resource.table)
+    if names.is_empty() { return youngblood.db.insert(if sql.Db.dialect() == .Mysql { sql"INSERT INTO $table() VALUES ()" } else { sql"INSERT INTO $table DEFAULT VALUES" })? }
+    let targets = sql.begin(4, 64)
+    for i in 0..names.len() {
+        if i > 0 { targets.lit(", ") }
+        targets.push_ident(names[i])
+    }
+    youngblood.db.insert(sql"INSERT INTO $table(${targets.finish()}) VALUES ${sql.list(values)}")?
+}
+
+priv fn has_updated_at(resource: Table) -> bool needs { sql.Db } fails { sql.Error } {
+    youngblood.db.columns(resource.table)?.any({ c => c.name == "updated_at" })
+}
+
+/// Turns what was typed into the value to store.
+priv fn read_value(resource: Table, column: Column, text: str) -> sql.Val
+    needs { AdminSite, sql.Db }
+    fails { Invalid, sql.Error }
+{
+    let label = label_of(column.name)
+    if text.trim().is_empty() {
+        if column.nullable { return sql.null() }
+        if !column.has_default || column.kind != .Text && column.kind != .LongText { fail Invalid { message: "$label can't be empty." } }
+    }
+    match column.kind {
+        .Text | .LongText => {
+            if column.max_chars > 0 && std.text.char_count(text) > column.max_chars {
+                fail Invalid { message: "$label can have up to ${column.max_chars} characters." }
+            }
+            if column.max_bytes > 0 && text.len() > column.max_bytes {
+                fail Invalid { message: "$label can have up to ${column.max_bytes} bytes." }
+            }
+            sql.text(AdminSite.clean(resource.table, column.name, if column.kind == .Text { text.trim() } else { text.clone() })?)
+        }
+        .Choice { options } => {
+            if !options.contains(text) { fail Invalid { message: "Choose one of the options for $label." } }
+            sql.text(text)
+        }
+        .Flag => {
+            if text != "0" && text != "1" { fail Invalid { message: "Choose yes or no for $label." } }
+            sql.int(if text == "1" { 1 } else { 0 })
+        }
+        .Number | .Reference { .. } => {
+            let number: Option<i64> = try std.num.parse_i64(text.trim())
+            let .Some(number) = number else { fail Invalid { message: "$label must be a whole number." } }
+            sql.int(number)
+        }
+        .Time => {
+            let .Some(seconds) = seconds_of(text) else { fail Invalid { message: "$label must be a date and time." } }
+            sql.int(seconds)
+        }
+        .Id | .Binary => fail Invalid { message: "$label can't be changed." },
+    }
+}
+
+/// The time that `text` stands for, or nothing if it isn't one. It is a day, with or without a time, in UTC
+/// unless it ends in an offset such as `+02:00`.
+pub fn seconds_of(text: str) -> Option<i64> {
+    let date = text.trim().replace(" ", "T")
+    if youngblood.web.parse_civil(if date.len() == 10 { "${date}T00:00" } else { date }) is .Some(at) { return .Some(at) }
+    let at = std.time.parse_rfc3339(date) ?? return .None
+    .Some(at.ns / 1_000_000_000)
+}
+
+/// The name of the record that `alias` stands for, or its id when it has no name.
+priv fn label_sql(resource: Table, alias: str) -> sql.Query needs { sql.Db } {
+    let row = sql.ident(alias)
+    let plain = "${capitalize(resource.singular)} #"
+    let numbered = sql"${youngblood.db.as_text(sql"$plain")} || $row.${youngblood.db.row_id()}"
+    if resource.title.is_empty() { return numbered }
+    sql"coalesce(nullif(substr(${youngblood.db.as_text(sql"$row.${sql.ident(resource.title)}")}, 1, 200), ''), $numbered)"
+}
+
+/// Every column of `r` as text in one JSON array, because the number of columns isn't known in advance.
+/// A preview shortens long text and names what a foreign key points at.
+priv fn cells_sql(columns: Vec<Column>, preview: bool) -> sql.Query needs { AdminSite, sql.Db } {
+    youngblood.db.json_array([cell_sql(c, preview) for c in columns])
+}
+
+priv fn cell_sql(column: Column, preview: bool) -> sql.Query needs { AdminSite, sql.Db } {
+    let name = sql.ident(column.name)
+    let text = youngblood.db.as_text(sql"r.$name")
+    match column.kind {
+        .Binary => sql"length(r.$name) || ' bytes'",
+        .Reference { table } => {
+            if !preview { return text }
+            sql"(SELECT ${label_sql(table_or_plain(table), "x")} FROM ${sql.ident(table)} x WHERE x.${youngblood.db.row_id()} = r.$name)"
+        }
+        .Text | .LongText | .Choice { .. } if preview => sql"substr($text, 1, ${sql.frag("$PREVIEW_CHARS")})",
+        _ => text,
+    }
+}
+
+priv fn matching(columns: Vec<Column>, search: str) -> sql.Query needs { sql.Db } {
+    if search.is_empty() { return sql.frag("1 = 1") }
+    let any = sql.begin(4, 64)
+    any.lit("(0 = 1")
+    for c in columns {
+        if !is_searchable(c) { continue }
+        any.lit(" OR ")
+        any.push_query(youngblood.db.contains(youngblood.db.as_text(sql"r.${sql.ident(c.name)}"), search))
+    }
+    any.lit(")")
+    any.finish()
+}
+
+priv fn is_searchable(c: Column) -> bool { c.kind is .Text | .LongText | .Choice { .. } }
+
+/// A table that isn't registered has no name to show, so its records are shown by id.
+priv fn table_or_plain(table: str) -> Table needs { AdminSite } {
+    find_table(table) ?? Table { table: table.clone(), singular: table.replace("_", " "), plural: table.clone() }
+}
+
+priv fn decode_entry(row: RawEntry, columns: Vec<Column>, preview: bool) -> Entry fails { sql.Error } {
+    let cells = std.json.decode<Vec<Option<str>>>(row.cells) ?? fail sql.Error.Decode
+    for i in 0..columns.len() {
+        if columns[i].kind != .Time { continue }
+        let .Some(text) = cells[i].clone() else { continue }
+        // A form gets the seconds when there are any, so that it can't drop them.
+        let seconds = std.num.parse_i64(text) ?? continue
+        cells[i] = .Some(youngblood.web.time_value(.Some(if preview { seconds - seconds % 60 } else { seconds })))
+    }
+    let prints = [fingerprint_of(columns[i], cells[i]) for i in 0..columns.len()]
+    let too_big = [is_too_big(cell) for cell in cells]
+    Entry { id: row.id, label: row.label.clone(), cells, prints, too_big }
+}
+
+priv fn counted(n: i64, r: Table) -> str { if n == 1 { "1 ${r.singular}" } else { "$n ${r.plural}" } }

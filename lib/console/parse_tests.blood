@@ -1,0 +1,131 @@
+/// What each line is read as, and what a wrong line is told.
+namespace youngblood.console
+
+priv fn parse_refusal(line: str) -> str {
+    try {
+        let _ = parse(line)?
+        ""
+    } catch { Problem { message } => message }
+}
+
+priv fn filters_of(line: str) -> Vec<Filter> fails { Problem } {
+    if parse(line)? is .List { filters, .. } { return filters.clone() }
+    []
+}
+
+priv fn listed(table: str) -> Request { .List { table: table.clone(), filters: [], order: [], limit: LIMIT, offset: 0 } }
+
+test "empty lines, comments and commands are read" {
+    for line in ["", "  \t", ";", "// books.count", "# books.count"] { assert parse(line)? == .Nothing }
+    assert parse(" help ")? == .Help
+    assert parse("exit")? == .Exit && parse("quit;")? == .Exit
+    assert parse("tables")? == .Tables
+    assert parse("tables.count")? == .Count { table: "tables", filters: [] }
+}
+
+test "a line that starts with an SQL word is passed on whole" {
+    for line in ["SELECT count(*) FROM books;", "select 1", "With a AS (SELECT 1) SELECT * FROM a", "VALUES(1)", "values", "drop table books", "PRAGMA user_version"] {
+        assert parse("  $line ")? == .Sql { text: line.clone() }
+    }
+    assert parse("delete.count")? == .Count { table: "delete", filters: [] }
+    assert parse("values.all")? == listed("values")
+    assert parse("selected")? == listed("selected")
+}
+
+test "a list can be filtered, ordered and cut" {
+    assert parse("Book")? == listed("Book")
+    assert parse("books.all();")? == listed("books")
+    let line = "books.where(author: \"George Eliot\", rating >= 4).where(title ~ 'mid').order(title, id: desc, year: asc).limit(5).offset(10)"
+    assert parse(line)? == .List {
+        table: "books",
+        filters: [
+            Filter { column: "author", how: .Is, value: .Text("George Eliot") },
+            Filter { column: "rating", how: .AtLeast, value: .Number(4) },
+            Filter { column: "title", how: .Contains, value: .Text("mid") },
+        ],
+        order: [Order { column: "title" }, Order { column: "id", descending: true }, Order { column: "year" }],
+        limit: 5,
+        offset: 10,
+    }
+}
+
+test "every test in where() is read" {
+    for c in [(":", Match.Is), ("=", Match.Is), ("==", Match.Is), ("!=", Match.IsNot), ("<", Match.Less), ("<=", Match.AtMost), (">", Match.More), (">=", Match.AtLeast)] {
+        assert filters_of("books.where(rating${c.0}-3)")? == [Filter { column: "rating", how: c.1, value: .Number(-3) }]
+    }
+    assert filters_of("books.where(author != null, is_read: false)")? == [
+        Filter { column: "author", how: .IsNot, value: .Null },
+        Filter { column: "is_read", how: .Is, value: .Flag(false) },
+    ]
+}
+
+test "a choice of records ends with first, last or count" {
+    let filters: Vec<Filter> = [Filter { column: "rating", how: .More, value: .Number(3) }]
+    assert parse("books.where(rating > 3).count")? == .Count { table: "books", filters: filters.clone() }
+    assert parse("books.where(rating > 3).order(title).last()")? == .One { table: "books", filters, order: [Order { column: "title" }], last: true }
+    assert parse("books.first")? == .One { table: "books", filters: [], order: [], last: false }
+}
+
+test "one record is found, created, updated and deleted" {
+    assert parse("books.columns")? == .Columns { table: "books" }
+    assert parse("Book.find(3)")? == .Find { table: "Book", id: 3 }
+    assert parse("books.delete( 3 )")? == .Delete { table: "books", id: 3 }
+    assert parse("books.create()")? == .Create { table: "books", values: [] }
+    assert parse("books.create(title: \"Emma\", is_read: true, author: null)")? == .Create {
+        table: "books",
+        values: [("title", .Text("Emma")), ("is_read", .Flag(true)), ("author", .Null)],
+    }
+    assert parse("books.update(3, owner_id: -1)")? == .Update { table: "books", id: 3, values: [("owner_id", .Number(-1))] }
+}
+
+test "text keeps its characters, and the smallest number fits" {
+    assert parse(r#"notes.create(a: "\"å\"\n\t\\ it's", b: 'say "hi" \'; 📚', c: -9223372036854775808)"#)? == .Create {
+        table: "notes",
+        values: [("a", .Text("\"å\"\n\t\\ it's")), ("b", .Text("say \"hi\" '; 📚")), ("c", .Number(std.i64.MIN))],
+    }
+}
+
+test "a wrong line is told what to correct" {
+    for c in [
+        ("books.find(author: \"x\")", "use books.where(author: ...)"),
+        ("books.find 3", "books.find(3)"),
+        ("books.find(\"3\")", "needs an id"),
+        ("books.findd(3)", "no method findd. Use where"),
+        ("books.", "after the dot"),
+        ("books.count 3", "3 cannot follow count"),
+        ("books.first.title", "nothing can follow first"),
+        ("show tables", "tables cannot follow show"),
+        ("3", "cannot start with 3"),
+        ("books; users", "; means nothing"),
+        ("books.count(3)", "must have nothing"),
+        ("books.where()", "needs a value"),
+        ("books.where(author)", "expected an operator after author"),
+        ("books.where(author: George)", "George is not a value"),
+        ("books.where(author: \"x\"", "the end of the line"),
+        ("books.where(author: “x”)", "“ means nothing"),
+        ("books.where(rating > null)", "> needs a number or text"),
+        ("books.where(is_read <= true)", "<= needs a number or text"),
+        ("books.where(title ~ 3)", "needs text in quotes"),
+        ("books.where(id: 3).delete(3)", "directly after the table"),
+        ("books.order(title: down)", "asc or desc"),
+        ("books.limit(0)", "at least 1"),
+        ("books.limit(1000001)", "at most 1000000"),
+        ("books.offset(-1)", "at least 0"),
+        ("books.limit(5).count", "limit or offset"),
+        ("books.offset(5).first", "limit or offset"),
+        ("books.create", "books.create(title:"),
+        ("books.create(title: \"a\", title: \"b\")", "title is there twice"),
+        ("books.update(3)", "the new values"),
+        ("books.update(title: \"Emma\")", "needs an id first"),
+        ("books.where(price: 1.5)", "1.5 has decimals"),
+        ("books.where(id: 9223372036854775808)", "too large"),
+        ("books.where(id: 3x)", "3x is not a whole number"),
+        ("books.where(id: -)", "- is not a whole number"),
+        ("books.where(title: \"Emma)", "never ends"),
+        ("books.where(title: 'Emma\\", "never ends"),
+        (r#"books.where(title: "\å")"#, "\\å means nothing"),
+    ] {
+        let message = parse_refusal(c.0)
+        if !message.contains(c.1) { assert "${c.0}: $message" == c.1 }
+    }
+}

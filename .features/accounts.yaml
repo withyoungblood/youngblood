@@ -1,0 +1,31 @@
+feature_name: accounts
+purpose: "Sign-up, sign-in, sessions and access tokens, behind a replaceable Auth service. An app can do without them."
+
+entry_points:
+  - lib/accounts/accounts.blood
+  - lib/accounts/sessions.blood
+  - lib/accounts/passwords.blood
+  - lib/accounts/password_reset.blood
+  - lib/accounts/access_tokens.blood
+  - lib/accounts/pages.blood
+  - lib/accounts/api.blood
+  - lib/accounts/admin.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "Sign-up form, POST /api/v1/users or POST /api/v1/sessions → Argon2id check → session token, stored as a hash, valid 30 days"
+  reset: "/forgot-password → job youngblood.password_reset → email with a link to /reset-password → new password, and the user's sessions end"
+  error: "Wrong password → same message for unknown accounts; too many, or too many sign-ups or reset requests from one address → 429 with a wait; sign-up closed → 403"
+
+related_features:
+  - jobs (sends reset links, so that the page doesn't reveal who has an account)
+  - email (delivers them)
+  - limits (counts wrong passwords, sign-ups and reset requests)
+  - web (cookie and pages)
+  - api (endpoints for sessions and tokens)
+  - mcp (/connect creates access tokens)
+  - admin (users, sessions and tokens tables)
+
+notes: "AppInfo.has_accounts turns all of it on or off. Without accounts, the viewer is youngblood.everyone(), the account pages have no routes and the tables stay empty. Tests pass HashCost.for_tests(), because real hashing is slow on purpose."

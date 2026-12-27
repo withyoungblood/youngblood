@@ -1,0 +1,125 @@
+/// Settings from the environment. `MemFs` keeps the database file in memory.
+namespace youngblood
+
+priv fn refused(id: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let _ = prepare(id)?
+        ""
+    } catch { BadSettings { message } => message }
+}
+
+test "an app starts without any settings" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let s = prepare("notes")?
+        assert s.database == "notes.db" && s.port.to_u64() == DEFAULT_PORT
+        assert s.site.open_sign_up && s.public == "public"
+        assert std.sys.Fs.exists("notes.db")? && std.sys.Fs.exists("notes.db-wal")?
+    }
+}
+
+test "settings start with the app's own name" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BOOKSHELF_PORT", "9000")
+        std.sys.Env.Test.set("NOTES_PORT", "9001")
+        std.sys.Env.Test.set("NOTES_SIGN_UP", "closed")
+        std.sys.Env.Test.set("NOTES_DB", "other.db")
+        std.sys.Env.Test.set("NOTES_API_ORIGINS", "https://game.example, http://localhost:5173")
+        std.sys.Env.Test.set("NOTES_PUBLIC", "/srv/notes")
+        let s = prepare("notes")?
+        assert s.port.to_u64() == 9001 && !s.site.open_sign_up && s.database == "other.db" && s.public == "/srv/notes"
+        assert s.site.api_origins == ["https://game.example", "http://localhost:5173"]
+    }
+}
+
+test "a wrong setting is refused and named" {
+    for c in [("NOTES_PORT", "0"), ("NOTES_PORT", "70000"), ("NOTES_PORT", "web"), ("NOTES_URL", "books.example"), ("NOTES_SIGN_UP", "no"), ("NOTES_ACCESS", "all"), ("NOTES_API_ORIGINS", "*"), ("NOTES_SMTP_PORT", "smtp"), ("NOTES_MAIL_FROM", "Notes <a@b.example>")] {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set(c.0, c.1)
+            assert refused("notes").contains(c.0)
+        }
+    }
+}
+
+test "mcp doesn't create a database, and an unknown command is refused" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("mcp")
+        assert refused("notes").contains("there is no database at notes.db")
+        assert !std.sys.Fs.exists("notes.db")?
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("serv")
+        assert refused("notes").contains("unknown command serv")
+    }
+}
+
+test "the console reads its options, and doesn't create a database" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        for word in ["console", "--json", "books.count"] { std.sys.Env.Test.push_arg(word) }
+        assert refused("notes").contains("there is no database at notes.db. Start the app")
+        assert !std.sys.Fs.exists("notes.db")?
+        std.sys.write_text("notes.db", "")?
+        let command = prepare("notes")?.command
+        assert command is .Console { options } && options.as_json && !options.sandbox && options.expression == .Some("books.count")
+        std.sys.Env.Test.push_arg("more")
+        assert refused("notes").contains("quotes")
+    }
+}
+
+test "mail goes to a folder until there is a mail server and a sender" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert prepare("notes")?.mail.route == .Folder { path: "mail" }
+        std.sys.Env.Test.set("NOTES_SMTP_PORT", "25")
+        assert refused("notes").contains("NOTES_MAIL_FROM")
+        std.sys.Env.Test.set("NOTES_MAIL_FROM", "notes@example.com")
+        assert prepare("notes")?.mail == youngblood.mail.MailSettings { from: "notes@example.com", route: .LocalServer { port: 25 } }
+    }
+}
+
+test "mail goes to a provider when there is a host, and the password is never shown" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("NOTES_SMTP_HOST", "smtp.example.com")
+        assert refused("notes").contains("NOTES_MAIL_FROM")
+        std.sys.Env.Test.set("NOTES_MAIL_FROM", "notes@example.com")
+        assert prepare("notes")?.mail.route == .Provider { host: "smtp.example.com", port: 587, account: .None }
+        std.sys.Env.Test.set("NOTES_SMTP_PASSWORD", "pa55")
+        assert refused("notes").contains("NOTES_SMTP_USER is missing") && !refused("notes").contains("pa55")
+        std.sys.Env.Test.set("NOTES_SMTP_USER", "ada")
+        std.sys.Env.Test.set("NOTES_SMTP_PORT", "465")
+        let mail = prepare("notes")?.mail
+        let account = youngblood.mail.Account { user: "ada", password: youngblood.mail.Password.of("pa55") }
+        assert mail.route == .Provider { host: "smtp.example.com", port: 465, account: .Some(account) }
+        assert "$mail".contains("(hidden)") && !"$mail".contains("pa55")
+        std.sys.Env.Test.set("NOTES_SMTP_PASSWORD", "")
+        assert refused("notes").contains("NOTES_SMTP_PASSWORD is missing")
+        std.sys.Env.Test.set("NOTES_SMTP_HOST", "https://smtp.example.com")
+        assert refused("notes").contains("NOTES_SMTP_HOST")
+    }
+}
+
+test "a server's address comes from the settings, and its password is never shown" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("USER", "ada")
+        assert prepare_for("notes", .Postgres)?.database == "postgres://ada@localhost:5432/notes"
+        std.sys.Env.Test.set("DATABASE_URL", "postgres://ada:pa55@db.example/main?sslmode=require")
+        let s = prepare_for("notes", .Postgres)?
+        assert s.database.contains("pa55") && s.database_name() == "postgres://db.example/main" && s.files == "notes-files"
+        std.sys.Env.Test.set("NOTES_DB", "mysql://ada:pa55@db.example/main")
+        assert prepare_for("notes", .Mysql)?.database_name() == "mysql://db.example/main"
+        let message = try { let _ = prepare_for("notes", .Postgres)?; "" } catch { BadSettings { message } => message }
+        assert message.contains("NOTES_DB") && !message.contains("pa55")
+        assert !std.sys.Fs.exists("notes.db")?
+    }
+}
+
+test "only this computer can connect, unless the app has a public address" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert prepare("notes")?.bind == http.LOOPBACK
+        for wrong in ["localhost", "1.2.3", "1.2.3.256", "::"] {
+            std.sys.Env.Test.set("NOTES_BIND", wrong)
+            assert refused("notes").contains("NOTES_BIND")
+        }
+        std.sys.Env.Test.set("NOTES_BIND", "0.0.0.0")
+        assert refused("notes").contains("NOTES_URL")
+        std.sys.Env.Test.set("NOTES_URL", "https://notes.example")
+        assert prepare("notes")?.bind == 0
+    }
+}

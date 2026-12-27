@@ -1,0 +1,232 @@
+/// The files that `youngblood deploy` uses: a Dockerfile, and the settings of Kamal, which puts the image on a server.
+/// `new` writes them, and `deploy` adds the ones that an older app lacks.
+namespace youngblood_cli
+
+pub const DEPLOY_FILE: str = "config/deploy.yml"
+/// Holds the password of the database that Kamal starts. It is made on the first deploy, and Git ignores it.
+priv const PASSWORD_FILE: str = ".kamal/database_password"
+/// Says that this computer has deployed the app before. Git ignores it.
+priv const DEPLOYED_FILE: str = ".kamal/deployed"
+priv const SERVER_PLACEHOLDER: str = "192.0.2.1"
+
+/// Keep in step with `blood_installer_sha256` in install.sh. A test compares them.
+pub const BLOOD_INSTALLER_SHA256: str = "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+
+/// The name of the service, which is also in the names of containers. Those are host names, where an underscore isn't allowed.
+priv fn service_of(app: str) -> str { app.replace("_", "-") }
+
+priv fn domain_placeholder(app: str) -> str { "${service_of(app)}.example.com" }
+
+pub fn deploy_files(app: str, database: Database) -> Vec<NewFile> {
+    let (image, data, settings) = match database {
+        .Sqlite => ("", "", ""),
+        .Postgres => ("postgres:18", "/var/lib/postgresql", POSTGRES_SETTINGS),
+        .Mysql => ("mysql:8.4", "/var/lib/mysql", MYSQL_SETTINGS),
+    }
+    let is_file = database == .Sqlite
+    let values: Vec<(str, str)> = [
+        ("database_env", if is_file { "  # secret:\n  #   - <<APP>>_SMTP_PASSWORD\n" } else { "  secret:\n    - <<APP>>_DB\n" }),
+        ("accessory", if is_file { "" } else { DATABASE_ACCESSORY.replace("<<database_settings>>", settings) }),
+        ("database_secrets", match database { .Sqlite => "", .Postgres => POSTGRES_SECRETS, .Mysql => MYSQL_SECRETS }),
+        ("one_server", if is_file { "    # Use one server only. The SQLite file is on it.\n" } else { "" }),
+        ("data_note", if is_file { "The database and the uploaded files" } else { "The uploaded files" }),
+        ("database_path", if is_file { "<<APP>>_DB=/data/<<app>>.db" } else { "<<APP>>_FILES=/data/files" }),
+        ("image", image), ("data", data), ("label", database.label()), ("server", SERVER_PLACEHOLDER.clone()), ("domain", domain_placeholder(app)),
+        ("service", service_of(app)), ("app", app.clone()), ("APP", std.text.upper(app)), ("blood", BLOOD_VERSION.clone()), ("blood_sha", BLOOD_INSTALLER_SHA256.clone()),
+    ]
+    let files: Vec<NewFile> = [
+        file_from("Dockerfile", DOCKERFILE, values), file_from(".dockerignore", DOCKERIGNORE, values), file_from(DEPLOY_FILE, DEPLOY_YML, values),
+        file_from(".kamal/secrets", KAMAL_SECRETS, values), file_from(".kamal/.gitignore", KAMAL_GITIGNORE, values),
+    ]
+    if is_file { files.push(NewFile { path: ".kamal/hooks/pre-app-boot", text: fill(STOP_HOOK, values), is_program: true }) }
+    files
+}
+
+/// A Dockerfile from an older version of this tool, with the Blood version that the app moves to.
+pub fn with_blood_version(dockerfile: str) -> str {
+    let made: Vec<str> = []
+    for row in dockerfile.split("\n") {
+        made.push(
+            if row.starts_with("ARG BLOOD_VERSION=") { "ARG BLOOD_VERSION=$BLOOD_VERSION" } else
+            if row.starts_with("ARG BLOOD_INSTALLER_SHA256=") { "ARG BLOOD_INSTALLER_SHA256=$BLOOD_INSTALLER_SHA256" } else { row.clone() }
+        )
+    }
+    std.text.join(made, "\n")
+}
+
+priv const DOCKERFILE: str = r#"# Builds the app for a Linux server. `youngblood deploy` uses this file.
+
+# This stage runs on the processor of the computer that builds, and compiles for the server's.
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS build
+ARG BUILDARCH
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      amd64) gcc=gcc-x86-64-linux-gnu ;; \
+      arm64) gcc=gcc-aarch64-linux-gnu ;; \
+      *) echo "Blood cannot compile for $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "$TARGETARCH" = "$BUILDARCH" ]; then libc=libc6-dev; else libc="libc6-dev-$TARGETARCH-cross"; fi; \
+    apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates clang curl git lld "$gcc" "$libc"
+
+ARG BLOOD_VERSION=<<blood>>
+ARG BLOOD_INSTALLER_SHA256=<<blood_sha>>
+RUN curl -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o /tmp/blood.sh && \
+    echo "$BLOOD_INSTALLER_SHA256  /tmp/blood.sh" | sha256sum -c - && \
+    sh /tmp/blood.sh --version "$BLOOD_VERSION"
+ENV PATH="/root/.blood/bin:$PATH"
+
+# Git reads the token from a secret of the build, only when GitHub asks for it. The token is never in the image.
+RUN git config --global credential.https://github.com.helper \
+    '!f() { echo username=x-access-token; echo "password=$(cat /run/secrets/GITHUB_TOKEN)"; }; f'
+
+WORKDIR /app
+COPY package.blood package.lock ./
+RUN --mount=type=secret,id=GITHUB_TOKEN blood pkg fetch
+
+COPY . .
+RUN case "$TARGETARCH" in amd64) cpu=x86_64 ;; arm64) cpu=aarch64 ;; esac; \
+    blood build <<app>>.main --release --target "$cpu-unknown-linux-gnu" -o /out/<<app>> && \
+    mkdir -p /out/data public && cp -R public /out/public
+
+# The image has the program, the folder public and the certificates that it trusts, and no compiler or source code.
+FROM ubuntu:24.04
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=build --chown=1000:1000 --chmod=700 /out/data /data
+COPY --from=build /out/<<app>> /usr/local/bin/
+COPY --from=build /out/public /app/public
+USER 1000:1000
+# <<data_note>> are in this folder. config/deploy.yml keeps it between versions.
+WORKDIR /data
+ENV <<database_path>> <<APP>>_PUBLIC=/app/public <<APP>>_BIND=0.0.0.0
+EXPOSE 12080
+CMD ["<<app>>"]
+"#
+
+priv const DOCKERIGNORE: str = r#"# What the server does not need, and what must not get into the image.
+.git
+.blood
+.kamal
+.env*
+/apps
+/build
+/config
+/mail
+*.db
+*.db-*
+/*-files
+"#
+
+priv const DEPLOY_YML: str = r#"# Where `youngblood deploy` puts the app. It uses Kamal: https://kamal-deploy.org/docs/configuration/overview/
+#
+# This file is in Git, so keep passwords out of it. They go in .kamal/secrets.
+
+service: <<service>>
+image: <<service>>
+
+servers:
+  web:
+<<one_server>>    - <<server>>
+
+# Kamal signs in as root. For another user:
+# ssh:
+#   user: ubuntu
+
+# The domain has to point to the server. Kamal gets the certificate for https.
+proxy:
+  ssl: true
+  host: <<domain>>
+  app_port: 12080
+
+env:
+  clear:
+    <<APP>>_URL: https://<<domain>>
+    # Stop visitors from creating accounts:
+    # <<APP>>_SIGN_UP: closed
+    # Let the pages of other websites use the JSON API:
+    # <<APP>>_API_ORIGINS: https://game.example
+    # Send email through a provider. For the password, add <<APP>>_SMTP_PASSWORD below secret, and in .kamal/secrets:
+    # <<APP>>_SMTP_HOST: smtp.example.com
+    # <<APP>>_SMTP_USER: apikey
+    # <<APP>>_MAIL_FROM: app@example.com
+<<database_env>>
+# <<data_note>> stay here when a new version starts. Back them up.
+volumes:
+  - <<app>>_data:/data
+
+builder:
+  # Use arm64 for a server with an ARM processor.
+  arch: amd64
+  secrets:
+    - GITHUB_TOKEN
+
+# The image goes from this computer to the server over SSH. You need no account for a registry.
+registry:
+  server: localhost:5555
+<<accessory>>"#
+
+priv const DATABASE_ACCESSORY: str = r#"
+# <<label>>, on the same server. Only the app can connect to it. For a database somewhere else, delete this part, and put the
+# address in .kamal/secrets.
+accessories:
+  db:
+    image: <<image>>
+    roles:
+      - web
+<<database_settings>>    volumes:
+      - <<app>>_database:<<data>>
+"#
+
+priv const POSTGRES_SETTINGS: str = r#"    env:
+      clear:
+        POSTGRES_USER: <<app>>
+        POSTGRES_DB: <<app>>
+      secret:
+        - POSTGRES_PASSWORD
+"#
+
+priv const MYSQL_SETTINGS: str = r#"    # Lets the app make the triggers that update open pages.
+    cmd: --log-bin-trust-function-creators=1
+    env:
+      clear:
+        MYSQL_USER: <<app>>
+        MYSQL_DATABASE: <<app>>
+        MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      secret:
+        - MYSQL_PASSWORD
+"#
+
+priv const KAMAL_SECRETS: str = r#"# Where Kamal finds passwords. This file is in Git, so write only commands that read them, never a password itself.
+
+# Lets the build download packages from private repositories on GitHub.
+GITHUB_TOKEN=$(printenv GITHUB_TOKEN || gh auth token 2>/dev/null || true)
+<<database_secrets>>"#
+
+// The app reaches the database over a private network inside the server, so that connection doesn't need TLS.
+priv const POSTGRES_SECRETS: str = r#"
+# youngblood deploy creates this file. Keep a copy of it in a safe place.
+POSTGRES_PASSWORD=$(cat .kamal/database_password)
+<<APP>>_DB=postgres://<<app>>:$POSTGRES_PASSWORD@<<service>>-db:5432/<<app>>?sslmode=disable
+"#
+
+priv const MYSQL_SECRETS: str = r#"
+# youngblood deploy creates this file. Keep a copy of it in a safe place.
+MYSQL_PASSWORD=$(cat .kamal/database_password)
+<<APP>>_DB=mysql://<<app>>:$MYSQL_PASSWORD@<<service>>-db:3306/<<app>>?ssl-mode=DISABLED
+"#
+
+priv const KAMAL_GITIGNORE: str = r#"/database_password
+/backup_keys
+/deployed
+"#
+
+/// Kamal starts the new version before it stops the old one, which is good for a database on a server, and not for a file.
+priv const STOP_HOOK: str = r#"#!/bin/sh
+# Stops the running version before the new one starts, because only one at a time may write to the SQLite file. The app is away
+# for a few seconds. If the new version does not start, `youngblood deploy` starts the old one again.
+set -eu
+exec kamal server exec --quiet --hosts "$KAMAL_HOSTS" '
+  running=$(docker ps --quiet --filter label=service=<<service>> --filter label=role=web)
+  if [ -n "$running" ]; then echo "$running" > .kamal/<<service>>-stopped && docker stop --time 30 $running; fi
+'
+"#

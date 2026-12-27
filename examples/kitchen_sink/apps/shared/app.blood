@@ -1,0 +1,17 @@
+/// What the iPhone, Mac and Android apps show. `youngblood generate` adds a line above the `youngblood:` comment.
+namespace kitchen_sink.client
+
+pub fn app() -> youngblood.client.App {
+    youngblood.client.App {
+        id: "kitchen_sink", name: "Kitchen sink",
+        resources: [
+            categories(),
+            people(),
+            items(),
+            readings(),
+            photos(),
+            articles(),
+            // youngblood:resources
+        ],
+    }
+}

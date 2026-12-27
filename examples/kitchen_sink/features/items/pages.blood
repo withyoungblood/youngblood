@@ -1,0 +1,176 @@
+/// The web pages. Youngblood adds the frame around them, with the menu.
+namespace kitchen_sink.items
+
+pub fn pages() -> Vec<youngblood.web.Page> {
+    [
+        youngblood.web.Page { action: "list", method: .Get, path: "/items" },
+        youngblood.web.Page { action: "create", method: .Post, path: "/items" },
+        youngblood.web.Page { action: "show", method: .Get, path: "/items/{id}" },
+        youngblood.web.Page { action: "edit", method: .Get, path: "/items/{id}/edit", needs_account: true },
+        youngblood.web.Page { action: "update", method: .Post, path: "/items/{id}" },
+        youngblood.web.Page { action: "delete", method: .Post, path: "/items/{id}/delete" },
+    ]
+}
+
+/// Youngblood has already checked who is signed in and where a form came from.
+pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { youngblood.Refusal, sql.Error }
+{
+    match action {
+        "list" => list_page(200, viewer, list_items(viewer)?, ItemInput { title: "", description: "" }, "", choices(viewer)?),
+        "create" => {
+            let input = read_form(req)?
+            try {
+                let _ = create_item(viewer, input)?
+                .Redirect { path: "/items" }
+            } catch {
+                // Shown beside the form, which keeps what was typed.
+                youngblood.Refusal { message, .. } => list_page(422, viewer, list_items(viewer)?, input, message, choices(viewer)?),
+                _ => ?,
+            }
+        }
+        "show" => {
+            let item = get_item(viewer, youngblood.web.path_id(req)?)?
+            show_page(item, is_owner(viewer, item.id)?, choices(viewer)?)
+        }
+        "edit" => {
+            let item = get_item(viewer, youngblood.web.path_id(req)?)?
+            require_owner(viewer, item.id)?
+            let input = ItemInput {
+                title: item.title,
+                subtitle: item.subtitle,
+                description: item.description,
+                notes: item.notes,
+                quantity: .Some(item.quantity),
+                rating: item.rating,
+                is_featured: item.is_featured,
+                starts_at: .Some(item.starts_at),
+                ends_at: item.ends_at,
+                category_id: .Some(item.category_id),
+                person_id: item.person_id,
+            }
+            edit_page(viewer, 200, item.id, .Some(item.updated_at), input, "", choices(viewer)?)?
+        }
+        "update" => {
+            let id = get_item(viewer, youngblood.web.path_id(req)?)?.id
+            require_owner(viewer, id)?
+            let seen = youngblood.web.number_field(req, "updated_at", "The time of the last change")?
+            let input = read_form(req)?
+            try {
+                let _ = update_item(viewer, id, seen, input)?
+                .Redirect { path: "/items" }
+            } catch {
+                youngblood.Refusal { message, .. } => edit_page(viewer, 422, id, seen, input, message, choices(viewer)?)?,
+                _ => ?,
+            }
+        }
+        "delete" => {
+            delete_item(viewer, youngblood.web.path_id(req)?)?
+            .Redirect { path: "/items" }
+        }
+        _ => fail youngblood.missing("There is nothing here."),
+    }
+}
+
+priv fn read_form(req: http.Request) -> ItemInput fails { youngblood.Refusal } {
+    ItemInput {
+        title: youngblood.web.field(req, "title"),
+        subtitle: youngblood.web.field(req, "subtitle"),
+        description: youngblood.web.field(req, "description"),
+        notes: youngblood.web.field(req, "notes"),
+        quantity: youngblood.web.number_field(req, "quantity", "Quantity")?,
+        rating: youngblood.web.number_field(req, "rating", "Rating")?,
+        is_featured: youngblood.web.flag_field(req, "is_featured"),
+        starts_at: youngblood.web.time_field(req, "starts_at", "Starts")?,
+        ends_at: youngblood.web.time_field(req, "ends_at", "Ends")?,
+        category_id: youngblood.web.number_field(req, "category_id", "Category")?,
+        person_id: youngblood.web.number_field(req, "person_id", "Person")?,
+    }
+}
+
+/// What an item can point at.
+priv struct Choices { category: Vec<(str, str)>, person: Vec<(str, str)> }
+
+priv fn choices(viewer: youngblood.User) -> Choices needs { sql.Db } fails { sql.Error } {
+    let category_choices: Vec<(str, str)> = [("", "Choose a category")]
+    for c in kitchen_sink.categories.list_categories(viewer)? { category_choices.push(("${c.id}", c.name.clone())) }
+    let person_choices: Vec<(str, str)> = [("", "None")]
+    for p in kitchen_sink.people.list_people(viewer)? { person_choices.push(("${p.id}", p.name.clone())) }
+    Choices { category: category_choices, person: person_choices }
+}
+
+priv fn list_page(status: u16, viewer: youngblood.User, items: Vec<Item>, input: ItemInput, message: str, choices: Choices) -> youngblood.web.Answer {
+    let rows = html.Html.concat([html"""
+        <li><a href="/items/${i.id}">${i.title}</a><span class="muted">${i.subtitle}</span><span class="muted">${i.quantity}</span></li>
+        """ for i in items])
+    let add = if viewer.is_visitor() { html"" } else {
+        html"""
+            <h2>Add an item</h2>
+            ${form("/items", .None, input, message, choices)}
+            """
+    }
+    .Page { status, title: "Items", content: html"""
+        <h1>Items</h1>
+        <ul class="rows" data-live>$rows</ul>
+        $add
+        """ }
+}
+
+priv fn show_page(i: Item, can_change: bool, choices: Choices) -> youngblood.web.Answer {
+    let edit = if !can_change { html"" } else {
+        html"""
+            <p><a class="button" href="/items/${i.id}/edit">Edit</a></p>
+            """
+    }
+    .Page { status: 200, title: "Item", content: html"""
+        <h1 data-live>${i.title}</h1>
+        <dl class="record" data-live>
+            <dt>Subtitle</dt><dd>${i.subtitle}</dd>
+            <dt>Description</dt><dd>${i.description}</dd>
+            <dt>Notes</dt><dd>${i.notes}</dd>
+            <dt>Quantity</dt><dd>${i.quantity}</dd>
+            <dt>Rating</dt><dd>${youngblood.web.number_value(i.rating)}</dd>
+            <dt>Featured</dt><dd>${if i.is_featured { "Yes" } else { "No" }}</dd>
+            <dt>Starts</dt><dd>${youngblood.web.format_when(i.starts_at)}</dd>
+            <dt>Ends</dt><dd>${if i.ends_at is .Some(at) { youngblood.web.format_when(at) } else { "" }}</dd>
+            <dt>Category</dt><dd>${youngblood.web.label_of(choices.category, "${i.category_id}")}</dd>
+            <dt>Person</dt><dd>${youngblood.web.label_of(choices.person, youngblood.web.number_value(i.person_id))}</dd>
+        </dl>
+        $edit
+        """ }
+}
+
+priv fn edit_page(viewer: youngblood.User, status: u16, id: i64, seen: Option<i64>, input: ItemInput, message: str, choices: Choices) -> youngblood.web.Answer
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    // It says so if other records are deleted too.
+    let delete = youngblood.web.delete_form(viewer, "items", id, "/items/$id/delete")?
+    .Page { status, title: "Edit item", content: html"""
+        <h1>Edit item</h1>
+        ${form("/items/$id", seen, input, message, choices)}
+        $delete
+        """ }
+}
+
+priv fn form(path: str, seen: Option<i64>, input: ItemInput, message: str, choices: Choices) -> html.Html {
+    html"""
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="$path">
+            <input type="hidden" name="updated_at" value="${youngblood.web.number_value(seen)}">
+            <label>Title<input name="title" value="${input.title}" maxlength="$MAX_CHARS" required></label>
+            <label>Subtitle<input name="subtitle" value="${input.subtitle}" maxlength="$MAX_CHARS"></label>
+            <label>Description${youngblood.web.long_text("description", input.description, MAX_LONG_CHARS, true)}</label>
+            <label>Notes${youngblood.web.long_text("notes", input.notes, MAX_LONG_CHARS, false)}</label>
+            <label>Quantity<input type="number" name="quantity" value="${youngblood.web.number_value(input.quantity)}" required></label>
+            <label>Rating<input type="number" name="rating" value="${youngblood.web.number_value(input.rating)}"></label>
+            <label>Featured${youngblood.web.select("is_featured", youngblood.web.yes_or_no(), if input.is_featured { "1" } else { "0" }, true)}</label>
+            <label>Starts (UTC)${youngblood.web.time_input("starts_at", input.starts_at, true)}</label>
+            <label>Ends (UTC)${youngblood.web.time_input("ends_at", input.ends_at, false)}</label>
+            <label>Category${youngblood.web.select("category_id", choices.category, youngblood.web.number_value(input.category_id), true)}</label>
+            <label>Person${youngblood.web.select("person_id", choices.person, youngblood.web.number_value(input.person_id), false)}</label>
+            <button>Save</button>
+        </form>
+        """
+}

@@ -1,0 +1,120 @@
+/// The sign-in and sign-up pages.
+namespace youngblood.accounts
+
+/// `open_sign_up` adds a link to the sign-up page.
+pub fn sign_in_page(plan: youngblood.Plan, email: str, message: str, open_sign_up: bool) -> html.Html {
+    let sign_up = if open_sign_up {
+        html"""
+        <p class="muted after">New here? <a href="/sign-up">Create an account</a></p>
+        """
+    } else {
+        html""
+    }
+    youngblood.web.page(plan, "Sign in", .None, html"""
+        <div class="narrow">
+        <h1>Sign in</h1>
+        <p class="lead">${plan.info.about}</p>
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="/sign-in">
+        <label>Email<input type="email" name="email" value="$email" autocomplete="username" required autofocus></label>
+        <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+        <button>Sign in</button>
+        </form>
+        <p class="muted after"><a href="/forgot-password">Forgot your password?</a></p>
+        $sign_up
+        </div>
+        """)
+}
+
+pub fn sign_up_page(plan: youngblood.Plan, name: str, email: str, message: str) -> html.Html {
+    youngblood.web.page(plan, "Create an account", .None, html"""
+        <div class="narrow">
+        <h1>Create an account</h1>
+        <p class="lead">It is only for ${plan.info.name}.</p>
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="/sign-up">
+        <label>Name<input name="name" value="$name" autocomplete="name" maxlength="$MAX_NAME_CHARS" required autofocus></label>
+        <label>Email<input type="email" name="email" value="$email" autocomplete="username" required></label>
+        <label>Password<input type="password" name="password" autocomplete="new-password" minlength="$MIN_PASSWORD_CHARS" required><small>At least $MIN_PASSWORD_CHARS characters</small></label>
+        <button>Create account</button>
+        </form>
+        <p class="muted after">Already have an account? <a href="/sign-in">Sign in</a></p>
+        </div>
+        """)
+}
+
+pub fn forgot_password_page(plan: youngblood.Plan, email: str, message: str) -> html.Html {
+    youngblood.web.page(plan, "Forgot your password?", .None, html"""
+        <div class="narrow">
+        <h1>Forgot your password?</h1>
+        <p class="lead">We will email you a link for choosing a new one.</p>
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="/forgot-password">
+        <label>Email<input type="email" name="email" value="$email" autocomplete="username" required autofocus></label>
+        <button>Send the link</button>
+        </form>
+        <p class="muted after"><a href="/sign-in">Back to sign in</a></p>
+        </div>
+        """)
+}
+
+/// The same for every address, so that it doesn't reveal who has an account.
+pub fn reset_sent_page(plan: youngblood.Plan) -> html.Html {
+    youngblood.web.page(plan, "Check your email", .None, html"""
+        <div class="narrow">
+        <h1>Check your email</h1>
+        <p>If that address has an account, a link is on its way. It works for an hour. If nothing arrives, look in your spam folder, or try again in five minutes.</p>
+        <p class="muted after"><a href="/sign-in">Back to sign in</a></p>
+        </div>
+        """)
+}
+
+pub fn reset_password_page(plan: youngblood.Plan, token: str, message: str) -> html.Html {
+    youngblood.web.page(plan, "Choose a new password", .None, html"""
+        <div class="narrow">
+        <h1>Choose a new password</h1>
+        <p class="lead">This signs you out everywhere else.</p>
+        ${youngblood.web.notice(message)}
+        <form class="stack" method="post" action="/reset-password">
+        <input type="hidden" name="token" value="$token">
+        <label>New password<input type="password" name="password" autocomplete="new-password" minlength="$MIN_PASSWORD_CHARS" required autofocus><small>At least $MIN_PASSWORD_CHARS characters</small></label>
+        <button>Save password</button>
+        </form>
+        </div>
+        """)
+}
+
+pub fn password_changed_page(plan: youngblood.Plan) -> html.Html {
+    youngblood.web.page(plan, "Password changed", .None, html"""
+        <div class="narrow">
+        <h1>Password changed</h1>
+        <p>You can sign in with it now. Access tokens for assistants and scripts still work. You can remove them on the Connect page.</p>
+        <p class="after"><a href="/sign-in">Sign in</a></p>
+        </div>
+        """)
+}
+
+pub fn reset_expired_page(plan: youngblood.Plan) -> html.Html {
+    youngblood.web.page(plan, "This link no longer works", .None, html"""
+        <div class="narrow">
+        <h1>This link no longer works</h1>
+        <p>A link works once, for an hour, and only until you ask for another.</p>
+        <p class="after"><a href="/forgot-password">Send a new link</a></p>
+        </div>
+        """)
+}
+
+pub fn UserError.message(e: UserError) -> str {
+    match e {
+        .InvalidEmail => "Enter an email address like name@example.com.",
+        .InvalidName => "Enter a name of up to $MAX_NAME_CHARS characters.",
+        .EmailTaken => "That email already has an account. Sign in instead.",
+    }
+}
+
+pub fn PasswordError.message(e: PasswordError) -> str {
+    match e {
+        .TooShort => "Use a password with at least $MIN_PASSWORD_CHARS characters.",
+        .TooLong => "That password is too long. Use a shorter one.",
+    }
+}

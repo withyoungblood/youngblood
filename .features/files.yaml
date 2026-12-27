@@ -1,0 +1,26 @@
+feature_name: files
+purpose: "Uploading files in a form or through the API, and downloads for the owner, or for everyone while a record that everyone can read holds the file."
+
+entry_points:
+  - lib/files/files.blood
+  - lib/files/form.blood
+  - lib/files/multipart.blood
+  - lib/files/api.blood
+  - lib/files/storage.blood
+
+apps:
+  - library
+
+user_flow:
+  primary: "Form on a page with takes_files → receive() stores each file and puts its id in the field → App.show reads it with file_field → check() → record holds the id"
+  alt: "POST /api/v1/files?name= with the file as the body → id → create or update a record with it; GET /files/{id} or /api/v1/files/{id}/content → the owner, or everyone while a record in Plan.open_file_tables holds it"
+  error: "Too large, empty or another type → 422; far over the limit → 413 before it is read; someone else's file → 404, and a visitor's page goes to /sign-in; storage fails → 500 and a line in the log"
+
+related_features:
+  - web (the route /files/{id}, file_input and file_field)
+  - api (the endpoints, listed only when a page takes files)
+  - admin (shows names and sizes, not content)
+  - app_contract (max_file_bytes, the _FILES setting and run_with_storage)
+  - command_line_tool (the file field type)
+
+notes: "Resource.visitors_can_open_files opens the files of a public resource, and access is looked up for every request, so nothing has to be closed. check() still takes only the person's own files. The type comes from the content, never from the sender, and only images open in the browser. A row is written before its content, so content without a row can always be removed. clean_up runs at the start and after every 20th upload, and finds the records that hold a file through foreign keys to files. Don't add triggers to the schema: with one present, Blood's SQLite refuses to rename or drop a column in any table."

@@ -1,0 +1,15 @@
+#!/bin/bash
+# Builds the app, and starts it in the emulator or on the phone that is connected. The server has to be running.
+#
+# Passes its arguments to Gradle, such as -Pserver=https://kitchen_sink.example
+set -euo pipefail
+cd "$(dirname "$0")"
+adb="${ANDROID_HOME:?"must be the folder of the Android SDK, such as ~/Library/Android/sdk"}/platform-tools/adb"
+"$adb" get-state > /dev/null || { echo "error: start one emulator, or connect one phone with USB debugging" >&2; exit 1; }
+port="${KITCHEN_SINK_PORT:-12080}"
+"$adb" reverse "tcp:$port" "tcp:$port" > /dev/null # so that localhost on the phone is this computer
+./gradlew --console=plain -q installDebug "-Pserver=http://localhost:$port" "$@"
+# The applicationId can change. The activity stays in the namespace of app/build.gradle.kts.
+id="$(sed -n 's/.*"applicationId": *"\([^"]*\)".*/\1/p' app/build/outputs/apk/debug/output-metadata.json || true)"
+"$adb" shell am start -n "${id:-com.example.kitchen_sink}/com.example.kitchen_sink.MainActivity" > /dev/null
+echo "Started Kitchen sink."

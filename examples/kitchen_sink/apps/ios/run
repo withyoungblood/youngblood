@@ -1,0 +1,22 @@
+#!/bin/bash
+# Builds the app, and starts it in the iPhone simulator. The server has to be running.
+#
+# Passes its arguments to xcodebuild, such as SERVER=https://kitchen_sink.example
+set -euo pipefail
+cd "$(dirname "$0")"
+command -v xcrun > /dev/null || { echo "error: this needs a Mac with Xcode" >&2; exit 1; }
+# The simulator that is open, or else the first iPhone that Xcode has.
+phone() { xcrun simctl list devices "$1" | grep iPhone | grep -oE '[0-9A-F-]{36}' | head -n 1; }
+id="$(phone booted || true)"
+[ -n "$id" ] || id="$(phone available || true)"
+[ -n "$id" ] || { echo "error: Xcode has no iPhone simulator. Add one in its settings, under Components" >&2; exit 1; }
+port="${KITCHEN_SINK_PORT:-12080}"
+xcodebuild -project KitchenSink.xcodeproj -scheme KitchenSink -configuration Debug -destination "id=$id" -derivedDataPath build -quiet \
+    "SERVER=http://localhost:$port" "$@" build
+xcrun simctl boot "$id" 2> /dev/null || true # it may be open already
+open -a Simulator
+app="build/Build/Products/Debug-iphonesimulator/KitchenSink.app"
+xcrun simctl install "$id" "$app"
+bundle="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+xcrun simctl launch --terminate-running-process "$id" "$bundle" > /dev/null
+echo "Started Kitchen sink."

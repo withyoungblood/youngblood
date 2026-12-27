@@ -1,0 +1,257 @@
+/// Requests against the notes app, with the same lists of tables as its admin.
+namespace youngblood.console
+
+priv const ADMINS: str = "Admins can't be changed here. Use youngblood create-admin, or the admin at /admin."
+
+/// The answer as text, or what the person has to correct.
+priv fn told(request: Request) -> str needs { youngblood.admin.AdminSite, sql.Db } fails { sql.Error } {
+    try { "${run(request)?}" } catch { Problem { message } => message, _ => ? }
+}
+
+priv fn titles(filters: Vec<Filter>, order: Vec<Order>) -> str needs { youngblood.admin.AdminSite, sql.Db } fails { Problem, sql.Error } {
+    let .Rows { rows, .. } = run(.List { table: "notes", filters: filters.clone(), order: order.clone(), limit: 50, offset: 0 })? else { return "no rows" }
+    // The columns are id, owner_id, title and created_at.
+    std.text.join([if row[2] is .Text(title) { title.clone() } else { "?" } for row in rows], " ")
+}
+
+priv fn only(column: str, how: Match, value: Value) -> Vec<Filter> { [Filter { column: column.clone(), how, value: value.clone() }] }
+
+priv fn add_notes() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO users(name, email) VALUES('Ada', 'ada@example.com'), ('Bo', 'bo@example.com')".exec()?
+    let _ = sql"INSERT INTO notes(owner_id, title, created_at) VALUES(1, 'Apple', 100), (1, 'banana', 200), (2, 'Cherry', 86400), (2, '1984', 200)".exec()?
+}
+
+priv fn change_log() -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(group_concat(action || ':' || resource || ':' || record || ':' || fields || ':' || (admin_id IS NULL), ' '), '') FROM admin_log".scalar<str>()?
+}
+
+test "tables and columns are described, and a wrong name gets a hint" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        provide { youngblood.AppAdmin(youngblood.admin_tables(youngblood.Plan.load()?), youngblood.accounts.HashCost.for_tests()) } {
+            add_notes()?
+            let .Rows { columns, rows, more, noun } = run(.Tables)? else { fail std.NotFound {} }
+            assert columns == ["table", "records"] && !more && noun == "table"
+            assert rows.contains([.Text("notes"), .Number(4)])
+            let about = run(.Columns { table: "Note" })?
+            assert about == .Rows {
+                columns: ["name", "type", "required"],
+                rows: [
+                    [.Text("id"), .Text("id"), .Flag(false)],
+                    [.Text("owner_id"), .Text("reference to users"), .Flag(true)],
+                    [.Text("title"), .Text("text"), .Flag(true)],
+                    [.Text("created_at"), .Text("time"), .Flag(false)],
+                ],
+                more: false,
+                noun: "column",
+            }
+            for name in ["access_tokens", "access_token", "Access token", "AccessToken"] { assert run(.Count { table: name.clone(), filters: [] })? == .Number(0) }
+            assert told(.Count { table: "ntoes", filters: [] })? == "there is no table called ntoes. Did you mean notes?"
+            assert told(.Count { table: "sessions", filters: [] })? == "there is no table called sessions. Type tables to see all tables."
+        }
+    }
+}
+
+test "records can be found, filtered and sorted" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        provide { youngblood.AppAdmin(youngblood.admin_tables(youngblood.Plan.load()?), youngblood.accounts.HashCost.for_tests()) } {
+            add_notes()?
+            assert titles([], [])? == "1984 Cherry banana Apple"
+            assert titles(only("title", .Contains, .Text("AN")), [])? == "banana"
+            assert titles(only("title", .Is, .Number(1984)), [])? == "1984"
+            assert titles(only("OWNER_ID", .IsNot, .Number(1)), [])? == "1984 Cherry"
+            assert titles(only("created_at", .AtLeast, .Text("1970-01-02")), [])? == "Cherry"
+            assert titles(only("created_at", .Less, .Number(200)), [])? == "Apple"
+            assert titles(only("title", .IsNot, .Null), [Order { column: "created_at" }])? == "Apple 1984 banana Cherry"
+            let .Rows { rows, more, .. } = run(.List { table: "notes", filters: [], order: [Order { column: "id" }], limit: 2, offset: 1 })? else { fail std.NotFound {} }
+            assert rows[0] == [.Number(2), .Number(1), .Text("banana"), .Time(200)] && rows.len() == 2 && more
+            let first = run(.One { table: "notes", filters: [], order: [], last: false })?
+            assert first == run(.Find { table: "notes", id: 1 })?
+            assert run(.One { table: "notes", filters: [], order: [], last: true })? == run(.Find { table: "notes", id: 4 })?
+            assert run(.One { table: "notes", filters: [], order: [Order { column: "title" }], last: true })? == run(.Find { table: "notes", id: 2 })?
+            assert run(.Count { table: "notes", filters: only("title", .Contains, .Text("e")) })? == .Number(2)
+            let .Record { cells, .. } = run(.Find { table: "users", id: 1 })? else { fail std.NotFound {} }
+            assert cells.contains(.Flag(true))
+            assert told(.Find { table: "notes", id: 9 })? == "there is no note with the id 9."
+            assert told(.One { table: "notes", filters: only("title", .Is, .Text("x")), order: [], last: false })? == "no record in notes matches."
+        }
+    }
+}
+
+test "a filter that can't work is explained" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        provide { youngblood.AppAdmin(youngblood.admin_tables(youngblood.Plan.load()?), youngblood.accounts.HashCost.for_tests()) } {
+            let wrong = [
+                ("notes", "titel", Match.Is, Value.Text("x"), "notes has no column called titel. Its columns are id, owner_id, title, created_at."),
+                ("notes", "owner_id", .Is, .Text("Ada"), "owner_id is the id of a record in users."),
+                ("notes", "title", .Less, .Null, "with null, use only = or !=."),
+                ("notes", "title", .Is, .Null, "title is never null. To find empty text, use title: \"\"."),
+                ("notes", "id", .Contains, .Text("1"), "~ is only for text. id is a whole number."),
+                ("users", "is_active", .Is, .Number(1), "is_active is true or false."),
+                ("users", "is_active", .More, .Flag(true), "is_active is true or false. Use only = or !=."),
+            ]
+            for w in wrong { assert told(.Count { table: w.0, filters: only(w.1, w.2, w.3) })? == w.4 }
+            for text in ["soon", "2026", "", "2026-02-30", " 2026-04-31T10:00"] { assert told(.Count { table: "notes", filters: only("created_at", .Is, .Text(text.clone())) })?.starts_with("created_at is a time") }
+            assert told(.List { table: "notes", filters: [], order: [], limit: -1, offset: 0 })? == "a limit or offset must be 0 or more."
+            assert run(.List { table: "notes", filters: [], order: [], limit: std.i64.MAX, offset: std.i64.MAX })? is .Rows { .. }
+        }
+    }
+}
+
+test "changes follow the admin's rules and are in its log" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        provide { youngblood.AppAdmin(youngblood.admin_tables(youngblood.Plan.load()?), youngblood.accounts.HashCost.for_tests()) } {
+            add_notes()?
+            let created = run(.Create { table: "note", values: [("title", .Text(" Emma ")), ("owner_id", .Number(1))] })?
+            let .Record { cells, .. } = created else { fail std.NotFound {} }
+            assert cells[0] == .Number(5) && cells[2] == .Text("Emma")
+            let _ = run(.Update { table: "notes", id: 5, values: [("title", .Text("Emma 2"))] })?
+            let _ = run(.Update { table: "notes", id: 5, values: [("title", .Text("Emma 2"))] })?
+            let _ = run(.Update { table: "users", id: 2, values: [("is_active", .Flag(false)), ("email", .Text("BO@example.com"))] })?
+            assert run(.Delete { table: "notes", id: 5 })? == .Said("Deleted note 5.")
+            assert change_log()? == "created:notes:Emma:owner_id, title:1 edited:notes:Emma 2:title:1 edited:users:Bo:email, is_active:1 deleted:notes:Emma 2::1"
+
+            let refused = [
+                (Request.Create { table: "notes", values: [("title", .Text("x"))] }, "a new note also needs owner_id."),
+                (.Update { table: "notes", id: 1, values: [("title", .Text("forbidden fruit"))] }, "That word isn't allowed."),
+                (.Update { table: "notes", id: 1, values: [("title", .Text(std.text.repeat("a", 201)))] }, "Title can have up to 200 characters."),
+                (.Update { table: "notes", id: 1, values: [("title", .Null)] }, "title cannot be null."),
+                (.Update { table: "notes", id: 1, values: [("title", .Text(""))] }, "Title can't be empty."),
+                (.Update { table: "notes", id: 1, values: [("title", .Flag(true))] }, "title is text. Put the text in quotes."),
+                (.Update { table: "notes", id: 1, values: [("title", .Text("a")), ("Title", .Text("b"))] }, "title is there twice."),
+                (.Update { table: "notes", id: 1, values: [("created_at", .Number(1))] }, "created_at cannot be changed."),
+                (.Update { table: "notes", id: 1, values: [("owner_id", .Number(9))] }, "one of the linked records does not exist."),
+                (.Update { table: "notes", id: 9, values: [("title", .Text("x"))] }, "there is no note with the id 9."),
+                (.Update { table: "users", id: 1, values: [("email", .Text("bo@example.com"))] }, "another user already has one of these values."),
+                (.Update { table: "users", id: 1, values: [("password", .Text("x"))] }, "set the password in the admin at /admin. A terminal can keep a copy of it."),
+                (.Delete { table: "notes", id: 9 }, "there is no note with the id 9."),
+                (.Create { table: "access_tokens", values: [] }, "records cannot be added to access_tokens here."),
+                (.Delete { table: "admin_log", id: 1 }, "records in admin_log cannot be deleted here."),
+                (.Create { table: "admin_users", values: [("email", .Text("eve@example.com"))] }, ADMINS),
+                (.Update { table: "admin_users", id: 1, values: [("is_active", .Flag(false))] }, ADMINS),
+                (.Delete { table: "admin_users", id: 1 }, ADMINS),
+            ]
+            let before = change_log()?
+            for r in refused { assert told(r.0)? == r.1 }
+            let _ = sql"INSERT INTO note_keys(note_id) VALUES(1)".exec()?
+            assert told(.Delete { table: "notes", id: 1 })? == "cannot delete note 1. Other records need it: 1 in note_keys (note)."
+            assert change_log()? == before
+        }
+    }
+}
+
+test "hidden columns are treated as if they didn't exist" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        provide { youngblood.AppAdmin(youngblood.admin_tables(youngblood.Plan.load()?), youngblood.accounts.HashCost.for_tests()) } {
+            add_notes()?
+            let _ = youngblood.accounts.create_access_token("notes", 1, "Script")?
+            let _ = youngblood.admin.create_admin("root@example.com")?
+            for table in ["access_tokens", "admin_users"] {
+                let .Record { columns, .. } = run(.Find { table: table.clone(), id: 1 })? else { fail std.NotFound {} }
+                assert !columns.any({ c => youngblood.admin.is_secret_name(c) })
+            }
+            let missing = told(.Count { table: "access_tokens", filters: only("tokenhash", .Contains, .Text("a")) })?
+            let hidden = told(.Count { table: "access_tokens", filters: only("token_hash", .Contains, .Text("a")) })?
+            assert hidden == missing.replace("tokenhash", "token_hash") && !hidden.contains(", token_hash")
+            assert told(.List { table: "files", filters: [], order: [Order { column: "storage_key" }], limit: 1, offset: 0 })?.starts_with("files has no column")
+            assert told(.Update { table: "access_tokens", id: 1, values: [("token_hash", .Text("a"))] })?.starts_with("access_tokens has no column")
+            let guarded = guarded_tables()?
+            for expected in ["sessions.token_hash", "credentials.password_hash", "admin_sessions.token_hash", "files.storage_key", "background_jobs.args"] {
+                assert guarded.any({ g => g.hidden.any({ h => "${g.table}.$h" == expected }) })
+            }
+            assert told(.Sql { text: "SELECT token_hash FROM sessions" })?.starts_with("token_hash looks like a secret")
+            sql.exec_script("CREATE VIEW keys AS SELECT id, token_hash FROM access_tokens")?
+            assert told(.Sql { text: "SELECT * FROM keys" })?.starts_with("keys has hidden columns")
+            // In case a hidden column ever gets past `check_sql`.
+            let result = sql.Rows { columns: ["id", "Token_Hash"], items: [sql.Record { vals: [sql.int(1), sql.text("x")] }] }
+            assert sql_rows(result) == .Rows { columns: ["id"], rows: [[.Number(1)]], more: false }
+        }
+    }
+}
+
+test "SQL can read and change records, and its mistakes are explained" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        provide { youngblood.AppAdmin(youngblood.admin_tables(youngblood.Plan.load()?), youngblood.accounts.HashCost.for_tests()) } {
+            add_notes()?
+            assert run(.Sql { text: "SELECT title, created_at, 1.5 AS half, NULL AS none FROM notes WHERE id = 1" })? == .Rows { columns: ["title", "created_at", "half", "none"], rows: [[.Text("Apple"), .Number(100), .Real(1.5), .Null]], more: false }
+            let .Rows { rows, more, .. } = run(.Sql { text: "SELECT 1 FROM notes a, notes b, notes c, notes d, notes e" })? else { fail std.NotFound {} }
+            assert rows.len() == 1000 && more
+            assert run(.Sql { text: "UPDATE notes SET title = 'returning' WHERE owner_id = 1" })? == .Changed { count: 2 }
+            assert run(.Sql { text: "UPDATE notes SET title = 'x' WHERE id = 99" })? == .Changed { count: 0 }
+            assert run(.Sql { text: "UPDATE notes SET title = 'x' WHERE id = 1 RETURNING id" })? == .Rows { columns: ["id"], rows: [[.Number(1)]], more: false }
+            assert run(.Sql { text: "DELETE FROM notes WHERE id = 99 RETURNING id" })? == .Rows { columns: ["id"], rows: [], more: false }
+            assert told(.Sql { text: "SELECT id FRM notes" })? == "the statement has a mistake at: notes"
+            assert told(.Sql { text: "SELECT id FROM notes WHERE 'é" })?.contains("never closed")
+            assert told(.Sql { text: "SELECT id FROM notes WHERE 'é' é é" })?.contains("has a mistake")
+            assert told(.Sql { text: "SELECT id FROM notes WHERE" })?.contains("has a mistake")
+            assert told(.Sql { text: "SELECT ?" })?.contains("instead of ?")
+            for text in ["SELECT nope FROM notes", "SELECT id FROM nope", "UPDATE notes SET nope = 1"] {
+                assert told(.Sql { text: text.clone() })?.contains("table or column that does not exist")
+            }
+            // The first row would be fine, but nothing of a statement that fails is kept.
+            assert told(.Sql { text: "INSERT INTO users(name, email) VALUES('Cy', 'cy@example.com'), ('Eve', 'ada@example.com')" })? == "another record already has one of these values. Nothing changed."
+            assert run(.Count { table: "users", filters: [] })? == .Number(2)
+        }
+    }
+}
+
+/// Runs inside a transaction that is never committed, as `--sandbox` does.
+priv fn change_and_undo() needs { std.sys.Random, sql.Db } fails { Problem, mcp.Error, sql.Error } {
+    let id = sql.Db.begin(.Immediate)?
+    defer { let _ = (try sql.Db.rollback(id)).ok() }
+    provide { sql.InTx(id) } {
+        provide { youngblood.NotesApp } {
+            provide { youngblood.AppAdmin(youngblood.admin_tables(youngblood.Plan.load()?), youngblood.accounts.HashCost.for_tests()) } {
+                add_notes()?
+                let _ = run(.Create { table: "notes", values: [("title", .Text("Emma")), ("owner_id", .Number(1))] })?
+                let _ = run(.Update { table: "users", id: 1, values: [("name", .Text("Ada L"))] })?
+                // A refusal in between must not end the transaction.
+                assert told(.Update { table: "notes", id: 5, values: [("owner_id", .Number(9))] })? == "one of the linked records does not exist."
+                assert told(.Sql { text: "SELECT nope FROM notes" })?.contains("does not exist")
+                assert told(.Sql { text: "UPDATE notes SET owner_id = 9" })?.starts_with("other records need this one")
+                let _ = run(.Delete { table: "notes", id: 1 })?
+                assert run(.Sql { text: "DELETE FROM notes WHERE id = 2" })? == .Changed { count: 1 }
+                assert titles([], [])? == "Emma 1984 Cherry"
+                assert !change_log()?.is_empty()
+            }
+        }
+    }
+}
+
+test "everything works in a transaction, and undoing it leaves nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()) } {
+        change_and_undo()?
+        assert sql"SELECT (SELECT count(*) FROM users) + (SELECT count(*) FROM notes) + (SELECT count(*) FROM admin_log)".scalar<i64>()? == 0
+    }
+}
+
+test "a time is saved in the admin's form, whether it came as text or seconds" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: []) } {
+        let column = youngblood.admin.ColumnInfo { name: "due_at", kind: .Time, can_write: true, nullable: true, required: false }
+        assert form_text(column, .Number(100))? == "1970-01-01T00:01:40"
+        assert form_text(column, .Text("2026-12-26"))? == "2026-12-26T00:00"
+        assert form_text(column, .Text("2028-02-29 10:00:05+02:00"))? == "2028-02-29T08:00:05"
+        assert (try { form_text(column, .Text("2026-02-30"))? } catch { Problem { message } => message }).starts_with("due_at is a time")
+        assert form_text(column, .Null)? == ""
+        let body = youngblood.admin.ColumnInfo { name: "body", kind: .Text, can_write: true, nullable: false, required: false }
+        assert (try { form_text(body, .Null)? } catch { Problem { message } => message }) == "body cannot be null. For empty text, use \"\"."
+        assert (try { form_text(column, .Number(std.i64.MAX))? } catch { Problem { message } => message }).starts_with("due_at is a time")
+    }
+}

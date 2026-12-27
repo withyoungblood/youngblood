@@ -1,0 +1,85 @@
+/// The address of a database, as in `mysql://user:password@host:3306/name?ssl-mode=REQUIRED`.
+namespace youngblood.mysql
+
+@derive(Copy, Eq, Show)
+priv enum Encryption {
+    /// None to this computer, and `Required` to any other.
+    Automatic,
+    /// None, wherever the server is.
+    Disabled,
+    /// If the server has it.
+    Preferred,
+    Required,
+}
+
+/// Has no `Show`, because of the password.
+priv struct Address {
+    host: str,
+    port: u16,
+    user: str,
+    password: str,
+    /// Empty for none.
+    database: str,
+    encryption: Encryption,
+}
+
+priv fn parse_address(url: str) -> Address fails { sql.Error } {
+    let parts = std.url.parse_view(url) catch { _ => fail sql.Error.Usage }
+    if !std.text.eq_ignore_ascii_case(parts.scheme, "mysql") || parts.fragment is .Some(_) { fail sql.Error.Usage }
+    let is_ipv6 = parts.host.starts_with("[") && parts.host.ends_with("]")
+    let host = if is_ipv6 { decoded(parts.host[1..parts.host.len() - 1])? } else { decoded(parts.host)? }
+    let who: [u8] = parts.userinfo
+    let colon = std.bytes.find_byte(who, 0, who.len(), ':')
+    let user = decoded(parts.userinfo[0..colon])?
+    let password = if colon < who.len() { decoded(parts.userinfo[colon + 1..])? } else { "" }
+    let port = parts.port ?? 3306
+    if host.is_empty() || user.is_empty() || port == 0 { fail sql.Error.Usage }
+    let database = if parts.path.starts_with("/") { decoded(parts.path[1..])? } else { "" }
+    let encryption: Encryption = match parts.query { .Some(query) => encryption_of(query)?, .None => .Automatic }
+    Address { host, port, user, password, database, encryption }
+}
+
+priv fn encryption_of(query: str) -> Encryption fails { sql.Error } {
+    match std.text.lower(query) {
+        "" => .Automatic,
+        "ssl-mode=disabled" => .Disabled,
+        "ssl-mode=preferred" => .Preferred,
+        "ssl-mode=required" => .Required,
+        _ => fail sql.Error.Usage,
+    }
+}
+
+/// Without a zero byte, which ends a name in the protocol.
+priv fn decoded(part: str) -> str fails { sql.Error } {
+    let text = ""
+    std.enc.push_percent_decode(mut text, part) catch { _ => fail sql.Error.Usage }
+    if text.contains("\0") { fail sql.Error.Usage }
+    text
+}
+
+/// Whether what is sent to `ip` stays on this computer.
+priv fn is_this_computer(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(four) => four.octets()[0] == 127,
+        .V6(_) => ip.text() == "::1",
+    }
+}
+
+/// Why `Open(url)` failed, for the person who starts the app. The password is never in it.
+pub fn explain(url: str, error: sql.Error) -> str {
+    let to = parse_address(url) catch {
+        _ => return "the address of the database has to look like mysql://user:password@localhost:3306/name, and the only parameter is ssl-mode, which is DISABLED, PREFERRED or REQUIRED"
+    }
+    let place = "${to.host}:${to.port}"
+    match error {
+        .NotFound => "there is no database called ${to.database} at $place. Create it with mysqladmin create ${to.database}",
+        .Connection | .Timeout => {
+            let nearby = to.host == "localhost" || (try { is_this_computer(std.sys.IpAddr.parse(to.host)?) } catch { _ => false })
+            let encrypted = if nearby && to.encryption is .Automatic || to.encryption is .Disabled { "" } else {
+                " It has to use TLS 1.3, with a certificate that this computer trusts. On a network that you trust, ssl-mode=DISABLED in the address turns that off"
+            }
+            "could not connect to the database ${to.database} at $place as ${to.user}. Is the server running, and is the password right?$encrypted"
+        }
+        e => "could not open the database ${to.database} at $place: $e",
+    }
+}

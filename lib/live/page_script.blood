@@ -1,0 +1,104 @@
+/// The script that keeps an open page up to date. It is served as a file, because the page's policy refuses
+/// scripts written into the page. Without it, pages work the same and only stay as they were loaded.
+namespace youngblood.live
+
+pub const SCRIPT_PATH: str = "/live.js"
+
+/// It loads the page again in the background and shows the new content, unless someone is filling in a form.
+/// Then only the parts marked `data-live` are replaced, or a notice appears if there are none.
+pub const PAGE_SCRIPT: str = r##""use strict";
+(() => {
+  const main = document.querySelector("main");
+  let shown = main.innerHTML;
+  let typed = false;
+  let stream = null;
+  let loading = false;
+  let again = false;
+
+  const isBusy = () => typed || (main.contains(document.activeElement) && document.activeElement.matches("input, textarea, select"));
+
+  const tell = (text) => {
+    let notice = document.getElementById("live-notice");
+    if (!notice) {
+      notice = document.createElement("p");
+      notice.id = "live-notice";
+      notice.className = "notice";
+      notice.setAttribute("role", "status");
+      main.prepend(notice);
+    }
+    notice.textContent = text;
+  };
+
+  // Keeps the keyboard's place when the link that has it is replaced.
+  const keepingFocus = (replace) => {
+    const link = main.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
+    replace();
+    if (link) Array.from(main.querySelectorAll("a")).find((a) => a.getAttribute("href") === link)?.focus();
+  };
+
+  const show = (page) => {
+    const fresh = page.querySelector("main");
+    if (!fresh || fresh.innerHTML === shown) return;
+    const content = fresh.innerHTML;
+    if (!isBusy()) {
+      keepingFocus(() => main.replaceChildren(...fresh.childNodes));
+      document.title = page.title;
+    } else {
+      const old = main.querySelectorAll("[data-live]");
+      const now = fresh.querySelectorAll("[data-live]");
+      if (old.length === 0 || old.length !== now.length) {
+        tell("This was changed somewhere else. Reload the page to see it. What you typed here will be lost.");
+        return;
+      }
+      old.forEach((part, i) => part.replaceWith(now[i]));
+    }
+    shown = content;
+  };
+
+  const leave = (text) => {
+    if (isBusy()) tell(text);
+    else location.reload();
+  };
+
+  const refresh = async () => {
+    if (loading) { again = true; return; }
+    loading = true;
+    try {
+      const answer = await fetch(location.href, { headers: { Accept: "text/html" } });
+      if (answer.redirected || answer.status === 404) leave("This is no longer here, or you have been signed out.");
+      else if (answer.ok) show(new DOMParser().parseFromString(await answer.text(), "text/html"));
+    } catch {
+      // The stream reconnects when the app is back, and that loads the page again.
+    }
+    loading = false;
+    if (again) { again = false; refresh(); }
+  };
+
+  const close = () => {
+    if (stream) stream.close();
+    stream = null;
+  };
+
+  // Browsers allow six connections to a site, so only a page that can be seen keeps one.
+  const open = () => {
+    if (stream || document.hidden) return;
+    const opened = new EventSource("/api/v1/changes");
+    stream = opened;
+    opened.addEventListener("ready", refresh);
+    // Whatever changed, this page may show it, such as the title of a book on a loan.
+    opened.addEventListener("changed", refresh);
+    opened.addEventListener("signed_out", () => { close(); leave("You have been signed out."); });
+    opened.addEventListener("error", () => {
+      // The browser reconnects by itself unless the app refused the request.
+      if (opened.readyState !== EventSource.CLOSED || stream !== opened) return;
+      close();
+      setTimeout(open, 30000);
+    });
+  };
+
+  main.addEventListener("input", () => { typed = true; });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) close(); else open(); });
+  addEventListener("pagehide", close);
+  addEventListener("pageshow", open);
+})();
+"##
