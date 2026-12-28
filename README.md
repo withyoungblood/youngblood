@@ -26,6 +26,10 @@ The code is in your app. You can edit it.
 The cryptography and TLS in Blood are not audited. The Blood website advises against their use in production.
 Until that changes, use Youngblood for local and private apps.
 
+## Community
+
+The Discord is at [discord.gg/tVrm9rdpJh](https://discord.gg/tVrm9rdpJh).
+
 ## Install
 
 You need Git, Clang 16 or later, and one of these computers:
