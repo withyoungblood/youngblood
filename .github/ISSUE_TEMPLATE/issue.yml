@@ -1,0 +1,35 @@
+name: Issue
+description: Report a problem or request a change.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Write in ASD-STE100 (Simplified Technical English)
+
+        People and AI agents must write this issue in ASD-STE100 (Simplified Technical English).
+
+        Use short sentences. Use the active voice. Put one idea in each sentence. Use simple, unambiguous words. Do not use idioms or filler.
+
+  - type: input
+    id: summary
+    attributes:
+      label: Summary
+      description: Write one sentence that states the problem or the request.
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details / Context
+      description: Give the facts. Include steps, versions, and files when they help.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected outcome
+      description: State the result that you want.
+    validations:
+      required: false
