@@ -3,7 +3,7 @@ namespace kitchen_sink.readings
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_readings", "List readings", .Reads, "Lists the readings that the user can read.", "", [])?,
+        youngblood.mcp.describe("list_readings", "List readings", .Reads, "Lists the readings that the user can read.", youngblood.mcp.list_arguments([]), [])?,
         youngblood.mcp.describe("create_reading", "Create a reading", .Adds,
             "Saves a new reading. Check list_readings first.",
             r#""value":{"type":"integer"},"taken_at":{"type":"integer","description":"Unix seconds"},"item_id":{"type":"integer","description":"An id from list_items"}"#, ["value", "taken_at", "item_id"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct ReadingChanges { id: i64, changes: ReadingUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReadingSearch { limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_readings" => youngblood.mcp.answer(reading_list(list_readings(viewer)?)),
+        "list_readings" => {
+            let args = call.decode<ReadingSearch>()?
+            youngblood.mcp.answer(reading_list(find_readings(viewer, youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_reading" => {
             let args = call.decode<NewReading>()?
             let input = ReadingInput {

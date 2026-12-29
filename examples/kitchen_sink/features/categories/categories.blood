@@ -28,6 +28,12 @@ pub fn list_categories(viewer: youngblood.User) -> Vec<Category> needs { sql.Db 
     sql"SELECT id, updated_at, name FROM categories WHERE ${readable_by(viewer)} ORDER BY name".query_as<Category>()?
 }
 
+/// The first `limit` of those with `search` in one of their text fields, in capitals or not.
+pub fn find_categories(viewer: youngblood.User, search: str, limit: i64) -> Vec<Category> needs { sql.Db } fails { sql.Error } {
+    let matches = youngblood.db.any_contains(["name"], search)
+    sql"SELECT id, updated_at, name FROM categories WHERE ${readable_by(viewer)} AND $matches ORDER BY name, id LIMIT $limit".query_as<Category>()?
+}
+
 pub fn get_category(viewer: youngblood.User, id: i64) -> Category
     needs { sql.Db }
     fails { youngblood.Refusal, sql.Error }

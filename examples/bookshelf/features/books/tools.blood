@@ -3,7 +3,7 @@ namespace bookshelf.books
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_books", "List books", .Reads, "Lists the books.", "", [])?,
+        youngblood.mcp.describe("list_books", "List books", .Reads, "Lists the books.", youngblood.mcp.list_arguments(["title", "author"]), [])?,
         youngblood.mcp.describe("create_book", "Create a book", .Adds,
             "Saves a new book. Check list_books first.",
             r#""title":{"type":"string"},"author":{"type":"string"}"#, ["title"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct BookChanges { id: i64, changes: BookUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BookSearch { search: Option<str>, limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_books" => youngblood.mcp.answer(book_list(list_books()?)),
+        "list_books" => {
+            let args = call.decode<BookSearch>()?
+            youngblood.mcp.answer(book_list(find_books((args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_book" => {
             let args = call.decode<NewBook>()?
             let input = BookInput { title: args.title, author: args.author }

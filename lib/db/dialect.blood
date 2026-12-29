@@ -31,6 +31,19 @@ pub fn contains(text: sql.Query, part: str) -> sql.Query needs { sql.Db } {
     }
 }
 
+/// Whether any of `columns` has `part` in it, in capitals or not. An empty `part` is in everything.
+pub fn any_contains(columns: Vec<str>, part: str) -> sql.Query needs { sql.Db } {
+    if part.is_empty() { return sql"1 = 1" }
+    let any = sql.begin(4, 64)
+    any.lit("(0 = 1")
+    for column in columns {
+        any.lit(" OR ")
+        any.push_query(contains(sql.ident(column), part))
+    }
+    any.lit(")")
+    any.finish()
+}
+
 /// Whether two values differ, where null is a value like any other.
 pub fn differs(a: sql.Query, b: sql.Query) -> sql.Query needs { sql.Db } {
     match sql.Db.dialect() {

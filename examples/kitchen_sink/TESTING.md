@@ -95,6 +95,7 @@ Create a token at http://localhost:12080/connect, and run one of the commands th
 
 - "What is coming up in my kitchen sink?"
 - "Add a hammer to my tools, starting tomorrow." It has to look up the category first.
+- "Find my items about Turin." It can search for them without reading the whole list.
 - "Remove the rating from Weekend in Turin."
 - "Rate it 9." The app refuses, and the assistant should say that ratings go from 1 to 5.
 

@@ -416,6 +416,16 @@ def assistant_tools(app):
     changed = assistant.call("update_item", id=made["id"], changes={"rating": None, "title": "Renamed"})
     equal(without_stamp(changed), {**without_stamp(made), "rating": None, "title": "Renamed"})
     assert changed in assistant.call("list_items")["items"]
+    equal(assistant.call("list_items", search="RENAMED", limit=5), {"items": [changed]})
+    equal(len(assistant.call("list_readings", limit=1)["readings"]), 1)
+    assert "search" not in tools["list_readings"]["inputSchema"]["properties"]  # it has no text
+    for name, arguments, reason in (("list_items", {"limit": 0}, "from 1 to 500"), ("list_items", {"limit": "ten"}, "limit"), ("list_readings", {"limit": 501}, "from 1 to 500")):
+        try:
+            assistant.call(name, **arguments)
+        except ToolError as e:
+            assert reason in str(e), str(e)
+        else:
+            raise AssertionError(f"{name} accepted {arguments}")
     for arguments, reason in (({"rating": 6}, "from 1 to 5"), ({"category_id": 999_999}, "one of your categories"), ({"surprise": 1}, "")):
         try:
             assistant.call("create_item", **{**SMALL_ITEM, "category_id": category, **arguments})

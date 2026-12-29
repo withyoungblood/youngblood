@@ -3,7 +3,7 @@ namespace kitchen_sink.people
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_people", "List people", .Reads, "Lists the people that the user can read.", "", [])?,
+        youngblood.mcp.describe("list_people", "List people", .Reads, "Lists the people that the user can read.", youngblood.mcp.list_arguments(["name", "email"]), [])?,
         youngblood.mcp.describe("create_person", "Create a person", .Adds,
             "Saves a new person. Check list_people first.",
             r#""name":{"type":"string"},"email":{"type":"string"}"#, ["name"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct PersonChanges { id: i64, changes: PersonUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PersonSearch { search: Option<str>, limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_people" => youngblood.mcp.answer(person_list(list_people(viewer)?)),
+        "list_people" => {
+            let args = call.decode<PersonSearch>()?
+            youngblood.mcp.answer(person_list(find_people(viewer, (args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_person" => {
             let args = call.decode<NewPerson>()?
             let input = PersonInput { name: args.name, email: args.email }

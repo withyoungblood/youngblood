@@ -23,7 +23,7 @@ pub fn list_<<many>>(viewer: youngblood.User) -> Vec<<<Kind>>> needs { sql.Db } 
     sql"SELECT id, updated_at, <<columns>> FROM <<many>><<where_readable>> ORDER BY <<order>>".query_as<<<Kind>>>()?
 }
 
-pub fn get_<<one>>(viewer: youngblood.User, id: i64) -> <<Kind>>
+<<find>>pub fn get_<<one>>(viewer: youngblood.User, id: i64) -> <<Kind>>
     needs { sql.Db }
     fails { youngblood.Refusal, sql.Error }
 {
@@ -79,6 +79,7 @@ test "only the person who added <<a_one>> can change it" {
 
         let <<one>> = create_<<one>>(ada, <<test_input>>)?
 <<test_trim>>        assert list_<<many>>(grace)?.is_empty() != ANYONE_CAN_READ
+        assert find_<<many>>(grace, <<test_search>>10)?.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_<<one>>(grace, <<one>>.id)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -86,6 +87,7 @@ test "only the person who added <<a_one>> can change it" {
         }
         assert refused
         assert list_<<many>>(ada)?.len() == 1
+        assert find_<<many>>(ada, <<test_search>>10)?.len() == 1
     }<<test_end>>
 }
 "##
@@ -101,6 +103,7 @@ test "only the person who added <<a_one>> can change it" {
 
         // Stored directly, so that this test doesn't depend on what the records it points at need.
 <<test_insert>>        assert list_<<many>>(grace)?.is_empty() != ANYONE_CAN_READ
+        assert find_<<many>>(grace, <<test_search>>10)?.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_<<one>>(grace, 1)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -108,6 +111,7 @@ test "only the person who added <<a_one>> can change it" {
         }
         assert refused
         assert list_<<many>>(ada)?.len() == 1
+        assert find_<<many>>(ada, <<test_search>>10)?.len() == 1
     }<<test_end>>
 }
 "##
@@ -118,7 +122,8 @@ priv const SHARED_TESTS_BLOOD: str = r##"namespace <<app>>.<<many>>
 test "<<a_one>> can be added, changed and deleted" {
     <<test_start>>std.sys.Clock.Test<<test_memory>> } {
         let <<one>> = create_<<one>>(<<test_input>>)?
-<<test_trim>>        let saved = update_<<one>>(<<one>>.id, .Some(<<one>>.updated_at), <<test_input>>)?
+<<test_trim>>        assert find_<<many>>(<<test_search>>10)?.len() == 1
+        let saved = update_<<one>>(<<one>>.id, .Some(<<one>>.updated_at), <<test_input>>)?
         assert saved.updated_at > <<one>>.updated_at
 
         // Based on the copy from before that change.
@@ -140,6 +145,7 @@ test "<<a_one>> can be read and deleted" {
     <<test_start>>std.sys.Clock.Test<<test_memory>> } {
         // Stored directly, so that this test doesn't depend on what the records it points at need.
 <<test_insert>>        assert list_<<many>>()?.len() == 1
+        assert find_<<many>>(<<test_search>>10)?.len() == 1
         delete_<<one>>(1)?
         assert list_<<many>>()?.is_empty()
     }<<test_end>>
@@ -376,7 +382,7 @@ namespace <<app>>.<<many>>
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_<<many>>", "List <<many_words>>", .Reads, "<<list_about>>", "", [])?,
+        youngblood.mcp.describe("list_<<many>>", "List <<many_words>>", .Reads, "<<list_about>>", youngblood.mcp.list_arguments([<<searched>>]), [])?,
         youngblood.mcp.describe("create_<<one>>", "Create <<a_one>>", .Adds,
             "Saves a new <<one_words>>. Check list_<<many>> first.",
             r#"<<tool_properties>>"#, [<<tool_required>>])?,
@@ -390,12 +396,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct <<Kind>>Changes { id: i64, changes: <<Kind>>Update }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct <<Kind>>Search { <<search_argument>>limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_<<many>>" => youngblood.mcp.answer(<<one>>_list(list_<<many>>(viewer)?)),
+        "list_<<many>>" => {
+            let args = call.decode<<<Kind>>Search>()?
+            youngblood.mcp.answer(<<one>>_list(find_<<many>>(viewer, <<search_value>>youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_<<one>>" => {
             let args = call.decode<New<<Kind>>>()?
             let input = <<args_input>>

@@ -29,6 +29,12 @@ pub fn list_people(viewer: youngblood.User) -> Vec<Person> needs { sql.Db } fail
     sql"SELECT id, updated_at, name, email FROM people WHERE ${readable_by(viewer)} ORDER BY name".query_as<Person>()?
 }
 
+/// The first `limit` of those with `search` in one of their text fields, in capitals or not.
+pub fn find_people(viewer: youngblood.User, search: str, limit: i64) -> Vec<Person> needs { sql.Db } fails { sql.Error } {
+    let matches = youngblood.db.any_contains(["name", "email"], search)
+    sql"SELECT id, updated_at, name, email FROM people WHERE ${readable_by(viewer)} AND $matches ORDER BY name, id LIMIT $limit".query_as<Person>()?
+}
+
 pub fn get_person(viewer: youngblood.User, id: i64) -> Person
     needs { sql.Db }
     fails { youngblood.Refusal, sql.Error }

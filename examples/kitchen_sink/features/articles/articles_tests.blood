@@ -10,6 +10,7 @@ test "only the person who added an article can change it" {
         let _ = sql"PRAGMA foreign_keys = OFF".exec()?
         let _ = sql"INSERT INTO articles(owner_id, title, body, picture_id) VALUES(1, 'Middlemarch', 'Some body', NULL)".exec()?
         assert list_articles(grace)?.is_empty() != ANYONE_CAN_READ
+        assert find_articles(grace, "MIDDLEMARCH", 10)?.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_article(grace, 1)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -17,5 +18,6 @@ test "only the person who added an article can change it" {
         }
         assert refused
         assert list_articles(ada)?.len() == 1
+        assert find_articles(ada, "MIDDLEMARCH", 10)?.len() == 1
     }
 }

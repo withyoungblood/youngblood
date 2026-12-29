@@ -57,6 +57,7 @@ priv fn template_values(app: str, names: Names, fields: Vec<Field>, has_owner: b
     let has_links = fields.any({ f => f.is_link() })
     let has_files = fields.any({ f => f.kind == .File })
     let input = "${names.kind}Input"
+    let searched = std.text.join(["\"${f.column}\"" for f in fields if f.is_text()], ", ")
     let required_text = [f.clone() for f in fields if f.is_text() && !f.is_optional]
     let table_lines: Vec<str> = if has_owner { ["owner_id ${integer_type(database)} NOT NULL${references_table(database, "users", "CASCADE")},"] } else { [] }
     let index_lines: Vec<str> = if has_owner { ["CREATE INDEX ${names.many}_by_owner ON ${names.many}(owner_id)"] } else { [] }
@@ -65,7 +66,9 @@ priv fn template_values(app: str, names: Names, fields: Vec<Field>, has_owner: b
     let test_input = list_of("$input {", ["${f.column}: \"  ${example_of(f)} \"" for f in required_text], ["${f.column}: .Some(1)" for f in fields if f.is_number() && !f.is_optional], "}", 8)
     let links: Vec<(str, str, str)> = if has_owner { [("owner_id", "users", "CASCADE")] } else { [] }
     for f in fields { if f.is_link() { links.push((f.column.clone(), linked_table(f), on_delete(f))) } }
-    let values = model_values(database)
+    // It holds placeholders of the ones after it, so it comes first.
+    let values: Vec<(str, str)> = [("find", find_code(!searched.is_empty(), title.is_some()))]
+    for v in model_values(database) { values.push(v.clone()) }
     for v in owner_values(has_owner) { values.push(v.clone()) }
     for v in test_values_of(database, "$app.migrations()") { values.push(v.clone()) }
     values.push(("table_note", table_note(database, fields)))
@@ -116,10 +119,14 @@ priv fn template_values(app: str, names: Names, fields: Vec<Field>, has_owner: b
         ("args_input", struct_of(input, ["${f.column}: ${stored_value(f, "args.${f.column}")}" for f in fields], 12)),
         ("merged_input", struct_of(input, ["${f.column}: ${merged_value(f)}" for f in fields], 4)),
         ("json_values", list_of("${names.kind}Json {", ["id: $row.id", "updated_at: $row.updated_at"], ["${f.column}: $row.${f.column}${if f.is_text() { ".clone()" } else { "" }}" for f in fields], "}", 4)),
+        ("searched", searched.clone()),
+        ("search_argument", if searched.is_empty() { "" } else { "search: Option<str>, " }),
+        ("search_value", if searched.is_empty() { "" } else { "(args.search ?? \"\").trim(), " }),
         ("tool_properties", std.text.join([tool_property(f) for f in fields], ",")),
         ("change_properties", std.text.join([change_property(f) for f in fields], ",")),
         ("tool_required", std.text.join(["\"${f.column}\"" for f in fields if !f.is_optional && f.kind != .Flag], ", ")),
         ("test_input", test_input),
+        ("test_search", if searched.is_empty() { "" } else { "\"${match required_text.get_cloned(0) { .Some(f) => std.text.upper(example_of(f)), .None => "" }}\", " }),
         ("test_trim", match required_text.get_cloned(0) { .Some(f) => "        assert $one.${f.column} == \"${example_of(f)}\"\n", .None => "" }),
         ("test_values", std.text.join([test_value(f) for f in fields], ", ")),
         ("map_related", concat(["  - ${target_of(f).many} (each ${words_of(one)} ${if f.is_optional { "can point" } else { "points" }} at one; deleting it ${if f.is_optional { "clears the link" } else { "deletes the ${words_of(names.many)}" }})\n" for f in refs])),
@@ -150,6 +157,31 @@ priv fn has_owner(f: Field) -> bool { !(f.kind is .Reference { has_owner: false,
 
 priv fn target_of(f: Field) -> Names {
     match f.kind { .Reference { target, .. } => target.clone(), _ => Names { one: "", many: "", kind: "" } }
+}
+
+/// The model function behind the list tool. Without a field that holds text, there is nothing to search in.
+priv fn find_code(has_text: bool, has_title: bool) -> str {
+    // Two records can have the same title, and the id keeps those in the same order each time.
+    let order = if has_title { "<<order>>, id" } else { "<<order>>" }
+    if !has_text {
+        return """
+            /// The first `limit` of them.
+            pub fn find_<<many>>(viewer: youngblood.User, limit: i64) -> Vec<<<Kind>>> needs { sql.Db } fails { sql.Error } {
+                sql"SELECT id, updated_at, <<columns>> FROM <<many>><<where_readable>> ORDER BY $order LIMIT $$limit".query_as<<<Kind>>>()?
+            }
+
+
+            """
+    }
+    """
+        /// The first `limit` of those with `search` in one of their text fields, in capitals or not.
+        pub fn find_<<many>>(viewer: youngblood.User, search: str, limit: i64) -> Vec<<<Kind>>> needs { sql.Db } fails { sql.Error } {
+            let matches = youngblood.db.any_contains([<<searched>>], search)
+            sql"SELECT id, updated_at, <<columns>> FROM <<many>><<where_found>> ORDER BY $order LIMIT $$limit".query_as<<<Kind>>>()?
+        }
+
+
+        """
 }
 
 // The table and the model.

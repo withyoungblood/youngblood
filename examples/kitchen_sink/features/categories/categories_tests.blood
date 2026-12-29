@@ -9,6 +9,7 @@ test "only the person who added a category can change it" {
         let category = create_category(ada, CategoryInput { name: "  Ada Lovelace " })?
         assert category.name == "Ada Lovelace"
         assert list_categories(grace)?.is_empty() != ANYONE_CAN_READ
+        assert find_categories(grace, "ADA LOVELACE", 10)?.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_category(grace, category.id)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -16,5 +17,6 @@ test "only the person who added a category can change it" {
         }
         assert refused
         assert list_categories(ada)?.len() == 1
+        assert find_categories(ada, "ADA LOVELACE", 10)?.len() == 1
     }
 }

@@ -3,7 +3,7 @@ namespace kitchen_sink.items
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_items", "List items", .Reads, "Lists the items that the user can read.", "", [])?,
+        youngblood.mcp.describe("list_items", "List items", .Reads, "Lists the items that the user can read.", youngblood.mcp.list_arguments(["title", "subtitle", "description", "notes"]), [])?,
         youngblood.mcp.describe("create_item", "Create an item", .Adds,
             "Saves a new item. Check list_items first.",
             r#""title":{"type":"string"},"subtitle":{"type":"string"},"description":{"type":"string"},"notes":{"type":"string"},"quantity":{"type":"integer"},"rating":{"type":"integer"},"is_featured":{"type":"boolean"},"starts_at":{"type":"integer","description":"Unix seconds"},"ends_at":{"type":"integer","description":"Unix seconds"},"category_id":{"type":"integer","description":"An id from list_categories"},"person_id":{"type":"integer","description":"An id from list_people"}"#, ["title", "description", "quantity", "starts_at", "category_id"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct ItemChanges { id: i64, changes: ItemUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ItemSearch { search: Option<str>, limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_items" => youngblood.mcp.answer(item_list(list_items(viewer)?)),
+        "list_items" => {
+            let args = call.decode<ItemSearch>()?
+            youngblood.mcp.answer(item_list(find_items(viewer, (args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_item" => {
             let args = call.decode<NewItem>()?
             let input = ItemInput {

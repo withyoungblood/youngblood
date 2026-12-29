@@ -4,6 +4,7 @@ test "a book can be added, changed and deleted" {
     provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: bookshelf.migrations()) } {
         let book = create_book(BookInput { title: "  Middlemarch " })?
         assert book.title == "Middlemarch"
+        assert find_books("MIDDLEMARCH", 10)?.len() == 1
         let saved = update_book(book.id, .Some(book.updated_at), BookInput { title: "  Middlemarch " })?
         assert saved.updated_at > book.updated_at
 
