@@ -4,7 +4,7 @@
 
 # Youngblood
 
-[![BloodPkg](https://bloodpkg.org/badge/withyoungblood/youngblood.svg)](https://bloodpkg.org/pkg/withyoungblood/youngblood/)
+[![BloodPkg](https://bloodpkg.org/badge/withyoungblood/youngblood.svg)](https://bloodpkg.org/pkg/withyoungblood/youngblood/youngblood/)
 
 Youngblood is a full-stack framework for [Blood](https://blood-lang.org). Blood is a compiled programming language.
 
