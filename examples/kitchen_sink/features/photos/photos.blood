@@ -47,6 +47,12 @@ pub fn list_photos(viewer: youngblood.User) -> Vec<Photo> needs { sql.Db } fails
     sql"SELECT id, updated_at, title, image_id, document_id, item_id FROM photos WHERE ${readable_by(viewer)} ORDER BY title".query_as<Photo>()?
 }
 
+/// The first `limit` of those with `search` in one of their text fields, in capitals or not.
+pub fn find_photos(viewer: youngblood.User, search: str, limit: i64) -> Vec<Photo> needs { sql.Db } fails { sql.Error } {
+    let matches = youngblood.db.any_contains(["title"], search)
+    sql"SELECT id, updated_at, title, image_id, document_id, item_id FROM photos WHERE ${readable_by(viewer)} AND $matches ORDER BY title, id LIMIT $limit".query_as<Photo>()?
+}
+
 pub fn get_photo(viewer: youngblood.User, id: i64) -> Photo
     needs { sql.Db }
     fails { youngblood.Refusal, sql.Error }

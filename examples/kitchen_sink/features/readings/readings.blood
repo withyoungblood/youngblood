@@ -33,6 +33,11 @@ pub fn list_readings(viewer: youngblood.User) -> Vec<Reading> needs { sql.Db } f
     sql"SELECT id, updated_at, value, taken_at, item_id FROM readings WHERE ${readable_by(viewer)} ORDER BY id DESC".query_as<Reading>()?
 }
 
+/// The first `limit` of them.
+pub fn find_readings(viewer: youngblood.User, limit: i64) -> Vec<Reading> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, updated_at, value, taken_at, item_id FROM readings WHERE ${readable_by(viewer)} ORDER BY id DESC LIMIT $limit".query_as<Reading>()?
+}
+
 pub fn get_reading(viewer: youngblood.User, id: i64) -> Reading
     needs { sql.Db }
     fails { youngblood.Refusal, sql.Error }

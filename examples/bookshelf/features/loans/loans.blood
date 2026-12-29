@@ -31,6 +31,12 @@ pub fn list_loans() -> Vec<Loan> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, updated_at, borrower, is_returned, book_id FROM loans ORDER BY borrower".query_as<Loan>()?
 }
 
+/// The first `limit` of those with `search` in one of their text fields, in capitals or not.
+pub fn find_loans(search: str, limit: i64) -> Vec<Loan> needs { sql.Db } fails { sql.Error } {
+    let matches = youngblood.db.any_contains(["borrower"], search)
+    sql"SELECT id, updated_at, borrower, is_returned, book_id FROM loans WHERE $matches ORDER BY borrower, id LIMIT $limit".query_as<Loan>()?
+}
+
 pub fn get_loan(id: i64) -> Loan
     needs { sql.Db }
     fails { youngblood.Refusal, sql.Error }

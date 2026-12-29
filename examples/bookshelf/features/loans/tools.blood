@@ -3,7 +3,7 @@ namespace bookshelf.loans
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_loans", "List loans", .Reads, "Lists the loans.", "", [])?,
+        youngblood.mcp.describe("list_loans", "List loans", .Reads, "Lists the loans.", youngblood.mcp.list_arguments(["borrower"]), [])?,
         youngblood.mcp.describe("create_loan", "Create a loan", .Adds,
             "Saves a new loan. Check list_loans first.",
             r#""borrower":{"type":"string"},"is_returned":{"type":"boolean"},"book_id":{"type":"integer","description":"An id from list_books"}"#, ["borrower", "book_id"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct LoanChanges { id: i64, changes: LoanUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LoanSearch { search: Option<str>, limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_loans" => youngblood.mcp.answer(loan_list(list_loans()?)),
+        "list_loans" => {
+            let args = call.decode<LoanSearch>()?
+            youngblood.mcp.answer(loan_list(find_loans((args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_loan" => {
             let args = call.decode<NewLoan>()?
             let input = LoanInput { borrower: args.borrower, is_returned: args.is_returned, book_id: .Some(args.book_id) }

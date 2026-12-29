@@ -3,7 +3,7 @@ namespace kitchen_sink.categories
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_categories", "List categories", .Reads, "Lists the categories that the user can read.", "", [])?,
+        youngblood.mcp.describe("list_categories", "List categories", .Reads, "Lists the categories that the user can read.", youngblood.mcp.list_arguments(["name"]), [])?,
         youngblood.mcp.describe("create_category", "Create a category", .Adds,
             "Saves a new category. Check list_categories first.",
             r#""name":{"type":"string"}"#, ["name"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct CategoryChanges { id: i64, changes: CategoryUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CategorySearch { search: Option<str>, limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_categories" => youngblood.mcp.answer(category_list(list_categories(viewer)?)),
+        "list_categories" => {
+            let args = call.decode<CategorySearch>()?
+            youngblood.mcp.answer(category_list(find_categories(viewer, (args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_category" => {
             let args = call.decode<NewCategory>()?
             let input = CategoryInput { name: args.name }

@@ -9,6 +9,7 @@ test "only the person who added a person can change it" {
         let person = create_person(ada, PersonInput { name: "  Ada Lovelace " })?
         assert person.name == "Ada Lovelace"
         assert list_people(grace)?.is_empty() != ANYONE_CAN_READ
+        assert find_people(grace, "ADA LOVELACE", 10)?.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_person(grace, person.id)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -16,5 +17,6 @@ test "only the person who added a person can change it" {
         }
         assert refused
         assert list_people(ada)?.len() == 1
+        assert find_people(ada, "ADA LOVELACE", 10)?.len() == 1
     }
 }

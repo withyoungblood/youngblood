@@ -23,6 +23,25 @@ pub fn describe(name: str, title: str, effect: Effect, description: str, propert
         })
 }
 
+/// How many records a list tool gives when the assistant sets no limit, and the most that it can ask for.
+pub const DEFAULT_LIMIT: i64 = 100
+pub const MAX_LIMIT: i64 = 500
+
+/// The arguments of a tool that lists records, for `describe`. `searched` has the fields that `search` looks in. Without any,
+/// the tool takes only a limit.
+pub fn list_arguments(searched: Vec<str>) -> str {
+    let limit = "\"limit\":{\"type\":\"integer\",\"description\":\"The most records to give, from 1 to $MAX_LIMIT. Without it, $DEFAULT_LIMIT.\"}"
+    if searched.is_empty() { return limit }
+    "\"search\":{\"type\":\"string\",\"description\":\"Gives only the records with this text in ${std.text.join(searched, " or ")}. Capitals make no difference.\"},$limit"
+}
+
+/// How many records to give an assistant that asked for `asked`.
+pub fn list_limit(asked: Option<i64>) -> i64 fails { youngblood.Refusal } {
+    let limit = asked ?? DEFAULT_LIMIT
+    if limit < 1 || limit > MAX_LIMIT { fail youngblood.invalid("limit must be from 1 to $MAX_LIMIT, and it was $limit.") }
+    limit
+}
+
 /// Answers a tool call with `value` as JSON text.
 pub fn answer<T: std.Json>(value: T) -> mcp.Tool.Result { mcp.Tool.Result.text(std.json.encode<T>(value)) }
 

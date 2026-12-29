@@ -100,6 +100,55 @@ test "tools act only as the token's user" {
     }
 }
 
+test "a list can be searched and limited, and gives what it gave before without arguments" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = token_for("ada")?
+            let grace = token_for("grace")?
+            for title in ["Order brass", "ORDER steel", "100% wool", "Engine"] { let _ = call(ada, "create_note", "{\"title\":\"$title\"}")? }
+            let _ = call(grace, "create_note", r#"{"title":"Order tea"}"#)?
+
+            let listed = text(send(ada, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)?)
+            assert listed.contains("Gives only the records with this text in title.")
+            assert listed.contains("The most records to give, from 1 to 500. Without it, 100.")
+
+            let all = r#"{"notes":[{"id":1,"title":"Order brass"},{"id":2,"title":"ORDER steel"},{"id":3,"title":"100% wool"},{"id":4,"title":"Engine"}]}"#
+            assert call(ada, "list_notes", "{}")? == all
+            assert call(ada, "list_notes", r#"{"search":null,"limit":null}"#)? == all
+            assert call(ada, "list_notes", r#"{"search":" "}"#)? == all
+            let none_sent = text(send(ada, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_notes"}}"#)?)
+            assert none_sent.contains("Engine") && !none_sent.contains("isError\":true")
+
+            assert call(ada, "list_notes", r#"{"search":"order"}"#)? == r#"{"notes":[{"id":1,"title":"Order brass"},{"id":2,"title":"ORDER steel"}]}"#
+            assert call(ada, "list_notes", r#"{"search":"order","limit":1}"#)? == r#"{"notes":[{"id":1,"title":"Order brass"}]}"#
+            assert call(ada, "list_notes", r#"{"search":"%"}"#)? == r#"{"notes":[{"id":3,"title":"100% wool"}]}"#
+            assert call(ada, "list_notes", r#"{"search":"tea"}"#)? == r#"{"notes":[]}"#
+
+            for limit in ["0", "-1", "501"] {
+                assert call(ada, "list_notes", "{\"limit\":$limit}")? == "limit must be from 1 to 500, and it was $limit."
+            }
+            for limit in ["1.5", "\"ten\""] {
+                let refused = text(send(ada, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_notes\",\"arguments\":{\"limit\":$limit}}}")?)
+                assert refused.contains("\"isError\":true") && refused.contains("limit")
+            }
+
+            for i in 0..100 { let _ = sql"INSERT INTO notes(owner_id, title) VALUES(1, 'More')".exec()? }
+            assert call(ada, "list_notes", "{}")?.split("\"id\"").len() == 101
+            assert call(ada, "list_notes", r#"{"limit":500}"#)?.split("\"id\"").len() == 105
+        }
+    }
+}
+
 test "wrong arguments come back as tool errors that say what to change" {
     provide {
         std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,

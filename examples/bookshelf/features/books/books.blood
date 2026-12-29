@@ -23,6 +23,12 @@ pub fn list_books() -> Vec<Book> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, updated_at, title, author FROM books ORDER BY title".query_as<Book>()?
 }
 
+/// The first `limit` of those with `search` in one of their text fields, in capitals or not.
+pub fn find_books(search: str, limit: i64) -> Vec<Book> needs { sql.Db } fails { sql.Error } {
+    let matches = youngblood.db.any_contains(["title", "author"], search)
+    sql"SELECT id, updated_at, title, author FROM books WHERE $matches ORDER BY title, id LIMIT $limit".query_as<Book>()?
+}
+
 pub fn get_book(id: i64) -> Book
     needs { sql.Db }
     fails { youngblood.Refusal, sql.Error }
