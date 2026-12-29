@@ -35,6 +35,60 @@ test "only the right password signs in" {
     }
 }
 
+test "a person sees their own sessions that haven't expired, and which one is current" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let old = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        let .Some(ada) = Auth.current_user(old.value)? else { fail std.NotFound {} }
+        let _ = Auth.sign_up("grace@example.com", "Grace", PASSWORD)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(SESSION_SECONDS - 10))
+        let .Some(token) = Auth.sign_in("ada@example.com", PASSWORD, "")? else { fail std.NotFound {} }
+
+        let both = Auth.list_sessions(ada.id, token.value)?
+        assert [s.is_current for s in both] == [true, false]
+        assert both[0].started_at > both[1].started_at
+        for s in both {
+            assert s.ends_at == s.started_at + SESSION_SECONDS
+            assert s.handle != token.value && s.handle != token_hash(token.value)
+            assert s.handle != old.value && s.handle != token_hash(old.value)
+        }
+
+        std.sys.Clock.TestControl.advance(std.time.seconds(20))
+        let left = Auth.list_sessions(ada.id, token.value)?
+        assert left.len() == 1 && left[0].is_current
+    }
+}
+
+test "a person ends one session, or all others, and never someone else's" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), Auth.Sessions(HashCost.for_tests()),
+    } {
+        let here = Auth.sign_up("ada@example.com", "Ada", PASSWORD)?
+        let .Some(ada) = Auth.current_user(here.value)? else { fail std.NotFound {} }
+        let .Some(phone) = Auth.sign_in("ada@example.com", PASSWORD, "")? else { fail std.NotFound {} }
+        let .Some(laptop) = Auth.sign_in("ada@example.com", PASSWORD, "")? else { fail std.NotFound {} }
+        let other = Auth.sign_up("grace@example.com", "Grace", PASSWORD)?
+        let .Some(grace) = Auth.current_user(other.value)? else { fail std.NotFound {} }
+
+        let handle = session_handle(token_hash(phone.value))
+        for wrong in ["", "made-up", phone.value.clone(), token_hash(phone.value)] { Auth.end_session(ada.id, wrong)? }
+        Auth.end_session(grace.id, handle)?
+        assert Auth.current_user(phone.value)?.is_some()
+
+        Auth.end_session(ada.id, handle)?
+        assert Auth.current_user(phone.value)?.is_none()
+        assert Auth.current_user(laptop.value)?.is_some()
+
+        Auth.end_other_sessions(ada.id, here.value)?
+        assert Auth.current_user(laptop.value)?.is_none()
+        assert Auth.current_user(here.value)?.is_some()
+        assert Auth.current_user(other.value)?.is_some()
+    }
+}
+
 test "a session stops working after 30 days" {
     provide {
         std.sys.Clock.Test, std.sys.Random.Live,

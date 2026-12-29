@@ -34,6 +34,13 @@ priv fn join(name: str) -> str needs { http.Call } fails { http.ClientError, htt
     cookie_of(post("/sign-up", "none=0", "name=$name&email=$name%40example.com&password=correct+horse+battery")?)?
 }
 
+/// The address that the form with this button on the page of sessions goes to.
+priv fn end_path(page: str, button: str) -> str fails { std.NotFound } {
+    let before = std.text.split_once(page, button)?.before
+    let parts = before.split("action=\"")
+    "${std.text.split_once(parts[parts.len() - 1], "\"")?.before}"
+}
+
 /// Creates an admin and returns its `Cookie` header.
 priv fn admin_cookie(email: str) -> str
     needs { http.Call, youngblood.admin.AdminSite, sql.Db, std.sys.Random }
@@ -152,6 +159,53 @@ test "the session cookie is hidden from scripts, and limited to HTTPS when asked
         } {
             let cookie = post("/sign-up", "none=0", JOIN)?.header("set-cookie") ?? ""
             for part in ["HttpOnly", "SameSite=Lax", "Secure"] { assert cookie.contains(part) }
+        }
+    }
+}
+
+test "people see and end their sessions on a page" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        sql.sqlite.MemoryWith(migrations: youngblood.test_migrations()), youngblood.NotesApp,
+    } {
+        let plan = youngblood.Plan.load()?
+        let site = youngblood.web.Site { origins: [youngblood.TEST_SITE.clone()], secure_cookies: false }
+        let cost = youngblood.accounts.HashCost.for_tests()
+        provide {
+            youngblood.files.Storage.Disk("files"), std.sys.MemFs,
+            youngblood.accounts.Auth.Sessions(cost), youngblood.AppAdmin(youngblood.admin_tables(plan), cost),
+            youngblood.web.Server(site.clone(), plan.clone()), youngblood.web.Gate(site.clone(), plan.clone()), http.Call.Loopback,
+        } {
+            let ada = join("ada")?
+            let phone = cookie_of(post("/sign-in", "none=0", RIGHT)?)?
+            let grace = join("grace")?
+            assert get("/sessions", "none=0")?.header("location") == .Some("/sign-in")
+
+            let shown = text(get("/sessions", ada)?)
+            assert shown.split("Current session").len() == 2
+            assert shown.contains("End all other sessions")
+            assert !text(get("/sessions", grace)?).contains("End all other sessions")
+
+            // The current session's button says Sign out, and the other one's says End.
+            let phone_end = end_path(shown, ">End</button>")?
+            assert post_from("http://evil.example", phone_end, ada, "")?.status == 403
+            assert post(phone_end, grace, "")?.header("location") == .Some("/sessions")
+            assert get("/notes", phone)?.status == 200
+            assert post(phone_end, ada, "")?.header("location") == .Some("/sessions")
+            assert get("/notes", phone)?.header("location") == .Some("/sign-in")
+            assert get("/notes", ada)?.status == 200
+
+            let laptop = cookie_of(post("/sign-in", "none=0", RIGHT)?)?
+            assert post_from("http://evil.example", "/sessions/end-others", ada, "")?.status == 403
+            assert get("/notes", laptop)?.status == 200
+            assert post("/sessions/end-others", ada, "")?.header("location") == .Some("/sessions")
+            assert get("/notes", laptop)?.header("location") == .Some("/sign-in")
+            assert get("/notes", grace)?.status == 200
+
+            let left = post(end_path(text(get("/sessions", ada)?), ">Sign out</button></form></li>")?, ada, "")?
+            assert left.header("location") == .Some("/sign-in")
+            assert (left.header("set-cookie") ?? "").contains("Max-Age=0")
+            assert get("/notes", ada)?.status == 303
         }
     }
 }

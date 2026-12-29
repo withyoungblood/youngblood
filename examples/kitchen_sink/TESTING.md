@@ -34,9 +34,11 @@ Sign in as Ada at http://localhost:12080.
    the second window's form first, and see that it stays.
 8. In **Overview**, press **Email me this**. `start` prints the folder where the app writes its mail, because it sends
    nothing. Then create an account of your own, sign out, choose **Forgot your password?**, and open the link in that mail.
-9. Sign out. **Articles** is still there, because visitors can read it, and nothing on it can be changed. If you added
-   a picture to an article first, it opens too, and one in **Photos** doesn't. Then sign in as Grace. None of Ada's other
-   records are there, and Ada's article has no Edit button.
+9. Sign in as Ada in a private window too. Choose **Sessions** next to the name in the first window, end the other session, and
+   see that the private window asks you to sign in when you open its next page.
+10. Sign out. **Articles** is still there, because visitors can read it, and nothing on it can be changed. If you added
+    a picture to an article first, it opens too, and one in **Photos** doesn't. Then sign in as Grace. None of Ada's other
+    records are there, and Ada's article has no Edit button.
 
 ## Phone browser
 
