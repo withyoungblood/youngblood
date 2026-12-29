@@ -4,6 +4,8 @@
 
 # Youngblood
 
+[![BloodPkg](https://bloodpkg.org/badge/withyoungblood/youngblood.svg)](https://bloodpkg.org/pkg/withyoungblood/youngblood/)
+
 Youngblood is a full-stack framework for [Blood](https://blood-lang.org). Blood is a compiled programming language.
 
 A command-line tool creates the app and writes the code. A library does the work that every app needs.
