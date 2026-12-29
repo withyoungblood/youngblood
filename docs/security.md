@@ -58,7 +58,7 @@ it still works.
 | What | How it is protected |
 |---|---|
 | Passwords | 12 characters or more. Stored as an Argon2id hash with a salt of its own (19 MiB, 2 passes) |
-| Sessions | A random token of 32 bytes. The database has only its SHA-256 hash. A session ends after 30 days, or when the person signs out |
+| Sessions | A random token of 32 bytes. The database has only its SHA-256 hash. A session ends after 30 days, or when the person signs out or ends it at `/sessions` |
 | Admin sessions | The same, with accounts of their own. They end after 12 hours |
 | Access tokens | For assistants and scripts. Shown once, and stored as a hash. They work until someone revokes them at `/connect` |
 | Password reset | The link works once, for one hour. A person gets at most one link every five minutes |
@@ -66,8 +66,9 @@ it still works.
 The session cookie has `HttpOnly` and `SameSite=Lax`, so scripts in a page cannot read it. With an address in `BOOKSHELF_URL`, it
 also has `Secure`, and browsers send it only over HTTPS.
 
-A password reset ends all sessions of the person. If an admin changes the password or disables the account, that ends them too. A
-disabled account's access tokens stop working. After a change of password, access tokens keep working until someone deletes them.
+A person can [see and end their sessions](accounts.md#see-and-end-your-sessions). A password reset ends all sessions of the
+person. If an admin changes the password or disables the account, that ends them too. A disabled account's access tokens stop
+working. After a change of password, access tokens keep working until someone deletes them.
 
 Sign-in and `/forgot-password` do not tell a stranger whether an account exists. Sign-up does, because it has to say that an email
 address is taken.
@@ -150,7 +151,7 @@ If you need encryption, use an encrypted disk.
 - Sign-up does not check that the email address belongs to the person.
 - The app does not check if a password is on a list of leaked passwords.
 - Access tokens do not expire, and each one can do what its owner can do through the API.
-- People cannot see or end their other sessions. A password reset ends all of them.
+- The [page of sessions](accounts.md#see-and-end-your-sessions) does not show which browser or app a session belongs to.
 - People have no page to delete their account. An admin can do that.
 - The admin's log says which fields changed, and not their values. The app does not record who signed in.
 - Nothing makes backups until you run [`youngblood backup setup`](backups.md), which is only for SQLite.

@@ -23,6 +23,9 @@ priv const API_DOCS: u32 = 20
 priv const API_DOCUMENT: u32 = 21
 priv const API_DOCS_SCRIPT: u32 = 22
 priv const CONNECT_SCRIPT: u32 = 23
+priv const SESSIONS: u32 = 24
+priv const SESSION_END: u32 = 25
+priv const SESSION_END_OTHERS: u32 = 26
 // The admin has 500 to 512.
 /// The pages that resources add take the ids from here on, in the order of `Plan.pages`.
 priv const PAGE_FIRST: u32 = 1_000
@@ -66,6 +69,9 @@ pub layer Server(move site: Site, move plan: youngblood.Plan): http.App
             b.add_with_plan(.Post, "/reset-password", RESET_POST, small_form)?
             b.add(.Post, "/connect/tokens", TOKEN_CREATE)?
             b.add(.Post, "/connect/tokens/{id}/revoke", TOKEN_REVOKE)?
+            b.add(.Get, "/sessions", SESSIONS)?
+            b.add(.Post, "/sessions/{handle}/end", SESSION_END)?
+            b.add(.Post, "/sessions/end-others", SESSION_END_OTHERS)?
             b.add(.Get, "$FILES_PATH/{id}", FILE)?
         }
         b.add(.Get, "/connect", CONNECT)?
@@ -169,7 +175,7 @@ priv fn respond(req: http.Request, site: Site, plan: youngblood.Plan, mut policy
         CONNECT_SCRIPT => return http.Response.text(200, youngblood.mcp.PAGE_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8"),
         SIGN_OUT_POST => {
             youngblood.accounts.Auth.sign_out(token)?
-            return redirect("/sign-in").with_header("Set-Cookie", cookie(id, "", 0, site.secure_cookies))
+            return signed_out(id, site)
         }
         // These come before the check for a signed-in user, so that signing in as someone else switches accounts.
         SIGN_IN_POST => return sign_in(req, token, site, plan)?,
@@ -244,6 +250,16 @@ priv fn respond(req: http.Request, site: Site, plan: youngblood.Plan, mut policy
         TOKEN_REVOKE => {
             youngblood.accounts.revoke_access_token(viewer.id, path_id(req)?)?
             redirect("/connect")
+        }
+        SESSIONS => http.Response.html(200, youngblood.accounts.sessions_page(plan, viewer, youngblood.accounts.Auth.list_sessions(viewer.id, token)?)),
+        SESSION_END => {
+            youngblood.accounts.Auth.end_session(viewer.id, req.param(0) ?? "")?
+            // It may have been the current one, and then this is a sign-out.
+            if youngblood.accounts.Auth.current_user(token)?.is_none() { signed_out(id, site) } else { redirect("/sessions") }
+        }
+        SESSION_END_OTHERS => {
+            youngblood.accounts.Auth.end_other_sessions(viewer.id, token)?
+            redirect("/sessions")
         }
         _ => redirect("/"),
     }
@@ -373,6 +389,10 @@ priv fn enter(token: youngblood.accounts.SessionToken, old_token: str, site: Sit
 {
     youngblood.accounts.Auth.sign_out(old_token)?
     redirect("/").with_header("Set-Cookie", cookie(plan.info.id, token.value, youngblood.accounts.SESSION_SECONDS.to_u64(), site.secure_cookies))
+}
+
+priv fn signed_out(app_id: str, site: Site) -> http.Response {
+    redirect("/sign-in").with_header("Set-Cookie", cookie(app_id, "", 0, site.secure_cookies))
 }
 
 /// Browsers share cookies between ports on one computer, so the name includes the app's. Otherwise two apps

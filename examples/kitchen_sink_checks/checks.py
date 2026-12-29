@@ -670,6 +670,31 @@ def password_reset(app):
     equal(browser.status, 422)  # the link works once
 
 
+def sessions(app):
+    here = Browser(app.url)
+    here.open("/sign-up")
+    here.submit("/sign-up", name="Everywhere", email="everywhere@example.com", password=seed.PASSWORD)
+    phone, laptop = (browser_of(app, "everywhere@example.com") for _ in range(2))
+    ends = lambda: [action for action in here.page.forms if action.endswith("/end")]
+    here.open(here.page.links["Sessions"])
+    equal(len(ends()), 3)
+    assert "Current session" in here.page.text
+
+    phone.open("/sessions")
+    own = re.search(r'Current session.*?action="([^"]+)"', phone.html, re.S).group(1)
+    here.submit(own)
+    equal((here.path, len(ends())), ("/sessions", 2))
+    phone.open("/items")
+    equal(phone.path, "/sign-in")
+
+    here.submit("/sessions/end-others")
+    equal((here.path, len(ends())), ("/sessions", 1))
+    laptop.open("/items")
+    equal(laptop.path, "/sign-in")
+    here.submit(ends()[0])
+    equal(here.path, "/sign-in")
+
+
 def restart(app):
     before = ada(app).call("GET", "/items")
     equal(app.stop(), 0)
@@ -700,6 +725,7 @@ CHECKS = [
     ("Background jobs, and a failed one in the admin", background_jobs),
     ("Email, written to files", email),
     ("Choosing a new password through an emailed link", password_reset),
+    ("Seeing and ending sessions", sessions),
     ("Stopping and starting keeps the data", restart),
 ]
 
