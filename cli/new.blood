@@ -1,7 +1,7 @@
 /// `youngblood new`, which creates an app.
 namespace youngblood_cli
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.2"
 /// Keep in step with `toolchain` in workspace.blood.
 pub const BLOOD_VERSION: str = "0.0.23"
 /// Where `new` and `update` get the library from. A tool built from a clone follows main, and bin/prepare-release makes
