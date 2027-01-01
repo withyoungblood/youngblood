@@ -4,9 +4,11 @@ namespace youngblood_cli
 pub const VERSION: str = "0.2.2"
 /// Keep in step with `toolchain` in workspace.blood.
 pub const BLOOD_VERSION: str = "0.0.23"
-/// Where `new` and `update` get the library from. A tool built from a clone follows main, and bin/prepare-release makes
-/// this the release's tag in the one that people download.
+/// Where `new` and the app part of `update` get the library from. A tool built from a clone follows main, and
+/// bin/prepare-release makes this the release's tag in the one that people download.
 pub const LIBRARY: str = "https://github.com/withyoungblood/youngblood.git#main"
+/// Where `youngblood update` downloads a newer command. Apps still use LIBRARY.
+pub const UPDATE_REPO: str = "withyoungblood/youngblood"
 
 /// For the next steps, when the app has a page that runs WebAssembly.
 priv const ABOUT_GAME: str = "The game is then at http://localhost:12080/game. Its code is in game/.\nAfter each build, commit public/game.wasm, so that a deployed app has it."
@@ -89,7 +91,10 @@ pub fn new_app(name: str, library: str, database: Database, wasm: bool = false) 
 }
 
 priv fn show_versions() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
-    say("youngblood $VERSION")
+    let home = install_folder(std.sys.Process.self_path() ?? "") ?? ""
+    let installed = if home.is_empty() { "" } else { (std.sys.Fs.read_text("$home/$RECORD") ?? "").trim() }
+    say(version_line(installed))
+    if !installed.is_empty() { say("channel    ${channel_of(installed)}") }
     let package = std.sys.Fs.read_text("package.blood") ?? ""
     if package.contains("name: \"youngblood\"") {
         let pin = match (quoted_after(package, "tag:"), quoted_after(package, "branch:")) {

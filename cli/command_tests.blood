@@ -11,7 +11,8 @@ test "commands and their short forms" {
     assert parse([])? == .Help { path: "", is_asked: true }
     assert parse(["new", "shop"])? == .New { name: "shop", library: "", database: .Sqlite, wasm: false, dry_run: false }
     assert parse(["new", "maze", "--wasm", "-d", "mysql", "--dry-run"])? == .New { name: "maze", library: "", database: .Mysql, wasm: true, dry_run: true }
-    assert parse(["update", "--dry-run"])? == .Update { library: "", dry_run: true }
+    assert parse(["update", "--dry-run"])? == .Update { library: "", dry_run: true, canary: false }
+    assert parse(["update", "--canary"])? == .Update { library: "", dry_run: false, canary: true }
     assert parse(["serve"])? == .Serve && parse(["s"])? == .Serve
     assert parse(["doctor"])? == .Doctor
     assert parse(["whiteboard"])? == .Whiteboard

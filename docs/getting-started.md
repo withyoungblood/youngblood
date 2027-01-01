@@ -36,7 +36,7 @@ Check that it works:
 youngblood version
 ```
 
-You should see the Youngblood version, then Blood. To build the command from source instead:
+You should see the Youngblood version, then `channel    release`, then Blood. To build the command from source:
 
 ```bash
 git clone https://github.com/withyoungblood/youngblood.git

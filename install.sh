@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the youngblood command in ~/.youngblood/bin. After that, `youngblood update` runs the newest version of this script.
+# Installs the youngblood command in ~/.youngblood/bin. After that, `youngblood update` runs this script from the latest release.
 #
 # It downloads the command from a GitHub release:
 #

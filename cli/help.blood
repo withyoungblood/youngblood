@@ -96,8 +96,8 @@ pub fn topics() -> Vec<Topic> {
         },
         Topic {
             path: "update", also: "", takes: "", about: "update Youngblood and the app",
-            more: "In an app folder, this updates the command, the library and the migrations.\nIn other folders, it updates only the command. Your pages do not change.",
-            flags: ["--dry-run", "--library"], examples: ["youngblood update --dry-run"],
+            more: "In an app folder, this updates the command, the library and the migrations.\nIn other folders, it updates only the command. Your pages do not change.\nThe command moves to the latest GitHub release. --canary follows main.",
+            flags: ["--dry-run", "--library", "--canary"], examples: ["youngblood update --dry-run", "youngblood update --canary"],
         },
         Topic {
             path: "create-admin", also: "", takes: "EMAIL", about: "create an admin or reset the password",
@@ -110,7 +110,8 @@ pub fn topics() -> Vec<Topic> {
         },
         Topic {
             path: "version", also: "", takes: "", about: "show the versions",
-            more: "", flags: [], examples: ["youngblood version"],
+            more: "It shows the command, its channel and Blood.\nIn an app folder, it also shows the library.",
+            flags: [], examples: ["youngblood version"],
         },
     ]
 }
@@ -122,6 +123,7 @@ pub fn flags() -> Vec<Flag> {
         Flag { name: "--dry-run", value: "", about: "show the changes, but do not make them" },
         Flag { name: "--plural", value: "WORD", about: "the plural of NAME, if it is irregular" },
         Flag { name: "--library", value: "SPEC", about: "use a different library: GIT-URL#BRANCH or GIT-URL#TAG" },
+        Flag { name: "--canary", value: "", about: "follow the branch main of Youngblood" },
         Flag { name: "--sandbox", value: "", about: "undo all changes when the console stops" },
         Flag { name: "--at", value: "TIME", about: "go back to this time, in UTC (default: the newest copy)" },
         Flag { name: "--yes", value: "", about: "do not ask before the first deploy" },
