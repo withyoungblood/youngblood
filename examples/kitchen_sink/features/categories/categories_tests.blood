@@ -10,6 +10,7 @@ test "only the person who added a category can change it" {
         assert category.name == "Ada Lovelace"
         assert list_categories(grace)?.is_empty() != ANYONE_CAN_READ
         assert find_categories(grace, "ADA LOVELACE", 10)?.is_empty() != ANYONE_CAN_READ
+        assert page_categories(grace, "ADA LOVELACE", 1)?.categories.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_category(grace, category.id)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -18,5 +19,33 @@ test "only the person who added a category can change it" {
         assert refused
         assert list_categories(ada)?.len() == 1
         assert find_categories(ada, "ADA LOVELACE", 10)?.len() == 1
+        assert page_categories(ada, "ADA LOVELACE", 1)?.categories.len() == 1
+        assert page_categories(ada, "ADA LOVELACE", 0)?.page == 1
+        assert page_categories(ada, "ADA LOVELACE", 99)?.page == 1
+    }
+}
+
+test "categories can be searched and paged" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()) } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        for n in 0..(PAGE_SIZE + 1) {
+            let _ = create_category(ada, CategoryInput { name: "Record $n" })?
+        }
+        let first = page_categories(ada, "", 1)?
+        assert first.categories.len() == PAGE_SIZE.to_u64()
+        assert first.total == PAGE_SIZE + 1
+        assert first.page == 1
+        let second = page_categories(ada, "", 2)?
+        assert second.categories.len() == 1 && second.page == 2
+        assert page_categories(ada, "", 0)?.page == 1
+        assert page_categories(ada, "", 99)?.page == 2
+        assert page_categories(grace, "", 1)?.categories.is_empty() != ANYONE_CAN_READ
+        let found = page_categories(ada, "RECORD 0", 1)?
+        assert found.total == 1 && found.categories.len() == 1
+        let none = page_categories(ada, "zzzzzz", 1)?
+        assert none.categories.is_empty() && none.total == 0 && none.page == 1
     }
 }

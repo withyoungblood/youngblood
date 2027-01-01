@@ -17,7 +17,7 @@ When you run `youngblood generate scaffold book title:text author:text:optional`
 
 | Address | What it does |
 |---|---|
-| `GET /books` | Shows all books, and a form to add one |
+| `GET /books` | Shows books, 50 on each page, with a search field, and a form to add one |
 | `POST /books` | Adds a book |
 | `GET /books/7` | Shows one book |
 | `GET /books/7/edit` | Shows the form to change the book, and a button to delete it |
@@ -32,6 +32,17 @@ Two files in `features/books/` make them. Both are yours to edit:
 | `resource.blood` | What books add: the menu entry, pages, [API](api.md), [tools](mcp.md) and [admin](admin.md) table |
 
 The pages read and change books through the functions in `books.blood`. [Resources](resources.md) explains that file.
+
+### Search and pages
+
+The list shows 50 books on each page. If there are more, the page has the links Previous and Next.
+
+A search field looks in the text fields. Capitals make no difference. The address keeps the search and the page, as in
+`/books?q=eliot&page=2`. A reload, and [live updates](#live-updates), keep them.
+
+If nothing matches, the page says so. A page number that is missing or out of range shows the first page or the last page.
+
+The [JSON API](api.md) and the [native apps](native-apps.md) still list every record.
 
 ### From a request to a page
 
@@ -243,7 +254,8 @@ The pages also work if the browser runs no JavaScript. They then stay as they we
 ## Colors and styles
 
 The stylesheet of Youngblood has a light and a dark version, and is at `/style.css`. These classes are useful in a page of your own:
-`lead`, `muted`, `rows` for a list, `stack` for a form, `notice`, `button` for a link that looks like a button, and `quiet`.
+`lead`, `muted`, `rows` for a list, `stack` for a form, `search` for a search field, `pages` for Previous and Next, `notice`,
+`button` for a link that looks like a button, and `quiet`.
 
 To change the colors, add `stylesheet` to `AppInfo` in `app.blood`. This example keeps all other styles, and makes the buttons
 green:

@@ -18,7 +18,10 @@ pub fn show(action: str, req: http.Request) -> youngblood.web.Answer
     fails { youngblood.Refusal, sql.Error }
 {
     match action {
-        "list" => list_page(200, list_loans()?, LoanInput { borrower: "" }, "", choices()?),
+        "list" => {
+            let search = youngblood.web.search_query(req)
+            list_page(200, page_loans(search, youngblood.web.page_query(req))?, LoanInput { borrower: "" }, "", search, choices()?)
+        }
         "create" => {
             let input = read_form(req)?
             try {
@@ -26,7 +29,7 @@ pub fn show(action: str, req: http.Request) -> youngblood.web.Answer
                 .Redirect { path: "/loans" }
             } catch {
                 // Shown beside the form, which keeps what was typed.
-                youngblood.Refusal { message, .. } => list_page(422, list_loans()?, input, message, choices()?),
+                youngblood.Refusal { message, .. } => list_page(422, page_loans("", 1)?, input, message, "", choices()?),
                 _ => ?,
             }
         }
@@ -76,13 +79,38 @@ priv fn choices() -> Choices needs { sql.Db } fails { sql.Error } {
     Choices { book: book_choices }
 }
 
-priv fn list_page(status: u16, loans: Vec<Loan>, input: LoanInput, message: str, choices: Choices) -> youngblood.web.Answer {
+priv fn list_url(search: str, page: i64) -> html.Url {
+    html.Url.parse("/loans?q=${youngblood.web.query_value(search)}&page=$page") ?? html.Url.invalid()
+}
+
+priv fn list_page(status: u16, listing: LoanPage, input: LoanInput, message: str, search: str, choices: Choices) -> youngblood.web.Answer {
     let rows = html.Html.concat([html"""
         <li><a href="/loans/${l.id}">${l.borrower}</a><span class="muted">${if l.is_returned { "Returned" } else { "" }}</span><span class="muted">${youngblood.web.label_of(choices.book, "${l.book_id}")}</span></li>
-        """ for l in loans])
+        """ for l in listing.loans])
+    let empty = if listing.loans.is_empty() && !search.is_empty() {
+        html"""
+            <p class="muted">No matches.</p>
+            """
+    } else { html"" }
+    let previous = if listing.page > 1 {
+        html"""
+            <a href="${list_url(search, listing.page - 1)}">Previous</a>
+            """
+    } else { html"" }
+    let next = if listing.page * PAGE_SIZE < listing.total {
+        html"""
+            <a href="${list_url(search, listing.page + 1)}">Next</a>
+            """
+    } else { html"" }
+    let pages = if listing.total > PAGE_SIZE {
+        html"""
+            <p class="pages">$previous$next</p>
+            """
+    } else { html"" }
     .Page { status, title: "Loans", content: html"""
         <h1>Loans</h1>
-        <ul class="rows" data-live>$rows</ul>
+        <form class="search" method="get" action="/loans"><input type="search" name="q" value="$search" aria-label="Search loans"><button class="quiet">Search</button></form>
+        <div data-live>$empty<ul class="rows">$rows</ul>$pages</div>
         <h2>Add a loan</h2>
         ${form("/loans", .None, input, message, choices)}
         """ }

@@ -172,5 +172,10 @@ test "an assistant can search the fields that hold text, and limit every list" {
         let files = scaffold("shop", Names.of("item", "")?, parse_fields(words, known)?, has_owner, 2, false, false, .Sqlite).files
         assert files.any({ f => f.path.ends_with("/items.blood") && f.text.contains(model) })
         assert files.any({ f => f.path.ends_with("/tools.blood") && f.text.contains(tools) })
+        assert files.any({ f => f.path.ends_with("/items.blood") && f.text.contains("page_items") && f.text.contains("PAGE_SIZE") })
+        let pages = [f.text.clone() for f in files if f.path.ends_with("/pages.blood")][0].clone()
+        assert pages.contains("search_query") && pages.contains("page_query")
+        assert pages.contains("name=\"q\"") == words.any({ w => w.contains(":text") || w.contains(":longtext") })
+        assert pages.contains("Previous") && pages.contains("Next")
     }
 }

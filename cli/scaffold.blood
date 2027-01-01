@@ -44,6 +44,35 @@ priv fn tests_template(has_owner: bool, has_links: bool) -> str {
     }
 }
 
+/// Input for the paging test: a numbered value in the first text field, so a search can find one record.
+priv fn test_page_input(names: Names, fields: Vec<Field>) -> str {
+    let first_text = match [f.clone() for f in fields if f.is_text()].get_cloned(0) {
+        .Some(f) => f.column.clone(),
+        .None => "",
+    }
+    let texts: Vec<str> = []
+    for f in fields {
+        if !f.is_text() { continue }
+        if f.column == first_text {
+            texts.push("${f.column}: \"Record $$n\"")
+        } else if !f.is_optional {
+            texts.push("${f.column}: \"${example_of(f)}\"")
+        }
+    }
+    list_of("${names.kind}Input {", texts, ["${f.column}: .Some(1)" for f in fields if f.is_number() && !f.is_optional], "}", 12)
+}
+
+priv fn page_search_asserts(many: str, has_owner: bool, has_text: bool) -> str {
+    if !has_text { return "" }
+    let who = if has_owner { "ada, " } else { "" }
+    "        let found = page_$many(${who}\"RECORD 0\", 1)?\n        assert found.total == 1 && found.$many.len() == 1\n        let none = page_$many(${who}\"zzzzzz\", 1)?\n        assert none.$many.is_empty() && none.total == 0 && none.page == 1\n"
+}
+
+priv fn search_form(names: Names, has_text: bool) -> str {
+    if !has_text { return "" }
+    "        <form class=\"search\" method=\"get\" action=\"/${names.many}\"><input type=\"search\" name=\"q\" value=\"$$search\" aria-label=\"Search ${words_of(names.many)}\"><button class=\"quiet\">Search</button></form>\n"
+}
+
 priv fn references(fields: Vec<Field>) -> Vec<Field> { [f.clone() for f in fields if f.kind is .Reference { .. }] }
 
 priv fn template_values(app: str, names: Names, fields: Vec<Field>, has_owner: bool, database: Database) -> Vec<(str, str)> {
@@ -90,6 +119,7 @@ priv fn template_values(app: str, names: Names, fields: Vec<Field>, has_owner: b
         ("model_fields", list_of("pub struct ${names.kind} {", ["pub id: i64", "pub updated_at: i64"], ["pub ${f.column}: ${model_type(f)}" for f in fields], "}", 0)),
         ("input_fields", list_of("pub struct $input {", [], [input_field(f) for f in fields], "}", 0)),
         ("order", match title { .Some(f) => f.column.clone(), .None => "id DESC" }),
+        ("page_order", match title { .Some(f) => "${f.column}, id", .None => "id DESC" }),
         ("insert_columns", if has_owner { "owner_id, $columns" } else { columns.clone() }),
         ("insert_values", "${if has_owner { "$${viewer.id}, " } else { "" }}${std.text.join(["$${$one.${f.column}}" for f in fields], ", ")}"),
         ("update_values", std.text.join(["${f.column} = $${$one.${f.column}}" for f in fields], ", ")),
@@ -126,6 +156,10 @@ priv fn template_values(app: str, names: Names, fields: Vec<Field>, has_owner: b
         ("change_properties", std.text.join([change_property(f) for f in fields], ",")),
         ("tool_required", std.text.join(["\"${f.column}\"" for f in fields if !f.is_optional && f.kind != .Flag], ", ")),
         ("test_input", test_input),
+        ("test_page_input", test_page_input(names, fields)),
+        ("search_arg", if searched.is_empty() { "\"\"" } else { "\"${match required_text.get_cloned(0) { .Some(f) => std.text.upper(example_of(f)), .None => "" }}\"" }),
+        ("page_search_asserts", page_search_asserts(names.many, has_owner, !searched.is_empty())),
+        ("search_form", search_form(names, !searched.is_empty())),
         ("test_search", if searched.is_empty() { "" } else { "\"${match required_text.get_cloned(0) { .Some(f) => std.text.upper(example_of(f)), .None => "" }}\", " }),
         ("test_trim", match required_text.get_cloned(0) { .Some(f) => "        assert $one.${f.column} == \"${example_of(f)}\"\n", .None => "" }),
         ("test_values", std.text.join([test_value(f) for f in fields], ", ")),
