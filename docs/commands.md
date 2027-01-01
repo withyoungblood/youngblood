@@ -369,14 +369,15 @@ packages.
 |---|---|
 | `--dry-run` | Shows what is new and what would change in the app |
 | `--library SPEC` | Moves the app to a different version of the library, as `GIT-URL#BRANCH` or `GIT-URL#TAG` |
+| `--canary` | Moves the command to `main`, and your apps to the library on that branch |
 
 ```bash
 youngblood update --dry-run
 ```
 
 ```
-Youngblood is up to date (22ceae5).
-Youngblood v0.1.0 -> 22ceae5
+Youngblood is up to date (0.2.0).
+Youngblood v0.1.0 -> 0.2.0
 
 Dry run: nothing changed. Without --dry-run, the command does this:
   change  package.blood
@@ -446,9 +447,10 @@ of these, run `youngblood serve` first.
 youngblood version
 ```
 
-Shows the version of the command and of Blood. In the folder of an app, it also shows the library that the app uses. `youngblood
---version` does the same. The number comes from the [latest release](https://github.com/withyoungblood/youngblood/releases/latest)
-when you installed from GitHub, or from this repository when you built from a clone.
+Shows the version of the command, its channel and Blood. The channel is `release` for a GitHub download, and `source` for a
+build from a clone. In the folder of an app, it also shows the library that the app uses. `youngblood --version` does the
+same. The number comes from the [latest release](https://github.com/withyoungblood/youngblood/releases/latest) when you
+installed from GitHub, or from this repository when you built from a clone.
 
 ## Commands of Blood
 

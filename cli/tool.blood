@@ -22,15 +22,16 @@ priv enum Tool {
     Replaced { home: str },
 }
 
-priv fn update(library: str, dry_run: bool) -> u8
+priv fn update(library: str, dry_run: bool, canary: bool) -> u8
     needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Problem }
 {
     // A wrong address has to stop this before it replaces the tool.
     if !library.is_empty() { let _ = Library.parse(library)? }
-    let tool = if std.sys.Env.var(TOOL_IS_NEW).is_some() { Tool.Checked } else { update_tool(dry_run)? }
+    let tool = if std.sys.Env.var(TOOL_IS_NEW).is_some() { Tool.Checked } else { update_tool(dry_run, canary)? }
     if tool is .Replaced { home } {
         let args: Vec<str> = ["$TOOL_IS_NEW=1", "$home/bin/youngblood", "update"]
+        if canary { args.push("--canary") }
         if !library.is_empty() { args.push("--library"); args.push(library.clone()) }
         say("")
         return run_program("env", args, "")?
@@ -57,8 +58,30 @@ pub fn install_folder(path: str) -> Option<str> {
 }
 
 /// Whether `newest`, a release or a commit, should replace the tool. A release never goes back to an older one.
-pub fn is_newer(from: Library, installed: str, newest: str) -> bool {
-    if from.pin == "tag" { is_older(from.name, newest) } else { installed != newest }
+/// On the default channel, a clone-built command moves to the latest release.
+pub fn is_newer(installed: str, newest: str, canary: bool) -> bool {
+    if canary { installed != newest } else if installed == "release" { is_older("v$VERSION", newest) } else { true }
+}
+
+/// The first line of `youngblood version`.
+pub fn version_line(installed: str) -> str {
+    if installed == "release" || installed.is_empty() { "youngblood $VERSION" } else { "youngblood $VERSION (${origin_of(installed)})" }
+}
+
+/// `release` from a GitHub download, `source` from a clone.
+pub fn channel_of(installed: str) -> str { if installed == "release" { "release" } else { "source" } }
+
+/// The version the person has now, for `youngblood update`.
+pub fn from_label(installed: str) -> str {
+    if installed == "release" { VERSION.clone() } else { "$VERSION (${origin_of(installed)})" }
+}
+
+/// The version the update moves to. A canary is a commit, a release is a number such as 0.2.2.
+pub fn to_label(newest: str, canary: bool) -> str { if canary { short(newest) } else { number_of(newest) } }
+
+/// `v0.2.2` as `0.2.2`. Other names stay as they are.
+pub fn number_of(tag: str) -> str {
+    if tag.starts_with("v") && release_of(tag).is_some() { "${tag[1..tag.len()]}" } else { tag.clone() }
 }
 
 /// The commit in what `git ls-remote` prints for one branch.
@@ -88,39 +111,48 @@ pub fn release_in(address: str) -> Option<str> {
     if tag.starts_with("v") && release_of(tag).is_some() { .Some(tag) } else { .None }
 }
 
-/// The page with the library's releases on GitHub.
-priv fn releases_of(from: Library) -> str { "${from.url.replace(".git", "")}/releases" }
-
 priv fn short(name: str) -> str { if commit_in(name).is_some() { "${name[0..7]}" } else { name.clone() } }
 
-priv fn update_tool(dry_run: bool) -> Tool needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn update_tool(dry_run: bool, canary: bool) -> Tool needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
     let home = install_folder(std.sys.Process.self_path() ?? "") ?? ""
     let installed = if home.is_empty() { "" } else { (std.sys.Fs.read_text("$home/$RECORD") ?? "").trim() }
     if installed.is_empty() {
         warn("This youngblood command cannot update itself. Run install.sh to install one that can.")
         return .LeftAlone
     }
-    let from = Library.parse(LIBRARY)?
-    let is_release = from.pin == "tag"
-    let .Some(newest) = (if is_release { newest_release(from) } else { newest_commit(from) }) else {
+    let from = update_source(canary)
+    let .Some(newest) = (if canary { newest_commit(from) } else { newest_release() }) else {
         return .Unknown
     }
-    let source = short(newest)
-    if !is_newer(from, installed, newest) {
-        say_current("Youngblood is up to date (${if is_release { from.name.clone() } else { source }}).")
+    let source = to_label(newest, canary)
+    if !is_newer(installed, newest, canary) {
+        let current = if canary { "$VERSION, ${origin_of(installed)}" } else { VERSION.clone() }
+        say_current("Youngblood is up to date ($current).")
         return .Checked
     }
     if dry_run {
         say(marked("↑", YELLOW, "There is a newer youngblood command ($source). Run youngblood update to install it.", .Out))
         return .Checked
     }
-    say("Updating Youngblood from ${if is_release { from.name.clone() } else { origin_of(installed) }} to $source.")
-    replace_tool(home, from, newest, source)?
+    say("Updating Youngblood from ${from_label(installed)} to $source.")
+    replace_tool(home, from, newest, source, canary)?
     .Replaced { home }
 }
 
+/// The GitHub repository that the command updates from.
+priv fn update_source(canary: bool) -> Library {
+    Library {
+        url: "https://github.com/$UPDATE_REPO.git",
+        pin: if canary { "branch" } else { "tag" },
+        name: if canary { "main" } else { "v$VERSION" },
+    }
+}
+
 /// Runs the newer version's own install.sh, in a folder that is there only for that. install.sh replaces the command at the very end.
-priv fn replace_tool(home: str, from: Library, newest: str, source: str) needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn replace_tool(home: str, from: Library, newest: str, source: str, canary: bool)
+    needs { Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem }
+{
     let failed = problem("cannot write in $home. Check the permissions of the folder.")
     // The system releases the lock if this is interrupted.
     let lock = std.sys.Fs.open("$home/update.lock", .ReadWriteCreate) ?? fail failed
@@ -131,10 +163,10 @@ priv fn replace_tool(home: str, from: Library, newest: str, source: str) needs {
     std.sys.Fs.remove_tree(folder) ?? fail failed
     defer std.sys.Fs.remove_tree(folder) ?? ()
     std.sys.Fs.make_dir_all(folder) ?? fail failed
-    let get: Vec<str> = if from.pin == "tag" {
-        ["curl", "-fsSL", "--retry", "3", "${releases_of(from)}/download/$newest/install.sh", "-o", "$folder/install.sh"]
-    } else {
+    let get: Vec<str> = if canary {
         ["git", "clone", "-q", "--depth", "1", "--branch", from.name.clone(), from.url.clone(), folder.clone()]
+    } else {
+        ["curl", "-fsSL", "--retry", "3", "${update_releases()}/download/$newest/install.sh", "-o", "$folder/install.sh"]
     }
     if !run_quietly("Downloading Youngblood", "env", without_prompts(get), home)? { fail problem("cannot download the new youngblood command. See the reason above. Nothing changed.") }
     let install: Vec<str> = ["YOUNGBLOOD_HOME=$home", "sh", "$folder/install.sh"]
@@ -151,10 +183,12 @@ priv fn newest_commit(from: Library) -> Option<str> needs { Screen, std.sys.Proc
     commit_in(answer_of(["git", "ls-remote", from.url.clone(), "refs/heads/${from.name}"]) ?? return .None)
 }
 
-priv fn newest_release(from: Library) -> Option<str> needs { Screen, std.sys.Process, std.sys.Stdio } {
+priv fn newest_release() -> Option<str> needs { Screen, std.sys.Process, std.sys.Stdio } {
     // Only where the page leads, because GitHub's API has a limit for people who aren't signed in.
-    release_in(answer_of(["curl", "-fsSIL", "-o", "/dev/null", "-w", "%{url_effective}", "${releases_of(from)}/latest"]) ?? return .None)
+    release_in(answer_of(["curl", "-fsSIL", "-o", "/dev/null", "-w", "%{url_effective}", "${update_releases()}/latest"]) ?? return .None)
 }
+
+priv fn update_releases() -> str { "https://github.com/$UPDATE_REPO/releases" }
 
 /// What a program prints, or `.None` if it fails, isn't installed or takes too long.
 priv fn answer_of(words: Vec<str>) -> Option<str> needs { Screen, std.sys.Process, std.sys.Stdio } {

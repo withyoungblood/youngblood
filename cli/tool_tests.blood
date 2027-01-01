@@ -10,16 +10,30 @@ test "a program in bin can be the installed one" {
     }
 }
 
-test "a tool from main is replaced unless it was built from the newest commit" {
-    let main = Library.parse("https://example.com/y.git#main")?
-    assert !is_newer(main, COMMIT, COMMIT)
-    for installed in ["changed", "unknown", "release", COMMIT.replace("a", "b")] { assert is_newer(main, installed, COMMIT) }
+test "a canary tool is replaced unless it was built from the newest commit" {
+    assert !is_newer(COMMIT, COMMIT, true)
+    for installed in ["changed", "unknown", "release", COMMIT.replace("a", "b")] { assert is_newer(installed, COMMIT, true) }
 }
 
 test "a released tool is replaced only by a newer release" {
-    let release = Library.parse("https://example.com/y.git#v0.2.0")?
-    assert is_newer(release, "release", "v0.10.0")
-    for newest in ["v0.2.0", "v0.1.9", "nightly"] { assert !is_newer(release, "release", newest) }
+    assert is_newer("release", "v99.0.0", false)
+    for newest in ["v$VERSION", "v0.0.1", "nightly"] { assert !is_newer("release", newest, false) }
+}
+
+test "a tool from a clone moves to the latest release" {
+    assert is_newer(COMMIT, "v$VERSION", false)
+    assert is_newer("changed", "v99.0.0", false)
+}
+
+test "the person reads a version number" {
+    assert version_line("release") == "youngblood $VERSION"
+    assert version_line("") == "youngblood $VERSION"
+    assert version_line(COMMIT) == "youngblood $VERSION (a78b8f6)"
+    assert channel_of("release") == "release" && channel_of(COMMIT) == "source"
+    assert from_label("release") == VERSION
+    assert from_label(COMMIT) == "$VERSION (a78b8f6)"
+    assert to_label("v0.10.0", false) == "0.10.0" && to_label(COMMIT, true) == "a78b8f6"
+    assert number_of("v0.2.2") == "0.2.2" && number_of("main") == "main"
 }
 
 test "only a commit counts as an answer from Git" {

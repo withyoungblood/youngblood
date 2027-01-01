@@ -35,7 +35,7 @@ priv fn run(command: Command) -> u8
         .Migration { name, dry_run } => generate_migration(name, dry_run)?,
         .Job { name, dry_run } => generate_job(name, dry_run)?,
         .Authentication { dry_run } => generate_authentication(dry_run)?,
-        .Update { library, dry_run } => update(library, dry_run)?,
+        .Update { library, dry_run, canary } => update(library, dry_run, canary)?,
         .Serve => serve()?,
         .Doctor => doctor()?,
         .Deploy { is_sure, dry_run } => deploy(is_sure, dry_run)?,

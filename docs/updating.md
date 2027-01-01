@@ -20,8 +20,8 @@ youngblood update --dry-run
 ```
 
 ```
-Youngblood is up to date (22ceae5).
-Youngblood v0.1.0 -> 22ceae5
+Youngblood is up to date (0.2.0).
+Youngblood v0.1.0 -> 0.2.0
 
 Dry run: nothing changed. Without --dry-run, the command does this:
   change  package.blood
@@ -43,7 +43,7 @@ youngblood update
 At the end, it checks the code of the app and of the native apps:
 
 ```
-Updated the app to Youngblood 22ceae5.
+Updated the app to Youngblood 0.2.0.
 
 Copy the database before you start the app. The new migrations cannot be undone.
 Then run youngblood serve. It runs the migrations first.
@@ -80,18 +80,18 @@ If `main.blood` of an older app needs new lines, the command prints them for you
 In a folder without an app, `youngblood update` updates only the command:
 
 ```
-Youngblood is up to date (22ceae5).
+Youngblood is up to date (0.2.0).
 There is no app in this folder.
 ```
 
-What is newest depends on how you installed it:
+The command moves to the [latest GitHub release](https://github.com/withyoungblood/youngblood/releases/latest). Your apps
+move to the library of that release. A tool that you built from a clone does the same: the next `youngblood update` installs
+the latest release.
 
-- **From a release:** the command moves to the latest release, and your apps move to the library of that release.
-- **From a clone:** the command follows the branch `main`, and so do your apps. The update downloads `main` and builds that. It
-  leaves your clone alone, and does not include changes that you made in it. To use those, run `./install.sh` in the clone.
+To follow `main`, pass `--canary`. That downloads `main` and builds it. It leaves your clone alone, and does not include
+changes that you made in it. To use those, run `./install.sh` in the clone.
 
-To change from one to the other, install the command the other way. [Getting started](getting-started.md#install-youngblood) has
-both. The command stays where it is, normally in `~/.youngblood/bin`.
+The command stays where it is, normally in `~/.youngblood/bin`.
 
 ## When an update fails
 

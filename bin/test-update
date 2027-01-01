@@ -73,87 +73,6 @@ is() { cmp -s "$tool" "$1"; }
 says() { grep -qF -- "$1" "$work/log"; }
 # Everything in the person's clone, with where Git is in it.
 clone_state() { (cd "$work/clone" && git rev-parse HEAD && git status --porcelain && git stash list && cat install.sh cli/*); }
-
-echo "== From a clone"
-installs "$work/main-tool"
-run "$work" "$work/clone/install.sh" || fail "install.sh failed in a clone"
-is "$work/main-tool" || fail "install.sh installed something else"
-[ "$(cat "$home/installed")" = "$(git -C "$work/github" rev-parse HEAD)" ] || fail "install.sh didn't write down the commit"
-installs "$work/new-tool"
-
-run "$work/empty" "$tool" update || fail "a current tool failed outside an app"
-says "Youngblood is up to date ($(cut -c 1-7 "$home/installed"))" && says "There is no app in this folder" || fail "it doesn't say that the tool is current"
-is "$work/main-tool" || fail "a current tool was replaced"
-if run "$work/app" "$tool" update; then fail "the app's part didn't run"; fi
-says "Youngblood is up to date ($(cut -c 1-7 "$home/installed"))" && says "there is no package.lock here" || fail "a current tool didn't go on with the app"
-
-echo "// newer" >> "$work/github/cli/new.blood"
-commit "$work/github" newer
-newest=$(git -C "$work/github" rev-parse HEAD)
-# A commit that wasn't pushed, a change to a file, and a new file.
-echo "// mine" >> "$work/clone/cli/new.blood"
-commit "$work/clone" mine
-echo "// not committed" >> "$work/clone/cli/new.blood"
-echo mine > "$work/clone/cli/notes.txt"
-clone_state > "$work/clone-before"
-cp "$home/installed" "$work/record"
-
-run "$work/empty" "$tool" update --dry-run || fail "a dry run failed"
-says "There is a newer youngblood command ($(echo "$newest" | cut -c 1-7))." || fail "a dry run doesn't say that there is a newer tool"
-is "$work/main-tool" && cmp -s "$home/installed" "$work/record" && [ "$(ls -A "$home")" = "$(printf 'bin\ninstalled')" ] || fail "a dry run changed something"
-
-# The same program somewhere else, though it is started next to the installed one.
-cp "$work/main-tool" "$work/bin/youngblood"
-if YOUNGBLOOD_HOME=$home run "$work/app" youngblood update; then fail "the app's part didn't run"; fi
-says "cannot update itself" && is "$work/main-tool" || fail "a tool from another folder replaced the installed one"
-rm "$work/bin/youngblood"
-
-touch "$work/broken"
-if run "$work/app" "$tool" update; then fail "a build that failed counts as an update"; fi
-says "this doesn't compile" && says "You still have the old command" || fail "it doesn't say why the update failed"
-is "$work/main-tool" && cmp -s "$home/installed" "$work/record" || fail "a build that failed replaced the tool"
-if says "the new tool got"; then fail "the app was updated after a build that failed"; fi
-rm "$work/broken"
-
-mv "$work/github" "$work/away"
-if run "$work/app" "$tool" update; then fail "the app's part didn't run"; fi
-says "Cannot check for a newer youngblood command" && says "there is no package.lock here" && is "$work/main-tool" || fail "it didn't go on without GitHub"
-if run "$work/empty" "$tool" update; then fail "a check that failed counts as an update"; fi
-says "cannot check for a newer youngblood command" || fail "it doesn't say that the check failed"
-if says "in the folder of a Youngblood app"; then fail "it blames the folder for a check that failed"; fi
-mv "$work/away" "$work/github"
-
-for folder in app empty; do
-  if run "$work/$folder" "$tool" update --library nope; then fail "a wrong --library was accepted"; fi
-  says "--library needs a Git address" && is "$work/main-tool" && cmp -s "$home/installed" "$work/record" || fail "the tool was replaced before --library was checked"
-done
-
-# What an update that was killed leaves behind, a Git hook's setting, and a start through a link that is on the PATH.
-mkdir -p "$home/update/cli"
-echo old > "$home/update/cli/new.blood"
-ln -s "$tool" "$work/bin/youngblood"
-GIT_DIR=$work/clone/.git run "$work/app" youngblood update --library https://example.com/y.git#v1.0.0 || fail "the update failed"
-is "$work/new-tool" || fail "the tool wasn't replaced"
-says "the new tool got: update --library https://example.com/y.git#v1.0.0 in $work/app" || fail "the new tool didn't update the app"
-says "to $(echo "$newest" | cut -c 1-7)." || fail "it doesn't say which commit it updates to"
-[ "$(cat "$home/installed")" = "$newest" ] || fail "the new commit wasn't written down"
-[ ! -e "$home/update" ] || fail "it left the folder it worked in"
-clone_state | cmp - "$work/clone-before" || fail "the person's clone was changed"
-
-# From the clone again, with its changes. What the app's part returns is what `update` returns.
-installs "$work/main-tool"
-run "$work" "$work/clone/install.sh" || fail "install.sh failed in a clone with changes"
-[ "$(cat "$home/installed")" = changed ] || fail "install.sh didn't write down that the clone has changes"
-if YOUNGBLOOD_TOOL_IS_NEW=1 run "$work/app" youngblood update || says "up to date"; then fail "the new tool looked for a newer one"; fi
-installs "$work/new-tool"
-touch "$work/app-fails"
-status=0
-run "$work/empty" youngblood update || status=$?
-[ $status = 3 ] && is "$work/new-tool" || fail "it hid that the app's part failed"
-rm "$work/app-fails"
-clone_state | cmp - "$work/clone-before" || fail "the person's clone was changed"
-
-echo "== From a release"
 case $(uname -sm) in
   "Darwin arm64") file=youngblood-macos-arm64 ;;
   "Linux x86_64") file=youngblood-linux-x86_64 ;;
@@ -166,6 +85,99 @@ release() {
   cp "$2" "$work/release/$file"
   (cd "$work/release" && if command -v sha256sum > /dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi > SHA256SUMS)
 }
+
+echo "== From a clone, --canary follows main"
+installs "$work/main-tool"
+run "$work" "$work/clone/install.sh" || fail "install.sh failed in a clone"
+is "$work/main-tool" || fail "install.sh installed something else"
+[ "$(cat "$home/installed")" = "$(git -C "$work/github" rev-parse HEAD)" ] || fail "install.sh didn't write down the commit"
+installs "$work/new-tool"
+short=$(cut -c 1-7 "$home/installed")
+
+run "$work/empty" "$tool" update --canary || fail "a current tool failed outside an app"
+says "Youngblood is up to date ($version, $short)" && says "There is no app in this folder" || fail "it doesn't say that the tool is current"
+is "$work/main-tool" || fail "a current tool was replaced"
+if run "$work/app" "$tool" update --canary; then fail "the app's part didn't run"; fi
+says "Youngblood is up to date ($version, $short)" && says "there is no package.lock here" || fail "a current tool didn't go on with the app"
+
+echo "// newer" >> "$work/github/cli/new.blood"
+commit "$work/github" newer
+newest=$(git -C "$work/github" rev-parse HEAD)
+# A commit that wasn't pushed, a change to a file, and a new file.
+echo "// mine" >> "$work/clone/cli/new.blood"
+commit "$work/clone" mine
+echo "// not committed" >> "$work/clone/cli/new.blood"
+echo mine > "$work/clone/cli/notes.txt"
+clone_state > "$work/clone-before"
+cp "$home/installed" "$work/record"
+
+run "$work/empty" "$tool" update --canary --dry-run || fail "a dry run failed"
+says "There is a newer youngblood command ($(echo "$newest" | cut -c 1-7))." || fail "a dry run doesn't say that there is a newer tool"
+is "$work/main-tool" && cmp -s "$home/installed" "$work/record" && [ "$(ls -A "$home")" = "$(printf 'bin\ninstalled')" ] || fail "a dry run changed something"
+
+# The same program somewhere else, though it is started next to the installed one.
+cp "$work/main-tool" "$work/bin/youngblood"
+if YOUNGBLOOD_HOME=$home run "$work/app" youngblood update; then fail "the app's part didn't run"; fi
+says "cannot update itself" && is "$work/main-tool" || fail "a tool from another folder replaced the installed one"
+rm "$work/bin/youngblood"
+
+touch "$work/broken"
+if run "$work/app" "$tool" update --canary; then fail "a build that failed counts as an update"; fi
+says "this doesn't compile" && says "You still have the old command" || fail "it doesn't say why the update failed"
+is "$work/main-tool" && cmp -s "$home/installed" "$work/record" || fail "a build that failed replaced the tool"
+if says "the new tool got"; then fail "the app was updated after a build that failed"; fi
+rm "$work/broken"
+
+mv "$work/github" "$work/away"
+if run "$work/app" "$tool" update --canary; then fail "the app's part didn't run"; fi
+says "Cannot check for a newer youngblood command" && says "there is no package.lock here" && is "$work/main-tool" || fail "it didn't go on without GitHub"
+if run "$work/empty" "$tool" update --canary; then fail "a check that failed counts as an update"; fi
+says "cannot check for a newer youngblood command" || fail "it doesn't say that the check failed"
+if says "in the folder of a Youngblood app"; then fail "it blames the folder for a check that failed"; fi
+mv "$work/away" "$work/github"
+
+for folder in app empty; do
+  if run "$work/$folder" "$tool" update --canary --library nope; then fail "a wrong --library was accepted"; fi
+  says "--library needs a Git address" && is "$work/main-tool" && cmp -s "$home/installed" "$work/record" || fail "the tool was replaced before --library was checked"
+done
+
+# What an update that was killed leaves behind, a Git hook's setting, and a start through a link that is on the PATH.
+mkdir -p "$home/update/cli"
+echo old > "$home/update/cli/new.blood"
+ln -s "$tool" "$work/bin/youngblood"
+GIT_DIR=$work/clone/.git run "$work/app" youngblood update --canary --library https://example.com/y.git#v1.0.0 || fail "the update failed"
+is "$work/new-tool" || fail "the tool wasn't replaced"
+says "the new tool got: update --canary --library https://example.com/y.git#v1.0.0 in $work/app" || fail "the new tool didn't update the app"
+says "to $(echo "$newest" | cut -c 1-7)." || fail "it doesn't say which commit it updates to"
+[ "$(cat "$home/installed")" = "$newest" ] || fail "the new commit wasn't written down"
+[ ! -e "$home/update" ] || fail "it left the folder it worked in"
+clone_state | cmp - "$work/clone-before" || fail "the person's clone was changed"
+
+# From the clone again, with its changes. What the app's part returns is what `update` returns.
+installs "$work/main-tool"
+run "$work" "$work/clone/install.sh" || fail "install.sh failed in a clone with changes"
+[ "$(cat "$home/installed")" = changed ] || fail "install.sh didn't write down that the clone has changes"
+if YOUNGBLOOD_TOOL_IS_NEW=1 run "$work/app" youngblood update --canary || says "up to date"; then fail "the new tool looked for a newer one"; fi
+unset YOUNGBLOOD_TOOL_IS_NEW
+installs "$work/new-tool"
+touch "$work/app-fails"
+status=0
+run "$work/empty" youngblood update --canary || status=$?
+[ $status = 3 ] && is "$work/new-tool" || fail "it hid that the app's part failed"
+rm "$work/app-fails"
+clone_state | cmp - "$work/clone-before" || fail "the person's clone was changed"
+
+echo "== From a clone, default follows the latest release"
+installs "$work/main-tool"
+run "$work" "$work/clone/install.sh" || fail "install.sh failed in a clone before the default update"
+is "$work/main-tool" || fail "install.sh installed something else"
+release "v$version" "$work/new-tool"
+run "$work/empty" "$tool" update || fail "a clone-built tool did not move to the latest release"
+is "$work/new-tool" || fail "the latest release wasn't installed"
+says "Updating Youngblood from $version" || fail "it doesn't show the version it updates from"
+[ "$(cat "$home/installed")" = release ] || fail "the release wasn't written down"
+
+echo "== From a release"
 release "v$version" "$work/release-tool"
 (cd "$work" && sh < "$work/release/install.sh") > "$work/log" 2>&1 || fail "install.sh failed for a release"
 is "$work/release-tool" && [ "$(cat "$home/installed")" = release ] || fail "the release wasn't installed"
@@ -174,12 +186,12 @@ release v0.0.1 "$work/new-tool"
 for latest in "v$version" v0.0.1; do
   echo "$latest" > "$work/latest"
   run "$work/empty" "$tool" update || fail "a current release failed"
-  says "is up to date (v$version)" && is "$work/release-tool" || fail "a release was replaced by $latest"
+  says "is up to date ($version)" && is "$work/release-tool" || fail "a release was replaced by $latest"
 done
 
 release v99.0.0 "$work/new-tool"
 run "$work/empty" "$tool" update --dry-run || fail "a dry run failed for a release"
-says "There is a newer youngblood command (v99.0.0)" && is "$work/release-tool" || fail "a dry run of a newer release went wrong"
+says "There is a newer youngblood command (99.0.0)" && is "$work/release-tool" || fail "a dry run of a newer release went wrong"
 echo changed >> "$work/release/$file"
 if run "$work/app" "$tool" update; then fail "a download that doesn't match its checksum was accepted"; fi
 is "$work/release-tool" || fail "a download that doesn't match its checksum was installed"
