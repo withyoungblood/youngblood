@@ -21,7 +21,8 @@ The admin gets a new password each time. The rest of this page is for what a scr
 
 Sign in as Ada at http://localhost:12080.
 
-1. Open **Items**. The item with markup in its title shows the markup as text, and the long title wraps.
+1. Open **Items**. The item with markup in its title shows the markup as text, and the long title wraps. Search for
+   `Turin`, then clear the search. Use **Next** and **Previous** to walk the pages.
 2. Edit **Weekend in Turin**. All 11 fields are filled in. Save, open it again, and see that nothing changed.
 3. Add an item with only the required fields. Then try one that ends before it starts, and see that the form keeps what
    you typed.

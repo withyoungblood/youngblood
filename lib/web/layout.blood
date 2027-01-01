@@ -173,6 +173,12 @@ ul.rows li > a { min-width: 0; overflow-wrap: anywhere; }
 ul.rows li > span { max-width: 33%; overflow-wrap: break-word; }
 ul.rows a { color: var(--text); font-weight: 500; text-decoration: none; }
 ul.rows a:hover { color: var(--accent); }
+form.search { display: flex; gap: 8px; max-width: 420px; margin: 0 0 16px; }
+form.search input { width: auto; flex: 1; }
+form.search button { flex: none; }
+.pages { display: flex; align-items: center; gap: 16px; margin: 16px 0 0; }
+.pages a { text-decoration: none; font-weight: 500; }
+.pages a:hover { text-decoration: underline; }
 pre {
   margin: 0 0 12px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
   font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;

@@ -49,7 +49,7 @@ def add(url):
          "starts_at": today + 400 * DAY, "category_id": ids["Books"]},
     ]
     items += [{"title": f"Screwdriver {n:02}", "description": f"Number {n}.", "quantity": n, "rating": n % 5 + 1,
-               "starts_at": today - n * DAY, "category_id": ids["Tools"]} for n in range(1, 21)]
+               "starts_at": today - n * DAY, "category_id": ids["Tools"]} for n in range(1, 48)]
     first = [api.call("POST", "/items", item)["id"] for item in items][0]
     image, notes = api.upload("turin.png", picture(212, 42, 37)), api.upload("packing list.txt", b"Camera\nCharger\n")
     api.call("POST", "/photos", {"title": "Turin at dusk", "image_id": image, "document_id": notes, "item_id": first})

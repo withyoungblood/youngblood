@@ -13,14 +13,30 @@ CREATE TABLE <<many>> (
 )<<indexes>>
 """
 
-<<who_can_read>><<model_limits>>@derive(sql.Row)
+<<who_can_read>><<model_limits>>pub const PAGE_SIZE: i64 = 50
+
+@derive(sql.Row)
 <<model_fields>>
 
 /// What a person can fill in.
 <<input_fields>>
 
+pub struct <<Kind>>Page { pub <<many>>: Vec<<<Kind>>>, pub total: i64, pub page: i64 }
+
 pub fn list_<<many>>(viewer: youngblood.User) -> Vec<<<Kind>>> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, updated_at, <<columns>> FROM <<many>><<where_readable>> ORDER BY <<order>>".query_as<<<Kind>>>()?
+}
+
+/// One page of them, `PAGE_SIZE` at a time. `search` looks in the text fields, in capitals or not.
+pub fn page_<<many>>(viewer: youngblood.User, search: str, asked: i64) -> <<Kind>>Page needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<str> = [<<searched>>]
+    let matches = youngblood.db.any_contains(columns, if columns.is_empty() { "" } else { search })
+    let total = sql"SELECT count(*) FROM <<many>><<where_found>>".scalar<i64>()?
+    let last = if total <= 0 { 1 } else { (total + PAGE_SIZE - 1) / PAGE_SIZE }
+    let page = std.num.clamp(asked, 1, last)
+    let offset = (page - 1) * PAGE_SIZE
+    let <<many>> = sql"SELECT id, updated_at, <<columns>> FROM <<many>><<where_found>> ORDER BY <<page_order>> LIMIT $PAGE_SIZE OFFSET $offset".query_as<<<Kind>>>()?
+    <<Kind>>Page { <<many>>, total, page }
 }
 
 <<find>>pub fn get_<<one>>(viewer: youngblood.User, id: i64) -> <<Kind>>
@@ -80,6 +96,7 @@ test "only the person who added <<a_one>> can change it" {
         let <<one>> = create_<<one>>(ada, <<test_input>>)?
 <<test_trim>>        assert list_<<many>>(grace)?.is_empty() != ANYONE_CAN_READ
         assert find_<<many>>(grace, <<test_search>>10)?.is_empty() != ANYONE_CAN_READ
+        assert page_<<many>>(grace, <<search_arg>>, 1)?.<<many>>.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_<<one>>(grace, <<one>>.id)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -88,7 +105,31 @@ test "only the person who added <<a_one>> can change it" {
         assert refused
         assert list_<<many>>(ada)?.len() == 1
         assert find_<<many>>(ada, <<test_search>>10)?.len() == 1
+        assert page_<<many>>(ada, <<search_arg>>, 1)?.<<many>>.len() == 1
+        assert page_<<many>>(ada, <<search_arg>>, 0)?.page == 1
+        assert page_<<many>>(ada, <<search_arg>>, 99)?.page == 1
     }<<test_end>>
+}
+
+test "<<many>> can be searched and paged" {
+    <<test_start>>std.sys.Clock.Test<<test_memory>> } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        for n in 0..(PAGE_SIZE + 1) {
+            let _ = create_<<one>>(ada, <<test_page_input>>)?
+        }
+        let first = page_<<many>>(ada, "", 1)?
+        assert first.<<many>>.len() == PAGE_SIZE.to_u64()
+        assert first.total == PAGE_SIZE + 1
+        assert first.page == 1
+        let second = page_<<many>>(ada, "", 2)?
+        assert second.<<many>>.len() == 1 && second.page == 2
+        assert page_<<many>>(ada, "", 0)?.page == 1
+        assert page_<<many>>(ada, "", 99)?.page == 2
+        assert page_<<many>>(grace, "", 1)?.<<many>>.is_empty() != ANYONE_CAN_READ
+<<page_search_asserts>>    }<<test_end>>
 }
 "##
 
@@ -104,6 +145,7 @@ test "only the person who added <<a_one>> can change it" {
         // Stored directly, so that this test doesn't depend on what the records it points at need.
 <<test_insert>>        assert list_<<many>>(grace)?.is_empty() != ANYONE_CAN_READ
         assert find_<<many>>(grace, <<test_search>>10)?.is_empty() != ANYONE_CAN_READ
+        assert page_<<many>>(grace, <<search_arg>>, 1)?.<<many>>.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_<<one>>(grace, 1)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -112,6 +154,9 @@ test "only the person who added <<a_one>> can change it" {
         assert refused
         assert list_<<many>>(ada)?.len() == 1
         assert find_<<many>>(ada, <<test_search>>10)?.len() == 1
+        assert page_<<many>>(ada, <<search_arg>>, 1)?.<<many>>.len() == 1
+        assert page_<<many>>(ada, <<search_arg>>, 0)?.page == 1
+        assert page_<<many>>(ada, <<search_arg>>, 99)?.page == 1
     }<<test_end>>
 }
 "##
@@ -123,6 +168,7 @@ test "<<a_one>> can be added, changed and deleted" {
     <<test_start>>std.sys.Clock.Test<<test_memory>> } {
         let <<one>> = create_<<one>>(<<test_input>>)?
 <<test_trim>>        assert find_<<many>>(<<test_search>>10)?.len() == 1
+        assert page_<<many>>(<<search_arg>>, 1)?.<<many>>.len() == 1
         let saved = update_<<one>>(<<one>>.id, .Some(<<one>>.updated_at), <<test_input>>)?
         assert saved.updated_at > <<one>>.updated_at
 
@@ -136,6 +182,22 @@ test "<<a_one>> can be added, changed and deleted" {
         assert list_<<many>>()?.is_empty()
     }<<test_end>>
 }
+
+test "<<many>> can be searched and paged" {
+    <<test_start>>std.sys.Clock.Test<<test_memory>> } {
+        for n in 0..(PAGE_SIZE + 1) {
+            let _ = create_<<one>>(<<test_page_input>>)?
+        }
+        let first = page_<<many>>("", 1)?
+        assert first.<<many>>.len() == PAGE_SIZE.to_u64()
+        assert first.total == PAGE_SIZE + 1
+        assert first.page == 1
+        let second = page_<<many>>("", 2)?
+        assert second.<<many>>.len() == 1 && second.page == 2
+        assert page_<<many>>("", 0)?.page == 1
+        assert page_<<many>>("", 99)?.page == 2
+<<page_search_asserts>>    }<<test_end>>
+}
 "##
 
 /// The record is stored without the ones it points at, because this test can't know what those need.
@@ -146,6 +208,9 @@ test "<<a_one>> can be read and deleted" {
         // Stored directly, so that this test doesn't depend on what the records it points at need.
 <<test_insert>>        assert list_<<many>>()?.len() == 1
         assert find_<<many>>(<<test_search>>10)?.len() == 1
+        assert page_<<many>>(<<search_arg>>, 1)?.<<many>>.len() == 1
+        assert page_<<many>>(<<search_arg>>, 0)?.page == 1
+        assert page_<<many>>(<<search_arg>>, 99)?.page == 1
         delete_<<one>>(1)?
         assert list_<<many>>()?.is_empty()
     }<<test_end>>
@@ -193,7 +258,10 @@ pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblo
     fails { youngblood.Refusal, sql.Error }
 {
     match action {
-        "list" => list_page(200, <<list_viewer>>list_<<many>>(viewer)?, <<empty_input>>, ""<<choices_arg>>),
+        "list" => {
+            let search = youngblood.web.search_query(req)
+            list_page(200, <<list_viewer>>page_<<many>>(viewer, search, youngblood.web.page_query(req))?, <<empty_input>>, "", search<<choices_arg>>)
+        }
         "create" => {
             let input = read_form(req)<<read_mark>>
             try {
@@ -201,7 +269,7 @@ pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblo
                 .Redirect { path: "/<<many>>" }
             } catch {
                 // Shown beside the form, which keeps what was typed.
-                youngblood.Refusal { message, .. } => list_page(422, <<list_viewer>>list_<<many>>(viewer)?, input, message<<choices_arg>>),
+                youngblood.Refusal { message, .. } => list_page(422, <<list_viewer>>page_<<many>>(viewer, "", 1)?, input, message, ""<<choices_arg>>),
                 _ => ?,
             }
         }
@@ -238,13 +306,37 @@ priv fn read_form(req: http.Request) -> <<Kind>>Input<<read_fails>> {
     <<read_form>>
 }
 
-<<choices>>priv fn list_page(status: u16, <<list_viewer_param>><<many>>: Vec<<<Kind>>>, input: <<Kind>>Input, message: str<<choices_param>>) -> youngblood.web.Answer {
+<<choices>>priv fn list_url(search: str, page: i64) -> html.Url {
+    html.Url.parse("/<<many>>?q=${youngblood.web.query_value(search)}&page=$page") ?? html.Url.invalid()
+}
+
+priv fn list_page(status: u16, <<list_viewer_param>>listing: <<Kind>>Page, input: <<Kind>>Input, message: str, search: str<<choices_param>>) -> youngblood.web.Answer {
     let rows = html.Html.concat([html"""
         <li><a href="/<<many>>/${<<row>>.id}"><<list_title>></a><<list_details>></li>
-        """ for <<row>> in <<many>>])
+        """ for <<row>> in listing.<<many>>])
+    let empty = if listing.<<many>>.is_empty() && !search.is_empty() {
+        html"""
+            <p class="muted">No matches.</p>
+            """
+    } else { html"" }
+    let previous = if listing.page > 1 {
+        html"""
+            <a href="${list_url(search, listing.page - 1)}">Previous</a>
+            """
+    } else { html"" }
+    let next = if listing.page * PAGE_SIZE < listing.total {
+        html"""
+            <a href="${list_url(search, listing.page + 1)}">Next</a>
+            """
+    } else { html"" }
+    let pages = if listing.total > PAGE_SIZE {
+        html"""
+            <p class="pages">$previous$next</p>
+            """
+    } else { html"" }
 <<before_list>>    .Page { status, title: "<<Many_words>>", content: html"""
         <h1><<Many_words>></h1>
-        <ul class="rows" data-live>$rows</ul>
+<<search_form>>        <div data-live>$empty<ul class="rows">$rows</ul>$pages</div>
 <<add_part>>
         """ }
 }
@@ -438,7 +530,7 @@ apps:
   - <<app>>
 
 user_flow:
-  primary: "<<map_who>> → /<<many>> → add, open, edit or delete → model function checks the input<<map_owner>> → list"
+  primary: "<<map_who>> → /<<many>> → search or page, add, open, edit or delete → model function checks the input<<map_owner>> → list"
   error: "Bad input → the form again with a message, or 422; <<map_hidden>>"
 
 related_features:

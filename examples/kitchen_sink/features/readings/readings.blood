@@ -19,6 +19,8 @@ CREATE INDEX readings_by_item ON readings(item_id)
 /// either way.
 pub const ANYONE_CAN_READ: bool = false
 
+pub const PAGE_SIZE: i64 = 50
+
 @derive(sql.Row)
 pub struct Reading { pub id: i64, pub updated_at: i64, pub value: i64, pub taken_at: i64, pub item_id: i64 }
 
@@ -29,8 +31,22 @@ pub struct ReadingInput {
     pub item_id: Option<i64> = .None,
 }
 
+pub struct ReadingPage { pub readings: Vec<Reading>, pub total: i64, pub page: i64 }
+
 pub fn list_readings(viewer: youngblood.User) -> Vec<Reading> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, updated_at, value, taken_at, item_id FROM readings WHERE ${readable_by(viewer)} ORDER BY id DESC".query_as<Reading>()?
+}
+
+/// One page of them, `PAGE_SIZE` at a time. `search` looks in the text fields, in capitals or not.
+pub fn page_readings(viewer: youngblood.User, search: str, asked: i64) -> ReadingPage needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<str> = []
+    let matches = youngblood.db.any_contains(columns, if columns.is_empty() { "" } else { search })
+    let total = sql"SELECT count(*) FROM readings WHERE ${readable_by(viewer)} AND $matches".scalar<i64>()?
+    let last = if total <= 0 { 1 } else { (total + PAGE_SIZE - 1) / PAGE_SIZE }
+    let page = std.num.clamp(asked, 1, last)
+    let offset = (page - 1) * PAGE_SIZE
+    let readings = sql"SELECT id, updated_at, value, taken_at, item_id FROM readings WHERE ${readable_by(viewer)} AND $matches ORDER BY id DESC LIMIT $PAGE_SIZE OFFSET $offset".query_as<Reading>()?
+    ReadingPage { readings, total, page }
 }
 
 /// The first `limit` of them.

@@ -31,6 +31,8 @@ pub const ANYONE_CAN_READ: bool = false
 pub const MAX_CHARS: u64 = 200
 pub const MAX_LONG_CHARS: u64 = 50_000
 
+pub const PAGE_SIZE: i64 = 50
+
 @derive(sql.Row)
 pub struct Item {
     pub id: i64,
@@ -63,8 +65,22 @@ pub struct ItemInput {
     pub person_id: Option<i64> = .None,
 }
 
+pub struct ItemPage { pub items: Vec<Item>, pub total: i64, pub page: i64 }
+
 pub fn list_items(viewer: youngblood.User) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, updated_at, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id FROM items WHERE ${readable_by(viewer)} ORDER BY title".query_as<Item>()?
+}
+
+/// One page of them, `PAGE_SIZE` at a time. `search` looks in the text fields, in capitals or not.
+pub fn page_items(viewer: youngblood.User, search: str, asked: i64) -> ItemPage needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<str> = ["title", "subtitle", "description", "notes"]
+    let matches = youngblood.db.any_contains(columns, if columns.is_empty() { "" } else { search })
+    let total = sql"SELECT count(*) FROM items WHERE ${readable_by(viewer)} AND $matches".scalar<i64>()?
+    let last = if total <= 0 { 1 } else { (total + PAGE_SIZE - 1) / PAGE_SIZE }
+    let page = std.num.clamp(asked, 1, last)
+    let offset = (page - 1) * PAGE_SIZE
+    let items = sql"SELECT id, updated_at, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id FROM items WHERE ${readable_by(viewer)} AND $matches ORDER BY title, id LIMIT $PAGE_SIZE OFFSET $offset".query_as<Item>()?
+    ItemPage { items, total, page }
 }
 
 /// The first `limit` of those with `search` in one of their text fields, in capitals or not.

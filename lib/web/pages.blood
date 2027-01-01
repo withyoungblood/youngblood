@@ -32,6 +32,28 @@ pub fn path_id(req: http.Request) -> i64 fails { youngblood.Refusal } {
     value
 }
 
+/// The trimmed `q` value from the address, or an empty string.
+pub fn search_query(req: http.Request) -> str {
+    query_param(req, "q").trim()
+}
+
+/// The `page` value from the address. Missing or invalid becomes 1.
+pub fn page_query(req: http.Request) -> i64 {
+    std.num.parse_i64(query_param(req, "page")) ?? 1
+}
+
+priv fn query_param(req: http.Request, name: str) -> str {
+    let query = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+    http.Form.get_cloned(query, name) ?? ""
+}
+
+/// Text as a query value in a web address.
+pub fn query_value(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Form)
+    out
+}
+
 /// The first value of a form field, or an empty string if it's missing. Browsers send line breaks as CRLF, and
 /// storing them as LF means that saving a form unchanged doesn't change the text.
 pub fn field(req: http.Request, name: str) -> str {
