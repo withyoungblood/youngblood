@@ -21,6 +21,19 @@ You describe a resource, such as books with a title and an author. One command t
 
 The code is in your app. You can edit it.
 
+## Try it in a minute
+
+```bash
+curl -fsSL https://github.com/withyoungblood/youngblood/releases/latest/download/install.sh | sh
+youngblood new bookshelf && cd bookshelf
+youngblood generate scaffold book title:text author:text:optional
+youngblood serve
+```
+
+Then open http://localhost:12080/books.
+
+![The generated books list with search](docs/images/try-it-books.png)
+
 ## Status
 
 **Youngblood is new.** Expect rough edges, and changes between versions.
