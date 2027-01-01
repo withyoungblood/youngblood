@@ -1,0 +1,28 @@
+# Rebuild the public site when a guide in this repo changes.
+name: Website docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - ".github/workflows/website-docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trigger:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Trigger website rebuild
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "Skipping: set DOCS_SYNC_TOKEN (a PAT that can dispatch workflows on withyoungblood/youngblood-website)."
+            exit 0
+          fi
+          gh api repos/withyoungblood/youngblood-website/dispatches -f event_type=docs-updated
