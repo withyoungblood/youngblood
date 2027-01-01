@@ -24,8 +24,7 @@ There is no version for Windows, for Macs with an Intel processor, or for MariaD
 - Email is plain text. It goes out through a mail provider, or a mail server on the same computer. Without one, the app writes messages to a
   folder. See [Email](email.md).
 - [File uploads](files.md) need accounts. The native apps show which records have a file, but cannot open or upload one.
-- The lists that a scaffold makes show all records, without pages or a search field. The [admin](admin.md) has both.
-- [Assistants](mcp.md) can list, add and change records, but cannot delete them.
+- [Assistants](mcp.md) can list, search, add and change records, but cannot delete them.
 - An SQLite app on a server has a [backup](backups.md) only after `youngblood backup setup`. For PostgreSQL and
   MySQL, nothing makes backups.
 

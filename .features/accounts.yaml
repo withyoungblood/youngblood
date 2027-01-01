@@ -17,6 +17,7 @@ apps:
 user_flow:
   primary: "Sign-up form, POST /api/v1/users or POST /api/v1/sessions → Argon2id check → session token, stored as a hash, valid 30 days"
   reset: "/forgot-password → job youngblood.password_reset → email with a link to /reset-password → new password, and the user's sessions end"
+  sessions: "GET /sessions lists the person's own unexpired sessions → POST /sessions/{handle}/end or /sessions/end-others → that browser's next request goes to /sign-in. The handle is a hash of the stored hash"
   error: "Wrong password → same message for unknown accounts; too many, or too many sign-ups or reset requests from one address → 429 with a wait; sign-up closed → 403"
 
 related_features:

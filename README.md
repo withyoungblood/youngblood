@@ -4,6 +4,8 @@
 
 # Youngblood
 
+[![BloodPkg](https://bloodpkg.org/badge/withyoungblood/youngblood.svg)](https://bloodpkg.org/pkg/withyoungblood/youngblood/youngblood/)
+
 Youngblood is a full-stack framework for [Blood](https://blood-lang.org). Blood is a compiled programming language.
 
 A command-line tool creates the app and writes the code. A library does the work that every app needs.
@@ -25,6 +27,10 @@ The code is in your app. You can edit it.
 
 The cryptography and TLS in Blood are not audited. The Blood website advises against their use in production.
 Until that changes, use Youngblood for local and private apps.
+
+## Community
+
+The Discord is at [discord.gg/tVrm9rdpJh](https://discord.gg/tVrm9rdpJh).
 
 ## Install
 

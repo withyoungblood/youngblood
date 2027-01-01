@@ -13,7 +13,7 @@ apps:
   - kitchen_sink
 
 user_flow:
-  primary: "Signed-in person → /people → add, open, edit or delete → model function checks the input and the owner → list"
+  primary: "Signed-in person → /people → search or page, add, open, edit or delete → model function checks the input and the owner → list"
   error: "Bad input → the form again with a message, or 422; someone else's person → 404, as if it didn't exist, or 403 when ANYONE_CAN_READ"
 
 related_features:

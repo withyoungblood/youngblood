@@ -3,7 +3,7 @@ namespace kitchen_sink.photos
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_photos", "List photos", .Reads, "Lists the photos that the user can read.", "", [])?,
+        youngblood.mcp.describe("list_photos", "List photos", .Reads, "Lists the photos that the user can read.", youngblood.mcp.list_arguments(["title"]), [])?,
         youngblood.mcp.describe("create_photo", "Create a photo", .Adds,
             "Saves a new photo. Check list_photos first.",
             r#""title":{"type":"string"},"image_id":{"type":"integer","description":"The id of a file that was uploaded to /api/v1/files"},"document_id":{"type":"integer","description":"The id of a file that was uploaded to /api/v1/files"},"item_id":{"type":"integer","description":"An id from list_items"}"#, ["title", "image_id"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct PhotoChanges { id: i64, changes: PhotoUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PhotoSearch { search: Option<str>, limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_photos" => youngblood.mcp.answer(photo_list(list_photos(viewer)?)),
+        "list_photos" => {
+            let args = call.decode<PhotoSearch>()?
+            youngblood.mcp.answer(photo_list(find_photos(viewer, (args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_photo" => {
             let args = call.decode<NewPhoto>()?
             let input = PhotoInput {

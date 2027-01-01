@@ -217,8 +217,8 @@ pub struct Book { pub id: i64, pub updated_at: i64, pub title: str, pub author: 
 pub struct BookInput { pub title: str, pub author: str = "", pub isbn: str = "" }
 ```
 
-Then add it to the SQL. The column goes in the `SELECT` of `list_books` and `get_book`, and in the `RETURNING` of `create_book`
-and `update_book`. The two statements that save also need the value:
+Then add it to the SQL. The column goes in the `SELECT` of `list_books`, `page_books` and `get_book`, and in the `RETURNING` of
+`create_book` and `update_book`. The two statements that save also need the value:
 
 ```blood
         INSERT INTO books(title, author, isbn)

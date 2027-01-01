@@ -23,6 +23,20 @@ pub service Auth {
     fn current_user(token: str) -> Option<youngblood.User> fails { sql.Error }
     /// Ends the session. Ending one that doesn't exist does nothing.
     fn sign_out(token: str) fails { sql.Error }
+    /// The sessions of `user` that haven't expired, newest first. `token` is the one that the request came with.
+    fn list_sessions(user: i64, token: str) -> Vec<ActiveSession> fails { sql.Error }
+    /// Ends one of `user`'s sessions. A handle that doesn't exist, or belongs to someone else, is ignored.
+    fn end_session(user: i64, handle: str) fails { sql.Error }
+    /// Ends all of `user`'s sessions except the one that `token` belongs to.
+    fn end_other_sessions(user: i64, token: str) fails { sql.Error }
+}
+
+/// A place where someone is signed in. `handle` names it in a form. It can't be used to sign in.
+pub struct ActiveSession {
+    pub handle: str,
+    pub started_at: i64,
+    pub ends_at: i64,
+    pub is_current: bool,
 }
 
 /// The secret that a browser holds while signed in. It has no `Show`, so it can't end up in a log by accident.

@@ -11,7 +11,7 @@ apps:
   - library
 
 user_flow:
-  primary: "Save from anywhere → trigger adds a row to record_changes for the owner → Sender reads it within half a second → event on each of that person's open streams → client loads the records again; a web page does this through /live.js"
+  primary: "Save from anywhere → trigger adds a row to record_changes for the owner → Sender reads it within half a second → event on each of that person's open streams → client loads the records again; a web page does this through /live.js, which fetches location.href, so a search and a page stay"
   error: "Session or token ended → signed_out instead of the change; connection lost → client reconnects and loads everything on ready"
 
 related_features:

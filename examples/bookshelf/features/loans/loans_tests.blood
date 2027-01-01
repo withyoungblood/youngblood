@@ -6,6 +6,10 @@ test "a loan can be read and deleted" {
         let _ = sql"PRAGMA foreign_keys = OFF".exec()?
         let _ = sql"INSERT INTO loans(borrower, is_returned, book_id) VALUES('Some borrower', 0, 1)".exec()?
         assert list_loans()?.len() == 1
+        assert find_loans("SOME BORROWER", 10)?.len() == 1
+        assert page_loans("SOME BORROWER", 1)?.loans.len() == 1
+        assert page_loans("SOME BORROWER", 0)?.page == 1
+        assert page_loans("SOME BORROWER", 99)?.page == 1
         delete_loan(1)?
         assert list_loans()?.is_empty()
     }

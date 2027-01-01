@@ -10,6 +10,8 @@ test "only the person who added an item can change it" {
         let _ = sql"PRAGMA foreign_keys = OFF".exec()?
         let _ = sql"INSERT INTO items(owner_id, title, subtitle, description, notes, quantity, rating, is_featured, starts_at, ends_at, category_id, person_id) VALUES(1, 'Middlemarch', 'Some subtitle', 'Some description', 'Some notes', 1, NULL, 0, 1, NULL, 1, NULL)".exec()?
         assert list_items(grace)?.is_empty() != ANYONE_CAN_READ
+        assert find_items(grace, "MIDDLEMARCH", 10)?.is_empty() != ANYONE_CAN_READ
+        assert page_items(grace, "MIDDLEMARCH", 1)?.items.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_item(grace, 1)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -17,5 +19,9 @@ test "only the person who added an item can change it" {
         }
         assert refused
         assert list_items(ada)?.len() == 1
+        assert find_items(ada, "MIDDLEMARCH", 10)?.len() == 1
+        assert page_items(ada, "MIDDLEMARCH", 1)?.items.len() == 1
+        assert page_items(ada, "MIDDLEMARCH", 0)?.page == 1
+        assert page_items(ada, "MIDDLEMARCH", 99)?.page == 1
     }
 }

@@ -9,6 +9,8 @@ test "only the person who added a person can change it" {
         let person = create_person(ada, PersonInput { name: "  Ada Lovelace " })?
         assert person.name == "Ada Lovelace"
         assert list_people(grace)?.is_empty() != ANYONE_CAN_READ
+        assert find_people(grace, "ADA LOVELACE", 10)?.is_empty() != ANYONE_CAN_READ
+        assert page_people(grace, "ADA LOVELACE", 1)?.people.is_empty() != ANYONE_CAN_READ
 
         let refused = try { delete_person(grace, person.id)?; false } catch {
             youngblood.Refusal { reason, .. } => reason == if ANYONE_CAN_READ { youngblood.Reason.Forbidden } else { youngblood.Reason.NotFound },
@@ -16,5 +18,34 @@ test "only the person who added a person can change it" {
         }
         assert refused
         assert list_people(ada)?.len() == 1
+        assert find_people(ada, "ADA LOVELACE", 10)?.len() == 1
+        assert page_people(ada, "ADA LOVELACE", 1)?.people.len() == 1
+        assert page_people(ada, "ADA LOVELACE", 0)?.page == 1
+        assert page_people(ada, "ADA LOVELACE", 99)?.page == 1
+    }
+}
+
+test "people can be searched and paged" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: kitchen_sink.migrations()) } {
+        let _ = sql"INSERT INTO users(email, name) VALUES('a@x.org', 'Ada'), ('g@x.org', 'Grace')".exec()?
+        let ada = youngblood.User { id: 1, email: "a@x.org", name: "Ada" }
+        let grace = youngblood.User { id: 2, email: "g@x.org", name: "Grace" }
+
+        for n in 0..(PAGE_SIZE + 1) {
+            let _ = create_person(ada, PersonInput { name: "Record $n" })?
+        }
+        let first = page_people(ada, "", 1)?
+        assert first.people.len() == PAGE_SIZE.to_u64()
+        assert first.total == PAGE_SIZE + 1
+        assert first.page == 1
+        let second = page_people(ada, "", 2)?
+        assert second.people.len() == 1 && second.page == 2
+        assert page_people(ada, "", 0)?.page == 1
+        assert page_people(ada, "", 99)?.page == 2
+        assert page_people(grace, "", 1)?.people.is_empty() != ANYONE_CAN_READ
+        let found = page_people(ada, "RECORD 0", 1)?
+        assert found.total == 1 && found.people.len() == 1
+        let none = page_people(ada, "zzzzzz", 1)?
+        assert none.people.is_empty() && none.total == 0 && none.page == 1
     }
 }

@@ -62,7 +62,40 @@ pub layer Auth.Sessions(cost: HashCost): Auth needs { sql.Db, std.sys.Random } {
         let hash = token_hash(token)
         let _ = sql"DELETE FROM sessions WHERE token_hash = $hash".exec()?
     }
+
+    fn list_sessions(user: i64, token: str) -> Vec<ActiveSession> fails { sql.Error } {
+        let current = token_hash(token)
+        [ActiveSession {
+            handle: session_handle(s.token_hash),
+            started_at: s.created_at,
+            ends_at: s.expires_at,
+            is_current: s.token_hash == current,
+        } for s in stored_sessions(user)?]
+    }
+
+    fn end_session(user: i64, handle: str) fails { sql.Error } {
+        for s in stored_sessions(user)? {
+            if session_handle(s.token_hash) == handle {
+                let _ = sql"DELETE FROM sessions WHERE user_id = $user AND token_hash = ${s.token_hash}".exec()?
+            }
+        }
+    }
+
+    fn end_other_sessions(user: i64, token: str) fails { sql.Error } {
+        let current = token_hash(token)
+        let _ = sql"DELETE FROM sessions WHERE user_id = $user AND token_hash <> $current".exec()?
+    }
 }
+
+@derive(sql.Row)
+priv struct StoredSession { token_hash: str, created_at: i64, expires_at: i64 }
+
+priv fn stored_sessions(user: i64) -> Vec<StoredSession> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT token_hash, created_at, expires_at FROM sessions WHERE user_id = $user AND expires_at > ${youngblood.db.now()} ORDER BY created_at DESC, token_hash".query_as<StoredSession>()?
+}
+
+/// A hash of the stored hash, so that a page shows neither the token nor what the database has.
+priv fn session_handle(stored: str) -> str { token_hash("session handle $stored") }
 
 @derive(sql.Row)
 priv struct Login { user_id: i64, password_hash: str, disabled: bool }

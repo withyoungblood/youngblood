@@ -4,6 +4,8 @@ test "a book can be added, changed and deleted" {
     provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: bookshelf.migrations()) } {
         let book = create_book(BookInput { title: "  Middlemarch " })?
         assert book.title == "Middlemarch"
+        assert find_books("MIDDLEMARCH", 10)?.len() == 1
+        assert page_books("MIDDLEMARCH", 1)?.books.len() == 1
         let saved = update_book(book.id, .Some(book.updated_at), BookInput { title: "  Middlemarch " })?
         assert saved.updated_at > book.updated_at
 
@@ -15,5 +17,25 @@ test "a book can be added, changed and deleted" {
         assert refused
         delete_book(book.id)?
         assert list_books()?.is_empty()
+    }
+}
+
+test "books can be searched and paged" {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: bookshelf.migrations()) } {
+        for n in 0..(PAGE_SIZE + 1) {
+            let _ = create_book(BookInput { title: "Record $n" })?
+        }
+        let first = page_books("", 1)?
+        assert first.books.len() == PAGE_SIZE.to_u64()
+        assert first.total == PAGE_SIZE + 1
+        assert first.page == 1
+        let second = page_books("", 2)?
+        assert second.books.len() == 1 && second.page == 2
+        assert page_books("", 0)?.page == 1
+        assert page_books("", 99)?.page == 2
+        let found = page_books("RECORD 0", 1)?
+        assert found.total == 1 && found.books.len() == 1
+        let none = page_books("zzzzzz", 1)?
+        assert none.books.is_empty() && none.total == 0 && none.page == 1
     }
 }

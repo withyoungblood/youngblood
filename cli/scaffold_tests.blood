@@ -160,3 +160,22 @@ test "accounts are added once, and the resources from before are named" {
     assert app.contains(NO_ACCOUNTS) && !with_accounts(app).contains(NO_ACCOUNTS)
     assert about_accounts("shop", ["books"]).contains("visitors_can_read: true") && !about_accounts("shop", []).contains("visitors_can_read")
 }
+
+test "an assistant can search the fields that hold text, and limit every list" {
+    let known: Vec<Known> = [Known { names: Names.of("book", "")?, title: "title" }]
+    let cases: Vec<(Vec<str>, bool, str, str)> = [
+        (["title:text", "about:longtext:optional", "pages:number"], true, "WHERE ${"$"}{readable_by(viewer)} AND ${"$"}matches ORDER BY title, id LIMIT ${"$"}limit", "list_arguments([\"title\", \"about\"])"),
+        (["title:text"], false, "WHERE ${"$"}matches ORDER BY title, id LIMIT ${"$"}limit", "list_arguments([\"title\"])"),
+        (["pages:number", "book:reference"], true, "WHERE ${"$"}{readable_by(viewer)} ORDER BY id DESC LIMIT ${"$"}limit", "list_arguments([])"),
+    ]
+    for (words, has_owner, model, tools) in cases {
+        let files = scaffold("shop", Names.of("item", "")?, parse_fields(words, known)?, has_owner, 2, false, false, .Sqlite).files
+        assert files.any({ f => f.path.ends_with("/items.blood") && f.text.contains(model) })
+        assert files.any({ f => f.path.ends_with("/tools.blood") && f.text.contains(tools) })
+        assert files.any({ f => f.path.ends_with("/items.blood") && f.text.contains("page_items") && f.text.contains("PAGE_SIZE") })
+        let pages = [f.text.clone() for f in files if f.path.ends_with("/pages.blood")][0].clone()
+        assert pages.contains("search_query") && pages.contains("page_query")
+        assert pages.contains("name=\"q\"") == words.any({ w => w.contains(":text") || w.contains(":longtext") })
+        assert pages.contains("Previous") && pages.contains("Next")
+    }
+}

@@ -20,4 +20,4 @@ related_features:
   - accounts (access tokens)
   - web (routes /mcp and /connect)
 
-notes: "The protocol itself is in Blood's mcp package. HTTP keeps no sessions. Tools always need a token in an app with accounts, also for a resource with visitors_can_read."
+notes: "Generated list tools take an optional limit (100 by default, up to 500), and search if the resource has text fields: list_arguments and list_limit in lib/mcp/tools.blood, find_<plural> in the resource's model. The protocol itself is in Blood's mcp package. HTTP keeps no sessions. Tools always need a token in an app with accounts, also for a resource with visitors_can_read."

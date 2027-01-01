@@ -25,6 +25,8 @@ pub const ANYONE_CAN_READ: bool = false
 
 pub const MAX_CHARS: u64 = 200
 
+pub const PAGE_SIZE: i64 = 50
+
 @derive(sql.Row)
 pub struct Photo {
     pub id: i64,
@@ -43,8 +45,28 @@ pub struct PhotoInput {
     pub item_id: Option<i64> = .None,
 }
 
+pub struct PhotoPage { pub photos: Vec<Photo>, pub total: i64, pub page: i64 }
+
 pub fn list_photos(viewer: youngblood.User) -> Vec<Photo> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, updated_at, title, image_id, document_id, item_id FROM photos WHERE ${readable_by(viewer)} ORDER BY title".query_as<Photo>()?
+}
+
+/// One page of them, `PAGE_SIZE` at a time. `search` looks in the text fields, in capitals or not.
+pub fn page_photos(viewer: youngblood.User, search: str, asked: i64) -> PhotoPage needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<str> = ["title"]
+    let matches = youngblood.db.any_contains(columns, if columns.is_empty() { "" } else { search })
+    let total = sql"SELECT count(*) FROM photos WHERE ${readable_by(viewer)} AND $matches".scalar<i64>()?
+    let last = if total <= 0 { 1 } else { (total + PAGE_SIZE - 1) / PAGE_SIZE }
+    let page = std.num.clamp(asked, 1, last)
+    let offset = (page - 1) * PAGE_SIZE
+    let photos = sql"SELECT id, updated_at, title, image_id, document_id, item_id FROM photos WHERE ${readable_by(viewer)} AND $matches ORDER BY title, id LIMIT $PAGE_SIZE OFFSET $offset".query_as<Photo>()?
+    PhotoPage { photos, total, page }
+}
+
+/// The first `limit` of those with `search` in one of their text fields, in capitals or not.
+pub fn find_photos(viewer: youngblood.User, search: str, limit: i64) -> Vec<Photo> needs { sql.Db } fails { sql.Error } {
+    let matches = youngblood.db.any_contains(["title"], search)
+    sql"SELECT id, updated_at, title, image_id, document_id, item_id FROM photos WHERE ${readable_by(viewer)} AND $matches ORDER BY title, id LIMIT $limit".query_as<Photo>()?
 }
 
 pub fn get_photo(viewer: youngblood.User, id: i64) -> Photo

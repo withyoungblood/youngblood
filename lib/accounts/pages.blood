@@ -118,3 +118,34 @@ pub fn PasswordError.message(e: PasswordError) -> str {
         .TooLong => "That password is too long. Use a shorter one.",
     }
 }
+
+/// Where the person is signed in, with a button to end each session.
+pub fn sessions_page(plan: youngblood.Plan, viewer: youngblood.User, sessions: Vec<ActiveSession>) -> html.Html {
+    let rows = html.Html.concat([session_row(s) for s in sessions])
+    let end_others = if sessions.any({ s => !s.is_current }) {
+        html"""
+            <div class="buttons"><form method="post" action="/sessions/end-others"><button>End all other sessions</button></form></div>
+            """
+    } else {
+        html""
+    }
+    youngblood.web.page(plan, "Sessions", .Some(viewer.clone()), html"""
+        <h1>Sessions</h1>
+        <p class="lead">Each browser or app where you signed in to ${plan.info.name} has a session. If you don't recognise one, end it and <a href="/forgot-password">choose a new password</a>.</p>
+        <ul class="rows">$rows</ul>
+        $end_others
+        """)
+}
+
+priv fn session_row(session: ActiveSession) -> html.Html {
+    let started = youngblood.web.format_when(session.started_at)
+    let current = if session.is_current { html"<b>Current session</b>" } else { html"" }
+    let button = if session.is_current {
+        html"<button class=\"quiet\">Sign out</button>"
+    } else {
+        html"<button class=\"quiet\" aria-label=\"End the session started $started\">End</button>"
+    }
+    html"""
+        <li><div>Started $started $current<div class="muted">Ends ${youngblood.web.format_when(session.ends_at)}</div></div><form method="post" action="/sessions/${session.handle}/end">$button</form></li>
+        """
+}

@@ -34,10 +34,19 @@ priv fn notes_of(viewer: User) -> Vec<NoteJson> needs { sql.Db } fails { sql.Err
     sql"SELECT id, title FROM notes WHERE owner_id = ${viewer.id} ORDER BY id".query_as<NoteJson>()?
 }
 
+priv fn find_notes(viewer: User, search: str, limit: i64) -> Vec<NoteJson> needs { sql.Db } fails { sql.Error } {
+    let matches = youngblood.db.any_contains(["title"], search)
+    sql"SELECT id, title FROM notes WHERE owner_id = ${viewer.id} AND $matches ORDER BY id LIMIT $limit".query_as<NoteJson>()?
+}
+
 priv fn add_note(viewer: User, title: str) -> NoteJson needs { sql.Db } fails { Refusal, sql.Error } {
     if title.trim().is_empty() { fail invalid("Enter a title.") }
     sql"INSERT INTO notes(owner_id, title) VALUES(${viewer.id}, $title) RETURNING id, title".returning_one<NoteJson>()?
 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListNotes { search: Option<str>, limit: Option<i64> }
 
 @derive(std.Json)
 pub struct NoteJob { pub user_id: i64, pub title: str }
@@ -68,7 +77,7 @@ pub layer NotesApp: App needs { sql.Db } {
                 },
             ],
             tools: [
-                youngblood.mcp.describe("list_notes", "List notes", .Reads, "Lists the user's notes.", "", [])?,
+                youngblood.mcp.describe("list_notes", "List notes", .Reads, "Lists the user's notes.", youngblood.mcp.list_arguments(["title"]), [])?,
                 youngblood.mcp.describe("create_note", "Add a note", .Adds, "Saves a note.", r#""title":{"type":"string"}"#, ["title"])?,
             ],
             live: [youngblood.live.Watched { table: "notes" }],
@@ -113,7 +122,10 @@ pub layer NotesApp: App needs { sql.Db } {
     }
 
     fn call_tool(_resource: str, call: mcp.Tool.Call, viewer: User) -> mcp.Tool.Result fails { Refusal, std.json.Bad, sql.Error } {
-        if call.name == "list_notes" { return youngblood.mcp.answer(NoteList { notes: notes_of(viewer)? }) }
+        if call.name == "list_notes" {
+            let args = call.decode<ListNotes>()?
+            return youngblood.mcp.answer(NoteList { notes: find_notes(viewer, (args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)? })
+        }
         youngblood.mcp.answer(add_note(viewer, call.decode<NewNote>()?.title)?)
     }
 

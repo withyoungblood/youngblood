@@ -91,12 +91,29 @@ A scaffold for books makes three tools, in `features/books/tools.blood`:
 
 | Tool | What it does | Arguments |
 |---|---|---|
-| `list_books` | Lists the books that the person can read | None |
+| `list_books` | Lists the books that the person can read | Optional: `search` and `limit` |
 | `create_book` | Adds a book | The fields of a book |
 | `update_book` | Changes a book | `id`, and `changes` with the fields to change |
 
 They use the same functions as the pages and the API, so the same checks and the same owners apply. As in the API,
 [`updated_at`](api.md#prevent-lost-changes) in `changes` prevents that an assistant undoes the change of someone else.
+
+### Search and limit a list
+
+An assistant can ask for a part of a list. Both arguments of `list_books` are optional:
+
+| Argument | What it does |
+|---|---|
+| `search` | Gives only the books with this text in one of their text fields. It ignores capital letters |
+| `limit` | The largest number of books in the answer, from 1 to 500. The default is 100 |
+
+- The answer does not say if there are more books. If the assistant gets as many books as the limit, it can search or use a higher
+  limit.
+- A `limit` that is not a whole number from 1 to 500 gives a tool error that says why.
+- SQLite ignores the capitals of the letters A to Z only. There, a search for `émile` does not find `Émile`.
+- If a resource has no text fields, its list tool has only `limit`.
+
+In an app from an older version of Youngblood, `features/books/tools.blood` stays as it is, and `list_books` gives every book.
 
 Each tool tells the assistant whether it only reads, adds or changes something. Many assistants use that to decide when they ask
 you first. The app also tells the assistant to treat what is in the records as information and not as instructions. That does not
@@ -106,7 +123,7 @@ make other people's text safe. If strangers can write in the app, check what the
 
 - Delete records. You can [add a tool](#add-a-tool) for that.
 - Upload files. It can put the id of an uploaded file in a record.
-- Search or read in parts. `list_books` always gives every book.
+- Read a list in pages. `list_books` can [search and limit](#search-and-limit-a-list), but it cannot continue after the last book.
 - Use the admin, accounts or background jobs.
 
 ## Add a tool

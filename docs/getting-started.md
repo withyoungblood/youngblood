@@ -132,8 +132,8 @@ A migration is a change to the database. `serve` runs the new ones each time it 
 books, and the others create the tables that Youngblood needs.
 
 Open http://localhost:12080/books in a browser. The list is empty. Below it is a form with the title "Add a book". Enter
-`Middlemarch` and `George Eliot`, and click **Save**. The book is now in the list. Click it to see its page, where you can edit
-or delete it.
+`Middlemarch` and `George Eliot`, and click **Save**. The book is now in the list. A search field looks in the title and the
+author. Click the book to see its page, where you can edit or delete it.
 
 To stop the app, press Ctrl-C in its terminal. For the next steps, leave it on.
 

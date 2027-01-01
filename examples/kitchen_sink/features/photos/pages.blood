@@ -18,7 +18,10 @@ pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblo
     fails { youngblood.Refusal, sql.Error }
 {
     match action {
-        "list" => list_page(200, viewer, list_photos(viewer)?, PhotoInput { title: "" }, "", choices(viewer)?),
+        "list" => {
+            let search = youngblood.web.search_query(req)
+            list_page(200, viewer, page_photos(viewer, search, youngblood.web.page_query(req))?, PhotoInput { title: "" }, "", search, choices(viewer)?)
+        }
         "create" => {
             let input = read_form(req)?
             try {
@@ -26,7 +29,7 @@ pub fn show(action: str, req: http.Request, viewer: youngblood.User) -> youngblo
                 .Redirect { path: "/photos" }
             } catch {
                 // Shown beside the form, which keeps what was typed.
-                youngblood.Refusal { message, .. } => list_page(422, viewer, list_photos(viewer)?, input, message, choices(viewer)?),
+                youngblood.Refusal { message, .. } => list_page(422, viewer, page_photos(viewer, "", 1)?, input, message, "", choices(viewer)?),
                 _ => ?,
             }
         }
@@ -84,10 +87,34 @@ priv fn choices(viewer: youngblood.User) -> Choices needs { sql.Db } fails { sql
     Choices { item: item_choices }
 }
 
-priv fn list_page(status: u16, viewer: youngblood.User, photos: Vec<Photo>, input: PhotoInput, message: str, choices: Choices) -> youngblood.web.Answer {
+priv fn list_url(search: str, page: i64) -> html.Url {
+    html.Url.parse("/photos?q=${youngblood.web.query_value(search)}&page=$page") ?? html.Url.invalid()
+}
+
+priv fn list_page(status: u16, viewer: youngblood.User, listing: PhotoPage, input: PhotoInput, message: str, search: str, choices: Choices) -> youngblood.web.Answer {
     let rows = html.Html.concat([html"""
         <li><a href="/photos/${p.id}">${p.title}</a><span class="muted">${youngblood.web.file_link("Image", .Some(p.image_id))}</span><span class="muted">${youngblood.web.file_link("Document", p.document_id)}</span></li>
-        """ for p in photos])
+        """ for p in listing.photos])
+    let empty = if listing.photos.is_empty() && !search.is_empty() {
+        html"""
+            <p class="muted">No matches.</p>
+            """
+    } else { html"" }
+    let previous = if listing.page > 1 {
+        html"""
+            <a href="${list_url(search, listing.page - 1)}">Previous</a>
+            """
+    } else { html"" }
+    let next = if listing.page * PAGE_SIZE < listing.total {
+        html"""
+            <a href="${list_url(search, listing.page + 1)}">Next</a>
+            """
+    } else { html"" }
+    let pages = if listing.total > PAGE_SIZE {
+        html"""
+            <p class="pages">$previous$next</p>
+            """
+    } else { html"" }
     let add = if viewer.is_visitor() { html"" } else {
         html"""
             <h2>Add a photo</h2>
@@ -96,7 +123,8 @@ priv fn list_page(status: u16, viewer: youngblood.User, photos: Vec<Photo>, inpu
     }
     .Page { status, title: "Photos", content: html"""
         <h1>Photos</h1>
-        <ul class="rows" data-live>$rows</ul>
+        <form class="search" method="get" action="/photos"><input type="search" name="q" value="$search" aria-label="Search photos"><button class="quiet">Search</button></form>
+        <div data-live>$empty<ul class="rows">$rows</ul>$pages</div>
         $add
         """ }
 }

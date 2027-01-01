@@ -44,6 +44,7 @@ Start the server again. The app now has these pages:
 | `/sign-up` | Create an account, with a name, an email address and a password of at least 12 characters |
 | `/sign-in` | Sign in. A session lasts 30 days |
 | `/forgot-password` | Get an email with a link to choose a new password |
+| `/sessions` | See where you are signed in, and end a session |
 | `/connect` | Make and revoke access tokens for assistants and scripts |
 
 The API, the [native apps](native-apps.md) and [assistants](mcp.md) ask for an account too. The API takes the token of a session,
@@ -124,6 +125,18 @@ minutes.
 
 Until you set a [mail server](email.md), the app sends no email. It writes the message to the folder `mail`, and the server prints
 the name of the file.
+
+## See and end your sessions
+
+Each sign-in starts a session, in a browser or in a [native app](native-apps.md). To see your sessions, choose **Sessions** next to
+your name, or open `/sessions`. The page shows when each session started and when it ends, and marks the current one. It does not
+show which browser or app a session belongs to.
+
+- **End** signs out that browser or app. Its next request needs a new sign-in.
+- **End all other sessions** keeps only the current session.
+- **Sign out** ends the current session.
+
+A person sees and ends only their own sessions. The page does not list access tokens. Revoke those at `/connect`.
 
 ## Limits on attempts
 

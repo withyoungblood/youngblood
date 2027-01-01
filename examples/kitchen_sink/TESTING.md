@@ -21,7 +21,8 @@ The admin gets a new password each time. The rest of this page is for what a scr
 
 Sign in as Ada at http://localhost:12080.
 
-1. Open **Items**. The item with markup in its title shows the markup as text, and the long title wraps.
+1. Open **Items**. The item with markup in its title shows the markup as text, and the long title wraps. Search for
+   `Turin`, then clear the search. Use **Next** and **Previous** to walk the pages.
 2. Edit **Weekend in Turin**. All 11 fields are filled in. Save, open it again, and see that nothing changed.
 3. Add an item with only the required fields. Then try one that ends before it starts, and see that the form keeps what
    you typed.
@@ -34,9 +35,11 @@ Sign in as Ada at http://localhost:12080.
    the second window's form first, and see that it stays.
 8. In **Overview**, press **Email me this**. `start` prints the folder where the app writes its mail, because it sends
    nothing. Then create an account of your own, sign out, choose **Forgot your password?**, and open the link in that mail.
-9. Sign out. **Articles** is still there, because visitors can read it, and nothing on it can be changed. If you added
-   a picture to an article first, it opens too, and one in **Photos** doesn't. Then sign in as Grace. None of Ada's other
-   records are there, and Ada's article has no Edit button.
+9. Sign in as Ada in a private window too. Choose **Sessions** next to the name in the first window, end the other session, and
+   see that the private window asks you to sign in when you open its next page.
+10. Sign out. **Articles** is still there, because visitors can read it, and nothing on it can be changed. If you added
+    a picture to an article first, it opens too, and one in **Photos** doesn't. Then sign in as Grace. None of Ada's other
+    records are there, and Ada's article has no Edit button.
 
 ## Phone browser
 
@@ -95,6 +98,7 @@ Create a token at http://localhost:12080/connect, and run one of the commands th
 
 - "What is coming up in my kitchen sink?"
 - "Add a hammer to my tools, starting tomorrow." It has to look up the category first.
+- "Find my items about Turin." It can search for them without reading the whole list.
 - "Remove the rating from Weekend in Turin."
 - "Rate it 9." The app refuses, and the assistant should say that ratings go from 1 to 5.
 

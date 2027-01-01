@@ -68,7 +68,7 @@ def sample_data(app):
     seed.add(app.url)
     seed.add(app.url)  # the second time changes nothing
     api = ada(app)
-    equal(len(api.call("GET", "/items")["items"]), 24)
+    equal(len(api.call("GET", "/items")["items"]), 51)
     equal(len(api.call("GET", "/readings")["readings"]), 3)
 
 
@@ -104,6 +104,7 @@ def forms(app):
     browser.open("/items")
     browser.submit("/items", **values)
     equal((browser.status, browser.path), (200, "/items"))
+    browser.open("/items?q=Typed")
     assert "<i>item</i>" not in browser.html, "markup in a title was not escaped"
     path = browser.page.links["Typed <i>item</i>"]
     browser.open(path)
@@ -155,6 +156,50 @@ def record_without_a_name(app):
     equal((newest["value"], newest["taken_at"], newest["item_id"]), (-5, START, item))
     assert f'"/readings/{newest["id"]}"' in browser.html
     api.call("DELETE", f"/readings/{newest['id']}")
+
+
+def list_search_and_pages(app):
+    browser = browser_of(app)
+    browser.open("/items")
+    equal(browser.status, 200)
+    assert 'name="q"' in browser.html
+    assert "Next" in browser.page.links
+    assert "Previous" not in browser.page.links
+    next_path = browser.page.links["Next"]
+    assert "page=2" in next_path
+    browser.open(next_path)
+    equal(browser.status, 200)
+    assert "Previous" in browser.page.links
+    assert "Weekend in Turin" in browser.page.links
+
+    browser.open("/items?page=0")
+    equal(browser.status, 200)
+    assert "Next" in browser.page.links
+    browser.open("/items?page=abc")
+    equal(browser.status, 200)
+    browser.open("/items?page=999")
+    equal(browser.status, 200)
+    assert "Previous" in browser.page.links
+    assert "Next" not in browser.page.links
+
+    browser.open("/items?q=Turin")
+    equal(browser.status, 200)
+    assert "Weekend in Turin" in browser.page.links
+    assert "Claw hammer" not in browser.page.links
+    assert 'value="Turin"' in browser.html
+    browser.open("/items?q=zzzznotfound")
+    equal(browser.status, 200)
+    assert "No matches" in browser.page.text
+
+    other = browser_of(app, seed.OTHER_EMAIL)
+    other.open("/items?q=Turin")
+    equal(other.status, 200)
+    assert "Weekend in Turin" not in other.page.links
+    assert "No matches" in other.page.text
+
+    browser.open("/readings")
+    equal(browser.status, 200)
+    assert 'name="q"' not in browser.html
 
 
 def pages_are_guarded(app):
@@ -327,7 +372,8 @@ def visitors_read(app):
     visitor.open("/")
     assert "Articles" in visitor.page.links and "Items" not in visitor.page.links
     visitor.open("/articles")
-    equal((visitor.status, visitor.page.forms), (200, {}))
+    equal((visitor.status, visitor.page.forms), (200, {"/articles": {"q": ""}}))
+    assert "Add an article" not in visitor.page.text
     visitor.open(visitor.page.links["For everyone"])
     assert "Read this." in visitor.page.text and "Edit" not in visitor.page.links
     for closed in (path + "/edit", "/items"):
@@ -416,6 +462,16 @@ def assistant_tools(app):
     changed = assistant.call("update_item", id=made["id"], changes={"rating": None, "title": "Renamed"})
     equal(without_stamp(changed), {**without_stamp(made), "rating": None, "title": "Renamed"})
     assert changed in assistant.call("list_items")["items"]
+    equal(assistant.call("list_items", search="RENAMED", limit=5), {"items": [changed]})
+    equal(len(assistant.call("list_readings", limit=1)["readings"]), 1)
+    assert "search" not in tools["list_readings"]["inputSchema"]["properties"]  # it has no text
+    for name, arguments, reason in (("list_items", {"limit": 0}, "from 1 to 500"), ("list_items", {"limit": "ten"}, "limit"), ("list_readings", {"limit": 501}, "from 1 to 500")):
+        try:
+            assistant.call(name, **arguments)
+        except ToolError as e:
+            assert reason in str(e), str(e)
+        else:
+            raise AssertionError(f"{name} accepted {arguments}")
     for arguments, reason in (({"rating": 6}, "from 1 to 5"), ({"category_id": 999_999}, "one of your categories"), ({"surprise": 1}, "")):
         try:
             assistant.call("create_item", **{**SMALL_ITEM, "category_id": category, **arguments})
@@ -660,6 +716,31 @@ def password_reset(app):
     equal(browser.status, 422)  # the link works once
 
 
+def sessions(app):
+    here = Browser(app.url)
+    here.open("/sign-up")
+    here.submit("/sign-up", name="Everywhere", email="everywhere@example.com", password=seed.PASSWORD)
+    phone, laptop = (browser_of(app, "everywhere@example.com") for _ in range(2))
+    ends = lambda: [action for action in here.page.forms if action.endswith("/end")]
+    here.open(here.page.links["Sessions"])
+    equal(len(ends()), 3)
+    assert "Current session" in here.page.text
+
+    phone.open("/sessions")
+    own = re.search(r'Current session.*?action="([^"]+)"', phone.html, re.S).group(1)
+    here.submit(own)
+    equal((here.path, len(ends())), ("/sessions", 2))
+    phone.open("/items")
+    equal(phone.path, "/sign-in")
+
+    here.submit("/sessions/end-others")
+    equal((here.path, len(ends())), ("/sessions", 1))
+    laptop.open("/items")
+    equal(laptop.path, "/sign-in")
+    here.submit(ends()[0])
+    equal(here.path, "/sign-in")
+
+
 def restart(app):
     before = ada(app).call("GET", "/items")
     equal(app.stop(), 0)
@@ -672,6 +753,7 @@ CHECKS = [
     ("Every page in the menu opens", pages_open),
     ("A file in public is served", static_files),
     ("Forms with every field type", forms),
+    ("List pages can be searched and paged", list_search_and_pages),
     ("Records that have no name", record_without_a_name),
     ("Pages are private, and refuse forms from other sites", pages_are_guarded),
     ("API: creating an account, signing in and out", api_accounts),
@@ -690,6 +772,7 @@ CHECKS = [
     ("Background jobs, and a failed one in the admin", background_jobs),
     ("Email, written to files", email),
     ("Choosing a new password through an emailed link", password_reset),
+    ("Seeing and ending sessions", sessions),
     ("Stopping and starting keeps the data", restart),
 ]
 

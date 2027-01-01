@@ -3,7 +3,7 @@ namespace kitchen_sink.articles
 
 pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
-        youngblood.mcp.describe("list_articles", "List articles", .Reads, "Lists the articles that the user can read.", "", [])?,
+        youngblood.mcp.describe("list_articles", "List articles", .Reads, "Lists the articles that the user can read.", youngblood.mcp.list_arguments(["title", "body"]), [])?,
         youngblood.mcp.describe("create_article", "Create an article", .Adds,
             "Saves a new article. Check list_articles first.",
             r#""title":{"type":"string"},"body":{"type":"string"},"picture_id":{"type":"integer","description":"The id of a file that was uploaded to /api/v1/files"}"#, ["title", "body"])?,
@@ -17,12 +17,19 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 @std.Json(deny_unknown_fields)
 priv struct ArticleChanges { id: i64, changes: ArticleUpdate }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ArticleSearch { search: Option<str>, limit: Option<i64> }
+
 pub fn call_tool(call: mcp.Tool.Call, viewer: youngblood.User) -> mcp.Tool.Result
     needs { sql.Db }
     fails { youngblood.Refusal, std.json.Bad, sql.Error }
 {
     match call.name {
-        "list_articles" => youngblood.mcp.answer(article_list(list_articles(viewer)?)),
+        "list_articles" => {
+            let args = call.decode<ArticleSearch>()?
+            youngblood.mcp.answer(article_list(find_articles(viewer, (args.search ?? "").trim(), youngblood.mcp.list_limit(args.limit)?)?))
+        }
         "create_article" => {
             let args = call.decode<NewArticle>()?
             let input = ArticleInput { title: args.title, body: args.body, picture_id: args.picture_id }

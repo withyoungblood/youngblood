@@ -40,9 +40,9 @@ The test of a resource depends on the app and its fields:
 
 | Resource | What its test does |
 |---|---|
-| Without accounts | Adds a book, changes it and deletes it. Also checks that a change based on an old copy is refused |
-| With accounts | Checks that nobody else can delete a book, or see it unless `ANYONE_CAN_READ` is `true` |
-| With a reference or a file | The same, but stores the record with SQL and does not try to add or change one. The [example below](#test-a-resource-with-a-reference) does |
+| Without accounts | Adds a book, changes it and deletes it. Also checks that a change based on an old copy is refused. A second test searches the list and walks its pages |
+| With accounts | Checks that nobody else can delete a book, or see it unless `ANYONE_CAN_READ` is `true`. A second test searches the list and walks its pages |
+| With a reference or a file | The same first test, but stores the record with SQL and does not try to add or change one. The [example below](#test-a-resource-with-a-reference) does |
 
 All tests run the app's [migrations](resources.md#migrations) first, so they also find a mistake in the SQL of a migration.
 

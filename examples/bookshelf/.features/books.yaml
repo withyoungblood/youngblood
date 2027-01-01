@@ -13,7 +13,7 @@ apps:
   - bookshelf
 
 user_flow:
-  primary: "Person → /books → add, open, edit or delete → model function checks the input → list"
+  primary: "Person → /books → search or page, add, open, edit or delete → model function checks the input → list"
   error: "Bad input → the form again with a message, or 422; no such book → 404"
 
 related_features:
